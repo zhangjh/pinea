@@ -9,42 +9,50 @@
 ## 测量方法（先读，否则数据不可用）
 
 - **macOS 进程归属**：WKWebView 的 WebContent/Networking 是 XPC
-  服务，ppid 为 1，父进程链测不到。原型已改为父链 BFS + 进程名
-  （WebContent/Networking/GPU）+ 启动时间窗口匹配；近似口径，
-  同窗口启动的其他应用 WebKit 进程可能被计入。跑 V2 前先执行
-  `ps -axo pid,ppid,rss,comm | grep -i webcontent` 确认归属方式；
-  关键读数建议同时用 Activity Monitor 手工读三次取均值对照。
-- **隐藏方式对照实验（温存验证前提）**：`hide()` 未必触发引擎
-  节流。正式测温存前，用界面下拉依次试 hide() / 移出可视区 /
-  1x1 三种方式，各观察隐藏标签 CPU 2 分钟，选能真正降下来的
-  作为标准操作，并把结论记入验证记录。测不出增量时先怀疑
-  测量方法，不要直接砍温存档。
-- **采样频率**：内存/CPU 每 5 秒采样一次并自动记录，
-  「导出测量 CSV」落盘复核；不要改回 1 秒，全量进程枚举
-  本身会污染 CPU 测量。
-- **已知问题**：webview `close()` 后 label 可能残留 stale entry，
-  原型在重建前强制 close 同名 webview；若仍报 already exists，
-  记录为 Tauri manager 行为并反馈。
-- RSS 合计重复计入共享页，只看趋势；绝对指标 mac 用
-  phys_footprint、Windows 用 Private Working Set（原型未实现，
-  关键结论需手工对照）。
+  服务，ppid 为 1，父进程链测不到。原型在启动时（尚无任何 webview）
+  抓一次引擎进程 PID 作为基线，之后只统计「启动后才出现、且名字匹配
+  WebContent / Networking / GPU / msedgewebview2 / WebKitWebProcess」
+  的进程。**局限**：测试期间新启动的其他 WebKit 应用（Safari、其他
+  Tauri 应用）也会被计入，跑 V2 前请关掉它们；PID 复用也会带来误计，
+  读数异常时重启原型重采基线。关键读数同时用 Activity Monitor
+  手工读三次取均值对照。
+- **隐藏方式对照实验（温存 A 的前提）**：`hide()` 未必触发引擎
+  节流。正式测之前，用界面下拉依次试 hide / 移出可视区 / 1x1，
+  各观察隐藏标签 CPU 2 分钟，选能真正降下来的作为标准操作并记入
+  验证记录。测不出增量时先怀疑测量方法，不要直接砍温存档。
+  注意 1x1 会改变视口尺寸、触发页面重排甚至停掉视频，只作参考，
+  不作为温存结论依据。
+- **温存 B（冻结增量）本原型未覆盖**：`TrySuspendAsync` 尚未接线，
+  仅 Windows 可测，与温存 A 分开记录。
+- **采样频率**：内存/CPU 每 5 秒采样一次并自动累积，
+  「导出测量 CSV」落盘复核；不要改回 1 秒，全量进程枚举本身会
+  污染 CPU 测量。
+- **webview 关闭语义**：`Webview::close()` 会**同步**从 Tauri manager
+  移除条目（已核对源码，不存在 stale entry）；但引擎侧销毁是异步的，
+  复用同一 label 立即重建会与原生 teardown 竞争。因此原型把
+  **逻辑标签 ID 与原生 label 解耦**（恢复时用 `t1@r1`），正式版同样需要。
+- RSS 合计重复计入共享页，只看趋势；绝对指标 mac 用 phys_footprint、
+  Windows 用 Private Working Set（原型未实现，关键结论需手工对照）。
 
-## 验证清单
+## 验证项
 
-| # | 验证点 | 方法 | 通过标准 |
-|---|---|---|---|
-| V1 | Tauri 多 WebView（unstable API）可用 | 一个窗口内创建多个子 WebView 并切换显隐 | 10 标签循环 50 次无崩溃、无残影 |
-| V1b | IME 与交互完整性 | 双平台拼音输入、焦点切换、拖拽、右键菜单、缩放、全屏 | 候选窗定位与组合文本无异常，逐项可用 |
-| V2 | 冷存真回收 | 打开 10 个重型页面 → 逐个销毁 → 看内存曲线 | 全部冷存后进程组内存回落至基线 +30% 内（mac 残留单列） |
-| V3 | 冷恢复延迟 | 销毁后点击恢复，记录重载到可交互时间 | 点击到可交互 p50 < 1.5s（缓存命中） |
-| V4 | 常用站点兼容 | 打开常用站点清单逐个检查 | 登录、视频、支付类页面可用 |
-| V5 | Google OAuth 跳转 | 第三方站点「用 Google 登录」 | 识别拦截并能走系统浏览器跳转方案 |
-| V6 | 广告拦截双平台 | （第二阶段）Win 请求拦截 / Mac WKContentRuleList | 规则生效且不误杀 |
-| V7 | Bitwarden 桥接 | （第二阶段）CLI 查条目并注入填充 | 解锁会话与填充可靠 |
+阈值与判据以 [docs/design.md](../docs/design.md) 第 18 节为唯一来源，
+本文件只记录原型覆盖情况与操作方式，不重复维护阈值。
 
-V1–V3 可在任一平台先跑；V2 必须在 Windows 与 macOS 各跑一遍
-（macOS 已知冷存后残留 WebContent 进程，重点看残留量）。
-V4–V5 需在主力机器上用真实账号站点验证。
+| 验证项 | 原型覆盖 | 操作 |
+|---|---|---|
+| 多 WebView 生命周期（V1） | 是 | 点「压测 10×50」（about:blank，测创建/销毁稳定性）；再用真实站点跑小循环看残影 |
+| IME 与交互完整性（V1b） | 手动 | 打开中文站点，在页面输入框测拼音、候选窗定位、拖拽、右键、缩放、全屏 |
+| 事件边界（外壳 UI vs 子 WebView） | 手动 | 页面聚焦时按 Ctrl+K / Ctrl+Tab；鼠标移入页面后看侧栏能否收起；从侧栏拖标签进页面区域 |
+| 冷存回收（V2） | 是 | 「打开测试组(10)」→「全部冷存」→ 导出 CSV 看 total_mb 与 tabs_cold |
+| 冷恢复延迟（V3） | 是 | 点「恢复」，日志给出点击到 load 的墙钟时间与页内 dcl/raf/load |
+| 温存 A：隐藏节流 | 是 | 切换下拉三种隐藏方式，各跑一轮看 CPU 列 |
+| 温存 B：冻结增量 | 否 | 需接 `TrySuspendAsync`，仅 Windows |
+| 常用站点兼容（V4） | 手动 | 用真实账号逐站检查登录、视频、支付 |
+| Google OAuth 跳转（V5） | 手动 | 第三方站点「用 Google 登录」 |
+| 广告拦截（V6） | 未覆盖 | 第二阶段 |
+| Bitwarden 桥接（V7） | 未覆盖 | 第二阶段 |
+| 按站代理 profile（V8） | 未覆盖 | 需 `profile_identifier` + `proxy_url` + 独立 data directory |
 
 ## 运行
 
@@ -58,6 +66,9 @@ cargo run --manifest-path src-tauri/Cargo.toml
 npm i -D @tauri-apps/cli@^2 && npx tauri dev
 ```
 
+`tauri` 已按精确版本锁定（`=2.13.1`）：多 webview 属于 `unstable`
+API，小版本间可能变动，不要放开成范围版本。
+
 Linux 需系统依赖：libwebkit2gtk-4.1-dev、libgtk-3-dev、
 libsoup-3.0-dev、librsvg2-dev、libayatana-appindicator3-dev。
 Windows 需 WebView2 Runtime（Win10 1803+/Win11 自带）；
@@ -66,17 +77,18 @@ macOS 需 Xcode Command Line Tools。
 ## 界面操作
 
 - 左侧输入 URL 点「打开」，在右侧区域创建子 WebView 标签。
-- 标签列表点「显示」切换（其余隐藏，模拟温存的隐藏限流前置动作）。
-- 点「冷存」销毁该 WebView，只留 URL 描述符；点「恢复」重建。
-- 顶部内存/CPU 读数每 5 秒刷新：本进程 + 子进程 RSS 合计（MB），
-  用来观察打开/冷存前后的内存变化。注意 RSS 合计含共享页，
-  只看趋势不看绝对值。
-- 「一键打开测试组」打开 10 个常见重型站点；「全部冷存」逐个销毁。
+- 标签列表显示「逻辑 ID → 原生 label」，恢复后会换成新 label。
+- 点「显示」切换（其余按当前隐藏方式处理，对应温存的隐藏限流前置动作）。
+- 点「冷存」销毁 WebView，只留 URL 描述符；点「恢复」重建并等待 load。
+- 顶部内存/CPU 读数每 5 秒刷新：本进程 + 引擎进程 RSS 合计。
+- 「压测 10×50」：50 轮，每轮创建 10 个空白标签再全部销毁，输出失败次数。
+- 「导出测量 CSV」：time, tabs_alive, tabs_cold, total_mb, children_mb,
+  child_count, cpu_percent。
 
 ## 记录结果
 
 每项验证后把平台、数值、结论补到本文档下方「验证记录」，
-并同步回 docs/design.md 的风险章节。
+并同步回 docs/design.md 第 18 节。
 
 ## 验证记录
 

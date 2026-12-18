@@ -13,6 +13,7 @@
   .tab { border:1px solid #ddd; border-radius:6px; padding:6px; margin:6px 0; background:#fff; word-break:break-all; }
   .tab.cold { opacity:.55; }
   .state { font-weight:600; }
+  .label { color:#999; font-size:11px; }
   #log { white-space:pre-wrap; color:#555; margin-top:10px; font-size:12px; }
 </style>
 </head>
@@ -21,13 +22,14 @@
   <div id="mem">内存读取中…</div>
   <input id="url" value="https://example.com" />
   <button id="open">打开</button>
-  <button id="group">一键打开测试组(10)</button>
+  <button id="group">打开测试组(10)</button>
   <button id="coldall">全部冷存</button>
-  <div>隐藏方式（温存对照实验）：
+  <button id="stress">压测 10×50</button>
+  <div>隐藏方式（温存 A 对照实验）：
     <select id="hidemode">
       <option value="hide">hide()</option>
       <option value="offscreen">移出可视区</option>
-      <option value="tiny">1x1</option>
+      <option value="tiny">1x1（仅参考）</option>
     </select>
   </div>
   <button id="csv">导出测量 CSV</button>
@@ -38,25 +40,32 @@
 <script>
 const invoke = window.__TAURI__.core.invoke;
 let seq = 0;
-const tabs = new Map(); // label -> {url, cold}
+// 逻辑标签 ID -> { id, url, label, cold, restores }
+// 逻辑 ID 在冷存/恢复之间不变；原生 label 每次重建都新生成，
+// 因为 Webview::close() 只同步移除 manager 条目，引擎侧销毁是异步的。
+const tabs = new Map();
 const logEl = document.getElementById('log');
 const log = m => { logEl.textContent = `[${new Date().toLocaleTimeString()}] ${m}\n` + logEl.textContent; };
+
+const samples = [['time','tabs_alive','tabs_cold','total_mb','children_mb','child_count','cpu_percent']];
 
 async function refreshMem() {
   try {
     const r = await invoke('memory_report');
+    const alive = [...tabs.values()].filter(t => !t.cold).length;
     document.getElementById('mem').textContent =
       `总内存 ${r.total_mb.toFixed(0)} MB（主进程 ${r.self_mb.toFixed(0)} + 引擎进程 ${r.children_mb.toFixed(0)}，${r.child_count} 个）CPU ${r.cpu_percent.toFixed(1)}%`;
-    samples.push([new Date().toISOString(), [...tabs.values()].filter(t=>!t.cold).length,
+    samples.push([new Date().toISOString(), alive, tabs.size - alive,
       r.total_mb.toFixed(1), r.children_mb.toFixed(1), r.child_count, r.cpu_percent.toFixed(2)]);
   } catch (e) { document.getElementById('mem').textContent = '内存读取失败: ' + e; }
 }
-const samples = [['time','tabs_alive','total_mb','children_mb','child_count','cpu_percent']];
 setInterval(refreshMem, 5000); refreshMem();
+
 document.getElementById('hidemode').onchange = async e => {
   await invoke('set_hide_mode', { mode: e.target.value });
   log('隐藏方式切换为 ' + e.target.value + '（切换标签后生效）');
 };
+
 document.getElementById('csv').onclick = () => {
   const blob = new Blob([samples.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
@@ -66,50 +75,107 @@ document.getElementById('csv').onclick = () => {
 function render() {
   const box = document.getElementById('tabs');
   box.innerHTML = '';
-  for (const [label, t] of tabs) {
+  for (const t of tabs.values()) {
     const div = document.createElement('div');
     div.className = 'tab' + (t.cold ? ' cold' : '');
-    div.innerHTML = `<span class="state">${t.cold ? '○ 冷存' : '● 活跃'}</span> ${t.url}<br>`;
+    div.innerHTML = `<span class="state">${t.cold ? '○ 冷存' : '● 活跃'}</span> ${t.url}<br>`
+      + `<span class="label">${t.id} → ${t.label}</span><br>`;
     const mk = (text, fn) => { const b = document.createElement('button'); b.textContent = text; b.onclick = fn; div.appendChild(b); };
-    if (!t.cold) {
-      mk('显示', async () => { await invoke('show_tab', { label }); log(`显示 ${t.url}`); });
-      mk('冷存', async () => { const s = performance.now(); await invoke('cold_tab', { label }); t.cold = true; render(); log(`冷存 ${t.url}（销毁耗时 ${(performance.now()-s).toFixed(0)}ms）`); });
+    if (t.cold) {
+      mk('恢复', () => restoreTab(t));
     } else {
-      mk('恢复', async () => { const s = performance.now(); await invoke('open_tab', { label, url: t.url }); await invoke('show_tab', { label }); t.cold = false; render();
-        log(`恢复 ${t.url}，等待页面 timing…`);
-        for (let i = 0; i < 40; i++) {
-          await new Promise(r => setTimeout(r, 250));
-          try {
-            const raw = await invoke('page_timing', { label });
-            let qz = JSON.parse(raw); if (typeof qz === 'string') qz = JSON.parse(qz);
-            if (qz && qz.load) { log(`冷恢复 ${t.url}：点击到 load ${((performance.now()-s)).toFixed(0)}ms（页面内 dcl ${qz.dcl?.toFixed(0)}ms / raf ${qz.raf?.toFixed(0)}ms / load ${qz.load.toFixed(0)}ms）`); break; }
-          } catch (e) { /* page not ready */ }
-        } });
+      mk('显示', async () => { await invoke('show_tab', { label: t.label }); log(`显示 ${t.url}`); });
+      mk('冷存', () => coldTab(t));
     }
     box.appendChild(div);
   }
 }
 
-async function openUrl(url) {
-  const label = 'tab' + (++seq);
-  await invoke('open_tab', { label, url });
-  tabs.set(label, { url, cold: false });
-  await invoke('show_tab', { label });
-  render(); log(`打开 ${url}`);
+async function coldTab(t) {
+  const s = performance.now();
+  await invoke('cold_tab', { label: t.label });
+  t.cold = true;
+  render();
+  log(`冷存 ${t.url}（销毁耗时 ${(performance.now() - s).toFixed(0)}ms）`);
 }
 
-document.getElementById('open').onclick = () => openUrl(document.getElementById('url').value).catch(e => log('错误: ' + e));
+async function restoreTab(t) {
+  t.label = `${t.id}@r${++t.restores}`;
+  const s = performance.now();
+  await invoke('open_tab', { label: t.label, url: t.url });
+  await invoke('show_tab', { label: t.label });
+  t.cold = false;
+  render();
+  log(`恢复 ${t.url}（${t.label}），等待页面 load…`);
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 250));
+    try {
+      const raw = await invoke('page_timing', { label: t.label });
+      let qz = JSON.parse(raw);
+      if (typeof qz === 'string') qz = JSON.parse(qz);
+      if (qz && qz.load) {
+        log(`冷恢复 ${t.url}：点击到 load ${(performance.now() - s).toFixed(0)}ms`
+          + `（页内 dcl ${qz.dcl?.toFixed(0)} / raf ${qz.raf?.toFixed(0)} / load ${qz.load.toFixed(0)}）`);
+        return;
+      }
+    } catch (_) { /* 页面尚未就绪 */ }
+  }
+  log(`冷恢复 ${t.url}：10s 内未拿到 load，请检查网络或站点行为`);
+}
+
+async function openUrl(url) {
+  const id = 't' + (++seq);
+  const t = { id, url, label: id, cold: false, restores: 0 };
+  try {
+    await invoke('open_tab', { label: t.label, url });
+    tabs.set(id, t);
+    await invoke('show_tab', { label: t.label });
+    render();
+    log(`打开 ${url}`);
+  } catch (e) {
+    log(`打开失败 ${url}：${e}`);
+  }
+}
+
+document.getElementById('open').onclick = () => openUrl(document.getElementById('url').value);
+
 document.getElementById('group').onclick = async () => {
   const urls = ['https://www.youtube.com','https://github.com','https://www.bilibili.com',
     'https://www.zhihu.com','https://mail.google.com','https://docs.google.com',
     'https://www.taobao.com','https://x.com','https://www.reddit.com','https://news.ycombinator.com'];
-  for (const u of urls) { try { await openUrl(u); } catch (e) { log('错误: ' + e); } }
+  for (const u of urls) await openUrl(u);
 };
+
 document.getElementById('coldall').onclick = async () => {
-  for (const [label, t] of tabs) {
-    if (!t.cold) { await invoke('cold_tab', { label }); t.cold = true; }
+  for (const t of tabs.values()) {
+    if (!t.cold) await coldTab(t);
   }
-  render(); log('全部冷存完成，观察内存回落');
+  log('全部冷存完成，观察内存回落');
+};
+
+// 生命周期压测：about:blank 只测创建/销毁稳定性，残影另用真实站点小循环看。
+document.getElementById('stress').onclick = async () => {
+  const cycles = 50, per = 10;
+  let fail = 0, lastErr = '';
+  const t0 = performance.now();
+  for (let c = 0; c < cycles; c++) {
+    const labels = [];
+    for (let i = 0; i < per; i++) {
+      const label = `s${c}_${i}`;
+      try { await invoke('open_tab', { label, url: 'about:blank' }); labels.push(label); }
+      catch (e) { fail++; lastErr = String(e); }
+    }
+    for (const label of labels) {
+      try { await invoke('cold_tab', { label }); }
+      catch (e) { fail++; lastErr = String(e); }
+    }
+    if ((c + 1) % 10 === 0) {
+      log(`压测 ${c + 1}/${cycles}，失败 ${fail}`);
+      await new Promise(r => setTimeout(r, 0));
+    }
+  }
+  const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  log(`压测完成 ${cycles}×${per}：失败 ${fail} 次，耗时 ${secs}s${fail ? `，末次错误：${lastErr}` : ''}`);
 };
 </script>
 </body>

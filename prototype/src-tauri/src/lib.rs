@@ -29,14 +29,37 @@ fn state() -> &'static Mutex<ProtoState> {
     })
 }
 
-fn app_start_epoch() -> u64 {
-    static T: OnceLock<u64> = OnceLock::new();
-    *T.get_or_init(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    })
+const ENGINE_NAMES: [&str; 5] = [
+    "WebContent",
+    "Networking",
+    "GPU",
+    "msedgewebview2",
+    "WebKitWebProcess",
+];
+
+fn is_engine_name(name: &str) -> bool {
+    ENGINE_NAMES.iter().any(|n| name.contains(n))
+}
+
+fn baseline() -> &'static Mutex<HashSet<Pid>> {
+    static B: OnceLock<Mutex<HashSet<Pid>>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Snapshot engine pids before any webview exists. Later only processes outside
+/// this set are attributed to us — otherwise every WebKit app the user opens
+/// during the test would be counted. PID reuse is possible in long sessions;
+/// restart the prototype to re-capture.
+fn capture_baseline() {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let mut set = HashSet::new();
+    for (pid, p) in sys.processes() {
+        if is_engine_name(&p.name().to_string_lossy()) {
+            set.insert(*pid);
+        }
+    }
+    *baseline().lock().unwrap() = set;
 }
 
 fn content_bounds(window: &Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
@@ -70,10 +93,12 @@ fn apply_hide(wv: &tauri::Webview, mode: HideMode, bounds: (LogicalPosition<f64>
 
 /// V1: create a child webview tab inside the main window.
 /// Timing marks are injected so V3 can measure click-to-interactive.
+/// Note: `Webview::close()` removes the manager entry synchronously, but the
+/// native teardown is async, so the UI uses a fresh label per restore
+/// (logical tab id != native label) instead of reusing this one.
 #[tauri::command]
 async fn open_tab(window: Window, label: String, url: String) -> Result<(), String> {
     if let Some(stale) = window.get_webview(&label) {
-        // close() may leave a stale manager entry; force-close and rebuild.
         let _ = stale.close();
     }
     let parsed: url::Url = url.parse().map_err(|e| format!("bad url: {e}"))?;
@@ -147,7 +172,7 @@ async fn page_timing(window: Window, label: String) -> Result<String, String> {
     })
     .map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
-        rx.recv_timeout(std::time::Duration::from_secs(3))
+        rx.recv_timeout(std::time::Duration::from_millis(500))
             .map_err(|e| e.to_string())
     })
     .await
@@ -164,14 +189,13 @@ struct MemoryReport {
     method: String,
 }
 
-/// Process-group RSS + CPU.
-/// Windows/Linux: parent-chain BFS (WebView2/WebKitGTK children).
-/// macOS: WebContent/Networking are XPC services parented to launchd (ppid 1),
-/// so BFS misses them; additionally match by process name and start time
-/// (>= app start - 5s). Name matching is approximate: other apps' WebKit
-/// processes started in the same window can be counted. See README.
-/// RSS double-counts shared pages; use for trend. phys_footprint (mac) /
-/// Private Working Set (win) are the preferred absolute metrics (TODO).
+/// RSS of this process plus engine processes it owns.
+/// Windows/Linux: parent-chain BFS (WebView2 / WebKitGTK children).
+/// macOS: WebContent/Networking are XPC services parented to launchd
+/// (ppid 1), so BFS misses them; they are picked up by baseline pid diff
+/// (engine name + not present at startup). RSS double-counts shared pages;
+/// use for trend. phys_footprint (mac) / Private Working Set (win) are the
+/// preferred absolute metrics (TODO).
 #[tauri::command]
 fn memory_report() -> MemoryReport {
     static SYS: OnceLock<Mutex<System>> = OnceLock::new();
@@ -179,9 +203,8 @@ fn memory_report() -> MemoryReport {
     let mut sys = sys_mutex.lock().unwrap();
     sys.refresh_processes(ProcessesToUpdate::All, true);
     let me = Pid::from_u32(std::process::id());
-    let start = app_start_epoch().saturating_sub(5);
     let mut picked: HashSet<Pid> = HashSet::new();
-    // BFS over parent links.
+    // 1) parent-chain BFS.
     let mut frontier = vec![me];
     while let Some(pid) = frontier.pop() {
         if !picked.insert(pid) {
@@ -193,17 +216,13 @@ fn memory_report() -> MemoryReport {
             }
         }
     }
-    // Name-based catch for XPC / detached engine processes.
-    const ENGINE_NAMES: [&str; 5] = [
-        "WebContent",
-        "Networking",
-        "GPU",
-        "msedgewebview2",
-        "WebKitWebProcess",
-    ];
+    // 2) baseline diff for XPC / detached engine processes.
+    let base = baseline().lock().unwrap();
     for (pid, p) in sys.processes() {
-        let name = p.name().to_string_lossy();
-        if ENGINE_NAMES.iter().any(|n| name.contains(n)) && p.start_time() >= start {
+        if picked.contains(pid) || base.contains(pid) {
+            continue;
+        }
+        if is_engine_name(&p.name().to_string_lossy()) {
             picked.insert(*pid);
         }
     }
@@ -226,7 +245,7 @@ fn memory_report() -> MemoryReport {
         total_mb: mb(total),
         child_count: picked.len().saturating_sub(1),
         cpu_percent: cpu as f64,
-        method: "parent-BFS + engine name/start-time match; RSS trend only".into(),
+        method: "parent-BFS + baseline pid diff; RSS trend only".into(),
     }
 }
 
@@ -240,7 +259,7 @@ fn list_tabs(app: AppHandle) -> Vec<String> {
 }
 
 pub fn run() {
-    let _ = app_start_epoch();
+    capture_baseline();
     tauri::Builder::default()
         .setup(|app| {
             // P1-6: child webviews are native layers; follow window resize.
