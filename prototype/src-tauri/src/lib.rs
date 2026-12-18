@@ -265,9 +265,15 @@ fn list_tabs(app: AppHandle) -> Vec<String> {
 /// V3 timing on data: pages, prints SELFTEST lines and exits.
 /// For CI / sandbox runs under Xvfb; not a substitute for Win/Mac runs.
 fn selftest(window: Window) {
+    // Heavy = memory footprint PLUS ongoing timer/rAF work. A static page
+    // idles at ~0 CPU in every hide mode, so the hide-mode comparison
+    // (P0-2) would measure nothing; periodic work is what engine
+    // visibility throttling is supposed to suppress.
     let heavy = "data:text/html,<title>heavy</title><script>\
         let a=[];for(let i=0;i<200000;i++)a.push({x:i,s:'x'.repeat(64)});\
-        document.body.innerHTML='<h1>heavy</h1>'.repeat(2000);</script>";
+        document.body.innerHTML='<h1>heavy</h1>'.repeat(2000);\
+        let n=0;setInterval(()=>{let s=0;for(let i=0;i<600000;i++)s+=Math.sqrt(i+n);n=s;},50);\
+        (function raf(){let s=0;for(let i=0;i<150000;i++)s+=Math.sqrt(i);n+=s;requestAnimationFrame(raf);})();</script>";
     let report = |tag: &str| {
         let r = memory_report();
         println!(
@@ -293,11 +299,28 @@ fn selftest(window: Window) {
         std::thread::sleep(std::time::Duration::from_secs(2));
         if round == 0 {
             report("10_tabs_open");
-            // hide-mode smoke: show one, hide rest in each mode
+            // Hide-mode comparison (P0-2): show one, hide rest in each
+            // mode. Settle 6s (throttling ramps are not instant), then
+            // average CPU over 3 samples 2s apart; a single 1s sample
+            // is noise, as the first Linux run showed.
             for mode in ["hide", "offscreen", "tiny"] {
                 let _ = set_hide_mode(mode.to_string());
                 let _ = tauri::async_runtime::block_on(show_tab(window.clone(), "st0-0".into()));
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                // Discard the first reading: sysinfo CPU% spans the
+                // whole settle window (including the mode switch), so
+                // it would contaminate the average. Prime, then take
+                // 3 samples over clean 2s intervals.
+                let _ = memory_report();
+                let mut cpu_sum = 0.0;
+                for _ in 0..3 {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    cpu_sum += memory_report().cpu_percent;
+                }
+                println!(
+                    "SELFTEST hide_mode_{mode} cpu_avg={:.1} samples=3",
+                    cpu_sum / 3.0
+                );
                 report(&format!("hide_mode_{mode}"));
             }
         }

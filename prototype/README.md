@@ -108,8 +108,17 @@ macOS 需 Xcode Command Line Tools。
 冷存净回收率约 99.7%（增量口径），5 轮无泄漏累积；
 每重型标签约 185MB RSS（含共享页重复计入）。
 **不代表 Windows/macOS**：WebView2 进程共享与 mac XPC 残留
-仍须真机验证。隐藏方式 CPU 对照本次样本太短（各 1 秒），
-不作结论。
+仍须真机验证。
+
+隐藏方式 CPU 对照已修正测量方法后复跑（2026-12-19 第二轮）：
+重型页加入周期性 timer/rAF 工作（静态页在任何隐藏方式下都
+约 0 CPU，对照无意义）；每种方式 settle 6 秒、丢弃首个
+sysinfo 读数（其 CPU% 跨整个 settle 窗口、含切换瞬间），
+再取 3 个 2 秒间隔样本平均。Linux 结果 hide 1.9% /
+offscreen 1.4% / tiny 1.2%，三者都低、无法区分——Xvfb 下
+窗口非活跃，连可见标签也被节流，Linux 口径不作结论；
+该对照的判定留给 Windows/macOS 真机（窗口活跃时跑）。
+冷存 5 轮仍稳定回落至约 355MB，failures=0。
 
 自测中发现并已修复的测量 bug：sysinfo 在 Linux 把线程列为
 进程且每线程报全量 RSS，不过滤会把内存放大到线程数倍
