@@ -92,4 +92,25 @@ macOS 需 Xcode Command Line Tools。
 
 ## 验证记录
 
-（待填写）
+### 2026-12-19 Linux 沙箱自测（Xvfb + WebKitGTK，debug 构建）
+
+`QIZHI_SELFTEST=1` 无头自测：10 个重型 data: 页（各约 20 万对象 +
+2000 节点 DOM）× 5 轮创建/冷存，failures=0。
+
+| 阶段 | total_mb | child_count |
+|---|---|---|
+| 基线（仅外壳） | 348.9 | 2 |
+| 10 标签打开 | 2205.1 | 12 |
+| 全部冷存（5 轮） | 353.8–354.8 | 2 |
+| 冷恢复（data: 页） | 墙钟 258ms，页内 load 13ms | — |
+
+结论（仅 Linux/WebKitGTK 口径）：多 WebView 生命周期稳定；
+冷存净回收率约 99.7%（增量口径），5 轮无泄漏累积；
+每重型标签约 185MB RSS（含共享页重复计入）。
+**不代表 Windows/macOS**：WebView2 进程共享与 mac XPC 残留
+仍须真机验证。隐藏方式 CPU 对照本次样本太短（各 1 秒），
+不作结论。
+
+自测中发现并已修复的测量 bug：sysinfo 在 Linux 把线程列为
+进程且每线程报全量 RSS，不过滤会把内存放大到线程数倍
+（曾测出基线 5.4GB）；data: URL 需 `webview-data-url` feature。

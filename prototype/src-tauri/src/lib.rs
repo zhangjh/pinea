@@ -55,7 +55,7 @@ fn capture_baseline() {
     sys.refresh_processes(ProcessesToUpdate::All, true);
     let mut set = HashSet::new();
     for (pid, p) in sys.processes() {
-        if is_engine_name(&p.name().to_string_lossy()) {
+        if p.thread_kind().is_none() && is_engine_name(&p.name().to_string_lossy()) {
             set.insert(*pid);
         }
     }
@@ -211,7 +211,10 @@ fn memory_report() -> MemoryReport {
             continue;
         }
         for (cpid, p) in sys.processes() {
-            if p.parent() == Some(pid) {
+            // sysinfo lists threads as processes on Linux; each thread
+            // reports the full process RSS, so counting them multiplies
+            // memory by thread count. Skip threads everywhere.
+            if p.thread_kind().is_none() && p.parent() == Some(pid) {
                 frontier.push(*cpid);
             }
         }
@@ -222,7 +225,7 @@ fn memory_report() -> MemoryReport {
         if picked.contains(pid) || base.contains(pid) {
             continue;
         }
-        if is_engine_name(&p.name().to_string_lossy()) {
+        if p.thread_kind().is_none() && is_engine_name(&p.name().to_string_lossy()) {
             picked.insert(*pid);
         }
     }
@@ -258,6 +261,84 @@ fn list_tabs(app: AppHandle) -> Vec<String> {
         .collect()
 }
 
+/// Headless self-test (QIZHI_SELFTEST=1): V1 lifecycle + V2 cold reclaim +
+/// V3 timing on data: pages, prints SELFTEST lines and exits.
+/// For CI / sandbox runs under Xvfb; not a substitute for Win/Mac runs.
+fn selftest(window: Window) {
+    let heavy = "data:text/html,<title>heavy</title><script>\
+        let a=[];for(let i=0;i<200000;i++)a.push({x:i,s:'x'.repeat(64)});\
+        document.body.innerHTML='<h1>heavy</h1>'.repeat(2000);</script>";
+    let report = |tag: &str| {
+        let r = memory_report();
+        println!(
+            "SELFTEST {tag} total_mb={:.1} children_mb={:.1} child_count={} cpu={:.1}",
+            r.total_mb, r.children_mb, r.child_count, r.cpu_percent
+        );
+    };
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    report("baseline");
+    let mut failures = 0;
+    for round in 0..5 {
+        for i in 0..10 {
+            let label = format!("st{round}-{i}");
+            if let Err(e) = tauri::async_runtime::block_on(open_tab(
+                window.clone(),
+                label.clone(),
+                heavy.to_string(),
+            )) {
+                println!("SELFTEST open_fail {label} {e}");
+                failures += 1;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if round == 0 {
+            report("10_tabs_open");
+            // hide-mode smoke: show one, hide rest in each mode
+            for mode in ["hide", "offscreen", "tiny"] {
+                let _ = set_hide_mode(mode.to_string());
+                let _ = tauri::async_runtime::block_on(show_tab(window.clone(), "st0-0".into()));
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                report(&format!("hide_mode_{mode}"));
+            }
+        }
+        for i in 0..10 {
+            let label = format!("st{round}-{i}");
+            if let Err(e) = tauri::async_runtime::block_on(cold_tab(window.clone(), label)) {
+                println!("SELFTEST cold_fail {e}");
+                failures += 1;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        report(&format!("round{round}_all_cold"));
+    }
+    // V3: restore one tab and poll timing marks
+    let t0 = std::time::Instant::now();
+    let _ = tauri::async_runtime::block_on(open_tab(
+        window.clone(),
+        "st-restore".into(),
+        "data:text/html,<title>r</title>hello".into(),
+    ));
+    let mut timing = String::new();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Ok(raw) =
+            tauri::async_runtime::block_on(page_timing(window.clone(), "st-restore".into()))
+        {
+            if raw.contains("load") {
+                timing = raw;
+                break;
+            }
+        }
+    }
+    println!(
+        "SELFTEST restore wall_ms={} timing={}",
+        t0.elapsed().as_millis(),
+        timing
+    );
+    println!("SELFTEST done failures={failures}");
+    std::process::exit(if failures == 0 { 0 } else { 1 });
+}
+
 pub fn run() {
     capture_baseline();
     tauri::Builder::default()
@@ -285,6 +366,11 @@ pub fn run() {
                         }
                     }
                 });
+            }
+            if std::env::var("QIZHI_SELFTEST").is_ok() {
+                if let Some(window) = app.get_window("main") {
+                    std::thread::spawn(move || selftest(window));
+                }
             }
             Ok(())
         })
