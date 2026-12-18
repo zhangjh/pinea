@@ -35,11 +35,11 @@ async fn open_tab(window: Window, label: String, url: String) -> Result<(), Stri
 #[tauri::command]
 async fn show_tab(window: Window, label: String) -> Result<(), String> {
     let (pos, size) = content_bounds(&window);
-    for (l, wv) in window.webviews() {
-        if l == "main" {
+    for wv in window.webviews() {
+        if wv.label() == "main" {
             continue;
         }
-        if l == label {
+        if wv.label() == label {
             let _ = wv.set_position(pos);
             let _ = wv.set_size(size);
             wv.show().map_err(|e| e.to_string())?;
