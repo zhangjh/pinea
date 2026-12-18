@@ -23,6 +23,14 @@
   <button id="open">打开</button>
   <button id="group">一键打开测试组(10)</button>
   <button id="coldall">全部冷存</button>
+  <div>隐藏方式（温存对照实验）：
+    <select id="hidemode">
+      <option value="hide">hide()</option>
+      <option value="offscreen">移出可视区</option>
+      <option value="tiny">1x1</option>
+    </select>
+  </div>
+  <button id="csv">导出测量 CSV</button>
   <div id="tabs"></div>
   <div id="log"></div>
 </div>
@@ -38,10 +46,22 @@ async function refreshMem() {
   try {
     const r = await invoke('memory_report');
     document.getElementById('mem').textContent =
-      `总内存 ${r.total_mb.toFixed(0)} MB（主进程 ${r.self_mb.toFixed(0)} + 子进程 ${r.children_mb.toFixed(0)}，子进程 ${r.child_count} 个）`;
+      `总内存 ${r.total_mb.toFixed(0)} MB（主进程 ${r.self_mb.toFixed(0)} + 引擎进程 ${r.children_mb.toFixed(0)}，${r.child_count} 个）CPU ${r.cpu_percent.toFixed(1)}%`;
+    samples.push([new Date().toISOString(), [...tabs.values()].filter(t=>!t.cold).length,
+      r.total_mb.toFixed(1), r.children_mb.toFixed(1), r.child_count, r.cpu_percent.toFixed(2)]);
   } catch (e) { document.getElementById('mem').textContent = '内存读取失败: ' + e; }
 }
-setInterval(refreshMem, 1000); refreshMem();
+const samples = [['time','tabs_alive','total_mb','children_mb','child_count','cpu_percent']];
+setInterval(refreshMem, 5000); refreshMem();
+document.getElementById('hidemode').onchange = async e => {
+  await invoke('set_hide_mode', { mode: e.target.value });
+  log('隐藏方式切换为 ' + e.target.value + '（切换标签后生效）');
+};
+document.getElementById('csv').onclick = () => {
+  const blob = new Blob([samples.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'qizhi-proto-samples.csv'; a.click();
+};
 
 function render() {
   const box = document.getElementById('tabs');
@@ -55,7 +75,16 @@ function render() {
       mk('显示', async () => { await invoke('show_tab', { label }); log(`显示 ${t.url}`); });
       mk('冷存', async () => { const s = performance.now(); await invoke('cold_tab', { label }); t.cold = true; render(); log(`冷存 ${t.url}（销毁耗时 ${(performance.now()-s).toFixed(0)}ms）`); });
     } else {
-      mk('恢复', async () => { const s = performance.now(); await invoke('open_tab', { label, url: t.url }); await invoke('show_tab', { label }); t.cold = false; render(); log(`恢复 ${t.url}（重建耗时 ${(performance.now()-s).toFixed(0)}ms，不含页面加载）`); });
+      mk('恢复', async () => { const s = performance.now(); await invoke('open_tab', { label, url: t.url }); await invoke('show_tab', { label }); t.cold = false; render();
+        log(`恢复 ${t.url}，等待页面 timing…`);
+        for (let i = 0; i < 40; i++) {
+          await new Promise(r => setTimeout(r, 250));
+          try {
+            const raw = await invoke('page_timing', { label });
+            let qz = JSON.parse(raw); if (typeof qz === 'string') qz = JSON.parse(qz);
+            if (qz && qz.load) { log(`冷恢复 ${t.url}：点击到 load ${((performance.now()-s)).toFixed(0)}ms（页面内 dcl ${qz.dcl?.toFixed(0)}ms / raf ${qz.raf?.toFixed(0)}ms / load ${qz.load.toFixed(0)}ms）`); break; }
+          } catch (e) { /* page not ready */ }
+        } });
     }
     box.appendChild(div);
   }

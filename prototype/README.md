@@ -3,6 +3,32 @@
 目的：在投入正式开发前，验证设计方案中风险最高的几个点。
 原型只做验证，不做产品功能；代码不进正式版。
 
+> **安全警告**：本原型使用 `withGlobalTauri: true` 与 `csp: null`
+> 以便快速验证，正式版绝对不能带这两项。
+
+## 测量方法（先读，否则数据不可用）
+
+- **macOS 进程归属**：WKWebView 的 WebContent/Networking 是 XPC
+  服务，ppid 为 1，父进程链测不到。原型已改为父链 BFS + 进程名
+  （WebContent/Networking/GPU）+ 启动时间窗口匹配；近似口径，
+  同窗口启动的其他应用 WebKit 进程可能被计入。跑 V2 前先执行
+  `ps -axo pid,ppid,rss,comm | grep -i webcontent` 确认归属方式；
+  关键读数建议同时用 Activity Monitor 手工读三次取均值对照。
+- **隐藏方式对照实验（温存验证前提）**：`hide()` 未必触发引擎
+  节流。正式测温存前，用界面下拉依次试 hide() / 移出可视区 /
+  1x1 三种方式，各观察隐藏标签 CPU 2 分钟，选能真正降下来的
+  作为标准操作，并把结论记入验证记录。测不出增量时先怀疑
+  测量方法，不要直接砍温存档。
+- **采样频率**：内存/CPU 每 5 秒采样一次并自动记录，
+  「导出测量 CSV」落盘复核；不要改回 1 秒，全量进程枚举
+  本身会污染 CPU 测量。
+- **已知问题**：webview `close()` 后 label 可能残留 stale entry，
+  原型在重建前强制 close 同名 webview；若仍报 already exists，
+  记录为 Tauri manager 行为并反馈。
+- RSS 合计重复计入共享页，只看趋势；绝对指标 mac 用
+  phys_footprint、Windows 用 Private Working Set（原型未实现，
+  关键结论需手工对照）。
+
 ## 验证清单
 
 | # | 验证点 | 方法 | 通过标准 |
@@ -42,7 +68,7 @@ macOS 需 Xcode Command Line Tools。
 - 左侧输入 URL 点「打开」，在右侧区域创建子 WebView 标签。
 - 标签列表点「显示」切换（其余隐藏，模拟温存的隐藏限流前置动作）。
 - 点「冷存」销毁该 WebView，只留 URL 描述符；点「恢复」重建。
-- 顶部内存读数每秒刷新：本进程 + 子进程 RSS 合计（MB），
+- 顶部内存/CPU 读数每 5 秒刷新：本进程 + 子进程 RSS 合计（MB），
   用来观察打开/冷存前后的内存变化。注意 RSS 合计含共享页，
   只看趋势不看绝对值。
 - 「一键打开测试组」打开 10 个常见重型站点；「全部冷存」逐个销毁。
