@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>栖枝验证原型</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; font-size:13px; display:flex; height:100vh; }
+  #side { width:300px; flex:none; padding:12px; border-right:1px solid #ddd; overflow:auto; background:#fafafa; }
+  #mem { font-variant-numeric: tabular-nums; background:#eef6ee; padding:8px; border-radius:6px; margin-bottom:10px; }
+  input { width:100%; padding:6px; margin-bottom:6px; }
+  button { padding:5px 10px; margin:2px 2px 2px 0; cursor:pointer; }
+  .tab { border:1px solid #ddd; border-radius:6px; padding:6px; margin:6px 0; background:#fff; word-break:break-all; }
+  .tab.cold { opacity:.55; }
+  .state { font-weight:600; }
+  #log { white-space:pre-wrap; color:#555; margin-top:10px; font-size:12px; }
+</style>
+</head>
+<body>
+<div id="side">
+  <div id="mem">内存读取中…</div>
+  <input id="url" value="https://example.com" />
+  <button id="open">打开</button>
+  <button id="group">一键打开测试组(10)</button>
+  <button id="coldall">全部冷存</button>
+  <div id="tabs"></div>
+  <div id="log"></div>
+</div>
+<div style="flex:1"></div>
+<script>
+const invoke = window.__TAURI__.core.invoke;
+let seq = 0;
+const tabs = new Map(); // label -> {url, cold}
+const logEl = document.getElementById('log');
+const log = m => { logEl.textContent = `[${new Date().toLocaleTimeString()}] ${m}\n` + logEl.textContent; };
+
+async function refreshMem() {
+  try {
+    const r = await invoke('memory_report');
+    document.getElementById('mem').textContent =
+      `总内存 ${r.total_mb.toFixed(0)} MB（主进程 ${r.self_mb.toFixed(0)} + 子进程 ${r.children_mb.toFixed(0)}，子进程 ${r.child_count} 个）`;
+  } catch (e) { document.getElementById('mem').textContent = '内存读取失败: ' + e; }
+}
+setInterval(refreshMem, 1000); refreshMem();
+
+function render() {
+  const box = document.getElementById('tabs');
+  box.innerHTML = '';
+  for (const [label, t] of tabs) {
+    const div = document.createElement('div');
+    div.className = 'tab' + (t.cold ? ' cold' : '');
+    div.innerHTML = `<span class="state">${t.cold ? '○ 冷存' : '● 活跃'}</span> ${t.url}<br>`;
+    const mk = (text, fn) => { const b = document.createElement('button'); b.textContent = text; b.onclick = fn; div.appendChild(b); };
+    if (!t.cold) {
+      mk('显示', async () => { await invoke('show_tab', { label }); log(`显示 ${t.url}`); });
+      mk('冷存', async () => { const s = performance.now(); await invoke('cold_tab', { label }); t.cold = true; render(); log(`冷存 ${t.url}（销毁耗时 ${(performance.now()-s).toFixed(0)}ms）`); });
+    } else {
+      mk('恢复', async () => { const s = performance.now(); await invoke('open_tab', { label, url: t.url }); await invoke('show_tab', { label }); t.cold = false; render(); log(`恢复 ${t.url}（重建耗时 ${(performance.now()-s).toFixed(0)}ms，不含页面加载）`); });
+    }
+    box.appendChild(div);
+  }
+}
+
+async function openUrl(url) {
+  const label = 'tab' + (++seq);
+  await invoke('open_tab', { label, url });
+  tabs.set(label, { url, cold: false });
+  await invoke('show_tab', { label });
+  render(); log(`打开 ${url}`);
+}
+
+document.getElementById('open').onclick = () => openUrl(document.getElementById('url').value).catch(e => log('错误: ' + e));
+document.getElementById('group').onclick = async () => {
+  const urls = ['https://www.youtube.com','https://github.com','https://www.bilibili.com',
+    'https://www.zhihu.com','https://mail.google.com','https://docs.google.com',
+    'https://www.taobao.com','https://x.com','https://www.reddit.com','https://news.ycombinator.com'];
+  for (const u of urls) { try { await openUrl(u); } catch (e) { log('错误: ' + e); } }
+};
+document.getElementById('coldall').onclick = async () => {
+  for (const [label, t] of tabs) {
+    if (!t.cold) { await invoke('cold_tab', { label }); t.cold = true; }
+  }
+  render(); log('全部冷存完成，观察内存回落');
+};
+</script>
+</body>
+</html>

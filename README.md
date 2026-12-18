@@ -9,5 +9,6 @@
 - 平台：Windows + macOS，双平台同一套方案
 - 引擎：Tauri 2 + 系统 WebView（Windows WebView2 / macOS WKWebView）
 - 设计文档：[docs/design.md](docs/design.md)
+- 验证原型：[prototype/](prototype/README.md)
 
-状态：立项设计阶段（2026-12-18）。
+状态：立项完成，验证原型阶段（2026-12-18）。

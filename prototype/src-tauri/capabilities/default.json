@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Prototype shell permissions","identifier":"default","permissions":["core:default"],"windows":["main"]}
