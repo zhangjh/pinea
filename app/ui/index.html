@@ -25,7 +25,8 @@
 </head>
 <body>
 <div id="topbar">
-  <input id="addr" placeholder="输入网址或搜索，回车打开" />
+  <input id="addr" placeholder="输入网址或搜索，回车打开" spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" />
+  <button class="nav" id="go">前往</button>
   <button class="nav" id="newtab">新标签</button>
 </div>
 <div id="main">
@@ -36,6 +37,7 @@
     <div class="grp">收件箱</div>
     <div id="tabs"></div>
     <div id="mem"></div>
+    <div id="status" style="margin-top:8px;color:#b00;word-break:break-all"></div>
   </div>
   <div style="flex:1"></div>
 </div>
@@ -92,11 +94,19 @@ async function cold(id) {
   render();
 }
 const addr = document.getElementById('addr');
-addr.addEventListener('keydown', async e => {
-  if (e.key !== 'Enter') return;
+const status = m => { document.getElementById('status').textContent = m; };
+async function go() {
   const url = normalize(addr.value);
-  if (url) await openUrl(url);
+  if (!url) return;
+  status('打开中: ' + url);
+  try { await openUrl(url); status(''); }
+  catch (e) { status('打开失败: ' + e); }
+}
+addr.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.isComposing) return;
+  go();
 });
+document.getElementById('go').onclick = go;
 document.getElementById('newtab').onclick = () => { addr.value = ''; addr.focus(); };
 async function refreshMem() {
   try {
@@ -107,7 +117,7 @@ async function refreshMem() {
   } catch (e) {}
 }
 setInterval(refreshMem, 5000); refreshMem();
-openUrl('https://example.com');
+openUrl('https://example.com').catch(e => status('初始页打开失败: ' + e));
 </script>
 </body>
 </html>
