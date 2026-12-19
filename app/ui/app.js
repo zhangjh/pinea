@@ -1,0 +1,2006 @@
+/* Qizhi shell UI — vanilla ES module, no build step. */
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
+const MOD = () => (IS_MAC ? '⌘' : 'Ctrl');
+const ALT = () => (IS_MAC ? '⌥' : 'Alt');
+
+/* ------------------------------------------------------------------ */
+/* Icons                                                               */
+/* ------------------------------------------------------------------ */
+const svg = (inner, vb = '0 0 24 24') =>
+  `<svg class="ico" viewBox="${vb}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+
+const ICONS = {
+  branch: svg('<path d="M12 21V8"/><path d="M12 13c0-3 2-5 5-5"/><path d="M12 16c0-2.5-1.8-4.5-4.5-4.5"/><path d="M17 4c1.8 0 3 1.2 3 3-1.8 0-3-1.2-3-3z" fill="currentColor" stroke="none"/><path d="M7.5 8C9 8 10 9 10 10.8 8.4 10.8 7.5 9.7 7.5 8z" fill="currentColor" stroke="none"/>'),
+  chevD: svg('<path d="M6 9l6 6 6-6"/>'),
+  chevR: svg('<path d="M9 6l6 6-6 6"/>'),
+  chevU: svg('<path d="M6 15l6-6 6 6"/>'),
+  plus: svg('<path d="M12 5v14M5 12h14"/>'),
+  x: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  search: svg('<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>'),
+  lock: svg('<rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 018 0v3"/>'),
+  globe: svg('<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>'),
+  back: svg('<path d="M15 5l-7 7 7 7"/>'),
+  fwd: svg('<path d="M9 5l7 7-7 7"/>'),
+  reload: svg('<path d="M20 12a8 8 0 10-2.3 5.6"/><path d="M20 5v5h-5"/>'),
+  sidebar: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/>'),
+  find: svg('<circle cx="10.5" cy="10.5" r="5.5"/><path d="M15 15l4.5 4.5"/><path d="M8.5 10.5h4"/>'),
+  download: svg('<path d="M12 4v10"/><path d="M8 10.5l4 4 4-4"/><path d="M5 19h14"/>'),
+  command: svg('<path d="M9 6.5a2.5 2.5 0 10-2.5 2.5H9V6.5zM15 6.5a2.5 2.5 0 112.5 2.5H15V6.5zM9 17.5A2.5 2.5 0 116.5 15H9v2.5zM15 17.5a2.5 2.5 0 102.5-2.5H15v2.5z"/><rect x="9" y="9" width="6" height="6" rx="1"/>'),
+  pin: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z"/><path d="M12 14v6"/>'),
+  pinFill: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z" fill="currentColor"/><path d="M12 14v6"/>'),
+  star: svg('<path d="M12 4l2.4 5 5.4.7-4 3.8 1 5.4L12 16.3 7.2 18.9l1-5.4-4-3.8 5.4-.7L12 4z"/>'),
+  starFill: svg('<path d="M12 4l2.4 5 5.4.7-4 3.8 1 5.4L12 16.3 7.2 18.9l1-5.4-4-3.8 5.4-.7L12 4z" fill="currentColor"/>'),
+  moon: svg('<path d="M19 14.5A7.5 7.5 0 019.5 5a7.5 7.5 0 109.5 9.5z"/>'),
+  archive: svg('<rect x="3.5" y="4.5" width="17" height="4.5" rx="1.5"/><path d="M5 9v9a2 2 0 002 2h10a2 2 0 002-2V9"/><path d="M10 13h4"/>'),
+  trash: svg('<path d="M4.5 7h15"/><path d="M9.5 7V5h5v2"/><path d="M6.5 7l.8 12a2 2 0 002 1.8h5.4a2 2 0 002-1.8l.8-12"/>'),
+  edit: svg('<path d="M4 20l4.2-1L19 8.2 15.8 5 5 15.8 4 20z"/><path d="M13.8 7l3.2 3.2"/>'),
+  folder: svg('<path d="M3.5 7.5a2 2 0 012-2h4l2 2.2h7a2 2 0 012 2V17a2 2 0 01-2 2h-13a2 2 0 01-2-2V7.5z"/>'),
+  external: svg('<path d="M13 5h6v6"/><path d="M19 5l-8 8"/><path d="M17 14v4a1.5 1.5 0 01-1.5 1.5h-10A1.5 1.5 0 014 18V8a1.5 1.5 0 011.5-1.5H9"/>'),
+  gauge: svg('<path d="M4.5 16.5a8.5 8.5 0 1115 0"/><path d="M12 13l4-4"/><circle cx="12" cy="13.5" r="1.4" fill="currentColor" stroke="none"/>'),
+  info: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".9" fill="currentColor" stroke="none"/>'),
+  check: svg('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
+  alert: svg('<path d="M12 4l9 15.5H3L12 4z"/><path d="M12 10v4"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/>'),
+  clock: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
+  doc: svg('<path d="M7 3.5h7l4 4V20a1.5 1.5 0 01-1.5 1.5h-9.5A1.5 1.5 0 015 20V5a1.5 1.5 0 012-1.5z"/><path d="M14 3.5V8h4"/>'),
+  dot: svg('<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>'),
+};
+
+/* ------------------------------------------------------------------ */
+/* Utilities                                                           */
+/* ------------------------------------------------------------------ */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const STATE_LABEL = { live: '活跃', warm: '温存', cold: '冷存', archived: '归档' };
+const ENGINE_LABEL = { bing: '必应', google: 'Google', duckduckgo: 'DuckDuckGo', baidu: '百度' };
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch (e) {
+    return '';
+  }
+}
+
+function fmtRel(ts) {
+  if (!ts) return '';
+  const diff = Math.max(0, Date.now() - ts);
+  const s = Math.floor(diff / 1000);
+  if (s < 60) return '刚刚';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分钟前`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} 小时前`;
+  const d = Math.floor(h / 24);
+  if (d === 1) return '昨天';
+  if (d < 7) return `${d} 天前`;
+  const dt = new Date(ts);
+  return `${dt.getMonth() + 1} 月 ${dt.getDate()} 日`;
+}
+
+function fmtIdle(secs) {
+  secs = Math.max(0, Math.floor(secs || 0));
+  if (secs < 60) return `${secs} 秒`;
+  if (secs < 3600) return `${Math.floor(secs / 60)} 分 ${secs % 60} 秒`;
+  return `${Math.floor(secs / 3600)} 小时 ${Math.floor((secs % 3600) / 60)} 分`;
+}
+
+function fmtSize(mb) {
+  if (mb >= 1024) return `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB`;
+  return `${Math.round(mb)} MB`;
+}
+
+function hl(text, q) {
+  const safe = esc(text || '');
+  if (!q) return safe;
+  const re = new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'ig');
+  return safe.replace(re, '<mark>$1</mark>');
+}
+
+function favWrap(node, cls = '') {
+  const host = node.domain || hostOf(node.url) || '?';
+  const clean = host.replace(/^www\./, '');
+  const letter = (clean[0] || '?').toUpperCase();
+  const hue = [...host].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
+  const favicon = node.favicon || (host ? `https://${host}/favicon.ico` : '');
+  const img = favicon ? `<img src="${esc(favicon)}" alt="" draggable="false">` : '';
+  return `<span class="fav-wrap ${cls}">${img}<span class="fav-fallback" style="--h:${hue}">${esc(letter)}</span></span>`;
+}
+
+document.addEventListener(
+  'error',
+  (e) => {
+    const t = e.target;
+    if (t && t.tagName === 'IMG' && t.parentElement && t.parentElement.classList.contains('fav-wrap')) {
+      t.parentElement.classList.add('err');
+    }
+  },
+  true
+);
+
+/* ------------------------------------------------------------------ */
+/* State                                                               */
+/* ------------------------------------------------------------------ */
+const S = {
+  snap: null,
+  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'downloads' | 'confirm'
+  wsMenuOpen: false,
+  wsCreating: false,
+  renamingGroup: null,
+  omniQuery: '',
+  omniItems: [],
+  omniSel: 0,
+  palQuery: '',
+  palItems: [],
+  palSel: 0,
+  find: { open: false, query: '', count: 0, index: -1 },
+  confirmData: null,
+  ctxItems: [],
+  dragId: null,
+  wlDraft: '',
+  toasts: [],
+  toastSeq: 0,
+};
+
+function allNodes() {
+  const s = S.snap;
+  if (!s) return [];
+  const out = [];
+  for (const g of s.groups) for (const n of g.nodes) out.push(n);
+  return out;
+}
+
+function findNode(id) {
+  const s = S.snap;
+  if (!s) return null;
+  for (const g of s.groups) for (const n of g.nodes) if (n.id === id) return n;
+  for (const n of s.pinned) if (n.id === id) return n;
+  return null;
+}
+
+function activeNode() {
+  return S.snap && S.snap.active_tab ? findNode(S.snap.active_tab) : null;
+}
+
+function sidebarPx() {
+  return S.snap && S.snap.settings.sidebar_collapsed ? 76 : 288;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sidebar                                                             */
+/* ------------------------------------------------------------------ */
+function budgetChipHtml(s) {
+  const b = s.budget;
+  const pct = Math.min(100, b.cap ? (b.loaded / b.cap) * 100 : 0);
+  const over = b.loaded > b.cap;
+  return `<button class="budget-chip ${over ? 'over' : ''}" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)">
+    <div class="chip-top">
+      <span class="chip-mem"><span class="live-pip"></span>${Math.round(b.total_mb)} MB</span>
+      <span class="chip-load">${b.loaded} / ${b.cap} 已加载</span>
+    </div>
+    <div class="chip-meter"><i style="width:${pct}%"></i></div>
+    <div class="chip-sub">活跃 ${b.live} · 温存 ${b.warm} · 冷存 ${b.cold} · 归档 ${b.archived}</div>
+    <span class="rail-mem">${Math.round(b.total_mb)}<small>${b.loaded}/${b.cap}</small></span>
+  </button>`;
+}
+
+function pinTileHtml(n, activeId) {
+  return `<button class="pin-tile state-${n.state} ${n.id === activeId ? 'active' : ''}" data-action="activate" data-id="${n.id}" data-ctx="tab" title="${esc(n.title)}">
+    ${favWrap(n, 'lg')}<span class="pin-dot"></span>
+  </button>`;
+}
+
+function tabRowHtml(n, depth, activeId) {
+  const flags = [];
+  if (n.pinned) flags.push(`<span class="flag-pin" title="固定">${ICONS.pinFill}</span>`);
+  if (n.retained) flags.push(`<span class="flag-keep" title="已保留：关闭后归档">${ICONS.starFill}</span>`);
+  const status = n.loading ? '<span class="spinner"></span>' : '<span class="state-dot"></span>';
+  return `<div class="tab-row state-${n.state} ${n.id === activeId ? 'active' : ''} ${depth ? 'child' : ''}"
+      draggable="true" data-action="activate" data-id="${n.id}" data-ctx="tab" data-group="${n.group_id}">
+    ${favWrap(n)}
+    <span class="tab-title">${esc(n.title || n.domain || n.url)}</span>
+    <span class="tab-flags">${flags.join('')}</span>
+    <span class="tab-status">${status}</span>
+    <button class="tab-close" data-action="close-tab" data-id="${n.id}" title="关闭 (${MOD()}W)">${ICONS.x}</button>
+  </div>`;
+}
+
+function groupHtml(g, activeId, runningIds) {
+  const nodes = g.nodes;
+  const idSet = new Set(nodes.map((n) => n.id));
+  const children = new Map();
+  for (const n of nodes) {
+    if (n.parent_id && idSet.has(n.parent_id) && n.parent_id !== n.id) {
+      if (!children.has(n.parent_id)) children.set(n.parent_id, []);
+      children.get(n.parent_id).push(n);
+    }
+  }
+  const roots = nodes.filter((n) => !(n.parent_id && idSet.has(n.parent_id) && n.parent_id !== n.id));
+  const rendered = new Set();
+  const rows = [];
+  for (const n of roots) {
+    rows.push(tabRowHtml(n, 0, activeId));
+    rendered.add(n.id);
+    for (const c of children.get(n.id) || []) {
+      if (!rendered.has(c.id)) {
+        rows.push(tabRowHtml(c, 1, activeId));
+        rendered.add(c.id);
+      }
+    }
+  }
+  for (const n of nodes) if (!rendered.has(n.id)) rows.push(tabRowHtml(n, 0, activeId));
+
+  const liveCount = nodes.filter((n) => runningIds.has(n.id)).length;
+  const renaming = S.renamingGroup === g.id;
+  const nameHtml = renaming
+    ? `<input class="rename-input" data-rename-group="${g.id}" value="${esc(g.name)}" maxlength="40" spellcheck="false" />`
+    : `<span class="group-name">${esc(g.name)}</span>`;
+
+  let empty = '';
+  if (!nodes.length && g.kind === 'inbox') empty = `<div class="group-empty">还没有标签。按 ${MOD()}T 新建，或在上方输入网址。</div>`;
+  else if (!nodes.length && g.kind === 'archive') empty = `<div class="group-empty">关闭「已保留」或固定的标签后，会归档到这里。</div>`;
+  else if (!nodes.length && g.kind === 'custom') empty = `<div class="group-empty">把标签拖到这个分组里。</div>`;
+
+  return `<section class="group kind-${g.kind} ${g.collapsed ? 'collapsed' : ''}" data-group-id="${g.id}">
+    <div class="group-head" data-action="toggle-group" data-id="${g.id}" data-ctx="group" data-group-id="${g.id}">
+      <span class="chev">${ICONS.chevD}</span>
+      ${nameHtml}
+      <span class="group-count">${nodes.length}</span>
+      ${liveCount ? `<span class="group-live"><i></i>${liveCount}</span>` : ''}
+      <span class="spacer"></span>
+      <button class="g-act" data-action="group-menu" data-id="${g.id}" title="分组操作">${ICONS.dot}</button>
+    </div>
+    <div class="group-body" data-group-id="${g.id}">${rows.join('')}${empty}</div>
+  </section>`;
+}
+
+function wsMenuHtml(s) {
+  const rows = s.workspaces
+    .map(
+      (w) => `<div class="ws-row ${w.id === s.active_workspace ? 'current' : ''}" data-action="switch-ws" data-id="${w.id}">
+        <span class="ws-dot" style="opacity:${w.id === s.active_workspace ? 1 : 0.35}"></span>
+        <span class="ws-name">${esc(w.name)}</span>
+        ${w.id === s.active_workspace ? `<span style="color:var(--pine);display:grid;place-items:center">${ICONS.check}</span>` : ''}
+        ${s.workspaces.length > 1 && w.id !== s.active_workspace ? `<button class="mini-act" data-action="delete-ws" data-id="${w.id}" title="删除工作区">${ICONS.trash}</button>` : ''}
+      </div>`
+    )
+    .join('');
+  const create = S.wsCreating
+    ? `<input class="ws-input" data-new-ws placeholder="工作区名称，回车创建" maxlength="24" spellcheck="false" />`
+    : `<button class="ws-new" data-action="new-ws">${ICONS.plus}新建工作区</button>`;
+  return `<div class="ws-menu">
+    <div class="ws-menu-label">工作区</div>
+    ${rows}
+    <div class="ws-sep"></div>
+    ${create}
+  </div>`;
+}
+
+function renderSidebar() {
+  const s = S.snap;
+  if (!s) return;
+  const sidebar = $('#sidebar');
+  const collapsed = !!s.settings.sidebar_collapsed;
+  const oldScroll = sidebar.querySelector('.side-scroll');
+  const prevScroll = oldScroll ? oldScroll.scrollTop : 0;
+  const activeId = s.active_tab;
+  const ws = s.workspaces.find((w) => w.id === s.active_workspace) || { name: '工作区' };
+  const runningIds = new Set(s.budget.loaded_tabs.map((t) => t.id));
+
+  document.body.classList.toggle('collapsed', collapsed);
+  document.body.classList.toggle('mac', IS_MAC);
+  document.documentElement.style.setProperty('--sidebar-w', collapsed ? '76px' : '288px');
+
+  let html = '';
+  if (collapsed) {
+    const pinnedIds = new Set(s.pinned.map((n) => n.id));
+    const loadedNodes = s.budget.loaded_tabs
+      .map((t) => findNode(t.id))
+      .filter((n) => n && !pinnedIds.has(n.id));
+    html = `
+      <div class="side-head">
+        <button class="brand" data-action="expand-sidebar" title="展开侧栏 (${MOD()}B)">
+          <span class="brand-mark">${ICONS.branch}</span>
+        </button>
+      </div>
+      <div class="side-scroll">
+        <button class="rail-item rail-new" data-action="new-tab-rail" title="新建标签页 (${MOD()}T)">${ICONS.plus}</button>
+        ${s.pinned.map((n) => `<button class="rail-item state-${n.state} ${n.id === activeId ? 'active' : ''}" data-action="activate" data-id="${n.id}" title="${esc(n.title)}">${favWrap(n)}</button>`).join('')}
+        ${loadedNodes.length ? '<div class="rail-sep"></div>' : ''}
+        ${loadedNodes.map((n) => `<button class="rail-item state-${n.state} ${n.id === activeId ? 'active' : ''}" data-action="activate" data-id="${n.id}" title="${esc(n.title)}">${favWrap(n)}</button>`).join('')}
+      </div>
+      <div class="toasts" id="toasts"></div>
+      ${budgetChipHtml(s)}`;
+  } else {
+    html = `
+      <div class="side-head">
+        <div class="brand">
+          <span class="brand-mark">${ICONS.branch}</span>
+          <span><div class="brand-name">栖枝</div><div class="brand-sub">Qizhi</div></span>
+        </div>
+        <span class="spacer"></span>
+        <button class="icon-btn collapse-btn" data-action="collapse-sidebar" title="折叠侧栏 (${MOD()}B)">${ICONS.sidebar}</button>
+      </div>
+      <div class="ws-switch">
+        <button class="ws-pill" data-action="toggle-ws-menu">
+          <span class="ws-dot"></span>
+          <span class="ws-name">${esc(ws.name)}</span>
+          <span class="ws-count">${allNodes().filter((n) => n.state !== 'archived').length}</span>
+          <span class="chev">${ICONS.chevD}</span>
+        </button>
+        ${S.wsMenuOpen ? wsMenuHtml(s) : ''}
+      </div>
+      <div class="side-scroll">
+        ${s.pinned.length ? `<div class="side-label">固定 <span class="count">${s.pinned.length}</span></div>
+          <div class="pinned-grid">${s.pinned.map((n) => pinTileHtml(n, activeId)).join('')}</div>` : ''}
+        ${s.groups.map((g) => groupHtml(g, activeId, runningIds)).join('')}
+        <button class="new-group-btn" data-action="new-group">${ICONS.plus}新建分组</button>
+      </div>
+      <div class="toasts" id="toasts"></div>
+      ${budgetChipHtml(s)}`;
+  }
+  sidebar.className = 'sidebar' + (collapsed ? ' rail' : '');
+  sidebar.innerHTML = html;
+  const sc = sidebar.querySelector('.side-scroll');
+  if (sc) sc.scrollTop = prevScroll;
+  renderToasts();
+  if (S.renamingGroup) {
+    const inp = sidebar.querySelector('[data-rename-group]');
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+  if (S.wsCreating) {
+    const inp = sidebar.querySelector('[data-new-ws]');
+    if (inp) inp.focus();
+  }
+}
+
+function updateBudgetUI() {
+  const s = S.snap;
+  if (!s) return;
+  const old = $('.budget-chip');
+  if (old) old.outerHTML = budgetChipHtml(s);
+  const pill = $('#mem-pill');
+  if (pill) {
+    const t = pill.querySelector('.mem-text');
+    if (t) t.textContent = `${Math.round(s.budget.total_mb)} MB`;
+    pill.classList.toggle('warn', s.budget.loaded > s.budget.cap);
+  }
+  if (S.overlay === 'budget') renderBudget(false);
+}
+
+/* ------------------------------------------------------------------ */
+/* Topbar                                                              */
+/* ------------------------------------------------------------------ */
+function initTopbar() {
+  const tb = $('#topbar');
+  tb.innerHTML = `
+    <div class="nav-btns">
+      <button class="nav-btn" id="btn-back" title="后退 (${MOD()}${ALT()}←)">${ICONS.back}</button>
+      <button class="nav-btn" id="btn-fwd" title="前进 (${MOD()}${ALT()}→)">${ICONS.fwd}</button>
+      <button class="nav-btn" id="btn-reload" title="刷新 (${MOD()}R)">${ICONS.reload}</button>
+    </div>
+    <div class="omnibox" id="omnibox">
+      <span class="omni-lead" id="omni-lead">${ICONS.globe}</span>
+      <input id="addr" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="搜索或输入网址" />
+      <div class="omni-right" id="omni-right"></div>
+    </div>
+    <div class="top-actions" id="top-actions">
+      <button class="icon-btn" data-action="open-find" title="页内查找 (${MOD()}F)">${ICONS.find}</button>
+      <button class="icon-btn" data-action="open-downloads" title="下载内容 (${MOD()}J)">${ICONS.download}</button>
+      <button class="mem-pill" id="mem-pill" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)"><span class="pip"></span><span class="mem-text">— MB</span></button>
+      <button class="icon-btn" data-action="open-palette" title="命令面板 (${MOD()}K)">${ICONS.command}</button>
+    </div>
+    <div class="findbar" id="findbar">
+      ${ICONS.find}
+      <input id="find-input" type="text" placeholder="在页面中查找" spellcheck="false" autocomplete="off" />
+      <span class="find-count" id="find-count"></span>
+      <button class="find-btn" id="find-prev" title="上一个 (⇧↵)">${ICONS.chevU}</button>
+      <button class="find-btn" id="find-next" title="下一个 (↵)">${ICONS.chevD}</button>
+      <button class="find-btn" id="find-close" title="关闭 (esc)">${ICONS.x}</button>
+    </div>
+    <div class="progress" id="progress"></div>`;
+
+  const addr = $('#addr');
+  addr.addEventListener('focus', () => {
+    addr.select();
+    openOmni();
+  });
+  addr.addEventListener('input', () => {
+    S.omniQuery = addr.value;
+    S.omniSel = 0;
+    scheduleOmni();
+  });
+  addr.addEventListener('keydown', onOmniKey);
+  addr.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (S.overlay === 'omnibox' && document.activeElement !== addr) closeOverlay();
+    }, 0);
+  });
+  $('#omnibox').addEventListener('mousedown', (e) => {
+    if (e.target.tagName !== 'INPUT' && !e.target.closest('button')) {
+      e.preventDefault();
+      addr.focus();
+    }
+  });
+
+  $('#btn-back').addEventListener('click', () => {
+    const a = activeNode();
+    if (a) runCmd('go_back', { id: a.id });
+  });
+  $('#btn-fwd').addEventListener('click', () => {
+    const a = activeNode();
+    if (a) runCmd('go_forward', { id: a.id });
+  });
+  $('#btn-reload').addEventListener('click', () => {
+    const a = activeNode();
+    if (a) runCmd('reload', { id: a.id });
+  });
+
+  const fi = $('#find-input');
+  let findTimer = null;
+  fi.addEventListener('input', () => {
+    S.find.query = fi.value;
+    clearTimeout(findTimer);
+    if (!S.find.query) {
+      S.find.count = 0;
+      S.find.index = -1;
+      updateFindUI();
+      const a = activeNode();
+      if (a) invoke('clear_find', { id: a.id }).catch(() => {});
+      return;
+    }
+    findTimer = setTimeout(() => runFind(true), 110);
+  });
+  fi.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runFind(!e.shiftKey);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeFind();
+    }
+  });
+  $('#find-prev').addEventListener('click', () => runFind(false));
+  $('#find-next').addEventListener('click', () => runFind(true));
+  $('#find-close').addEventListener('click', () => closeFind());
+}
+
+function updateTopbar() {
+  const s = S.snap;
+  if (!s) return;
+  const b = s.budget;
+  const active = activeNode();
+  const addr = $('#addr');
+  if (document.activeElement !== addr && S.overlay !== 'omnibox') {
+    addr.value = active ? active.url : '';
+  }
+  addr.placeholder = active ? '搜索或输入网址' : '搜索或输入网址，回车打开';
+  const lead = $('#omni-lead');
+  if (active) {
+    const secure = active.url.startsWith('https://');
+    lead.className = 'omni-lead' + (secure ? ' secure' : '');
+    lead.innerHTML = secure ? ICONS.lock : ICONS.globe;
+  } else {
+    lead.className = 'omni-lead';
+    lead.innerHTML = ICONS.search;
+  }
+  const back = $('#btn-back');
+  const fwd = $('#btn-fwd');
+  const reload = $('#btn-reload');
+  back.disabled = !active || !active.can_back;
+  fwd.disabled = !active || !active.can_forward;
+  reload.classList.toggle('spin', !!(active && active.loading));
+  reload.disabled = !active;
+  $('#progress').classList.toggle('on', !!(active && active.loading));
+
+  let right = '';
+  if (active) {
+    right += active.retained
+      ? `<button class="omni-btn on" data-action="toggle-retain" title="已保留：关闭后归档">${ICONS.starFill}</button>`
+      : `<button class="omni-btn" data-action="toggle-retain" title="保留标签（关闭后归档）">${ICONS.star}</button>`;
+    if (Math.abs((active.zoom || 1) - 1) > 0.001) {
+      right += `<button class="zoom-pill" data-action="zoom-reset" title="恢复 100%">${Math.round(active.zoom * 100)}%</button>`;
+    }
+  }
+  right += `<span class="omni-kbd"><kbd>${MOD()} K</kbd></span>`;
+  const or = $('#omni-right');
+  if (or.dataset.sig !== right) {
+    or.innerHTML = right;
+    or.dataset.sig = right;
+  }
+  const pill = $('#mem-pill');
+  const mt = pill.querySelector('.mem-text');
+  if (mt) mt.textContent = `${Math.round(b.total_mb)} MB`;
+  pill.classList.toggle('warn', b.loaded > b.cap);
+  $('#topbar').classList.toggle('finding', S.find.open);
+}
+
+/* ------------------------------------------------------------------ */
+/* Start page                                                          */
+/* ------------------------------------------------------------------ */
+function branchArt() {
+  return `<svg class="sp-art" viewBox="0 0 420 420" fill="none" aria-hidden="true">
+    <path d="M360 410C320 340 296 280 250 200C228 160 204 122 170 66" stroke="#2f6b4f" stroke-width="2.4" stroke-linecap="round" opacity=".45"/>
+    <path d="M292 300C258 286 226 288 196 308" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <path d="M232 172C202 164 172 168 146 186" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <path d="M188 92C212 78 240 74 268 82" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <ellipse cx="250" cy="200" rx="34" ry="13" transform="rotate(-38 250 200)" fill="#2f6b4f" opacity=".16"/>
+    <ellipse cx="204" cy="126" rx="30" ry="11" transform="rotate(24 204 126)" fill="#2f6b4f" opacity=".13"/>
+    <ellipse cx="300" cy="262" rx="30" ry="11" transform="rotate(-22 300 262)" fill="#2f6b4f" opacity=".14"/>
+    <ellipse cx="170" cy="182" rx="26" ry="10" transform="rotate(-34 170 182)" fill="#2f6b4f" opacity=".12"/>
+    <ellipse cx="150" cy="64" rx="24" ry="9" transform="rotate(30 150 64)" fill="#2f6b4f" opacity=".13"/>
+    <ellipse cx="292" cy="118" rx="22" ry="8.5" transform="rotate(-14 292 118)" fill="#b0771c" opacity=".14"/>
+    <ellipse cx="118" cy="242" rx="24" ry="9" transform="rotate(18 118 242)" fill="#b0771c" opacity=".12"/>
+    <circle cx="334" cy="168" r="4" fill="#b0771c" opacity=".3"/>
+    <circle cx="128" cy="140" r="3" fill="#2f6b4f" opacity=".3"/>
+  </svg>`;
+}
+
+function renderStartPage() {
+  const sp = $('#startpage');
+  const s = S.snap;
+  if (!s) return;
+  if (s.active_tab) {
+    sp.classList.add('hidden');
+    sp.innerHTML = '';
+    return;
+  }
+  sp.classList.remove('hidden');
+  const now = new Date();
+  const h = now.getHours();
+  const greet = h < 5 ? '夜深了' : h < 9 ? '早上好' : h < 12 ? '上午好' : h < 14 ? '中午好' : h < 18 ? '下午好' : '晚上好';
+  const days = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+  const dateStr = `${now.getFullYear()} 年 ${now.getMonth() + 1} 月 ${now.getDate()} 日 · ${days[now.getDay()]}`;
+  const nodes = allNodes()
+    .filter((n) => n.state !== 'archived')
+    .sort((a, b) => b.accessed_at - a.accessed_at);
+  const recent = nodes.slice(0, 5);
+  const ws = s.workspaces.find((w) => w.id === s.active_workspace);
+
+  const recentHtml = recent.length
+    ? recent
+        .map(
+          (n) => `<button class="sp-row" data-action="activate" data-id="${n.id}">
+            ${favWrap(n)}
+            <span class="t">${esc(n.title || n.domain || n.url)}</span>
+            <span class="badge ${n.state}">${STATE_LABEL[n.state] || n.state}</span>
+          </button>`
+        )
+        .join('')
+    : `<div class="sp-empty">还没有标签。在上方输入网址或搜索，新标签会落进「${esc(ws ? ws.name : '')} / 收件箱」。</div>`;
+
+  const shortcuts = [
+    [`新建标签页`, `${MOD()} T`],
+    [`命令面板`, `${MOD()} K`],
+    [`聚焦地址栏`, `${MOD()} L`],
+    [`页内查找`, `${MOD()} F`],
+    [`资源与预算`, `${MOD()} ⇧ M`],
+    [`折叠侧栏`, `${MOD()} B`],
+    [`后退 / 前进`, `${MOD()} ${ALT()} ← →`],
+    [`切换标签页`, `Ctrl ⇥`],
+  ]
+    .map(([label, k]) => `<div class="sp-shortcut"><span>${label}</span><kbd>${k}</kbd></div>`)
+    .join('');
+
+  sp.innerHTML = `
+    <div class="sp-inner">
+      <div class="sp-date">${dateStr}</div>
+      <h1 class="sp-greet">${greet}<span class="accent">。</span></h1>
+      <p class="sp-sub">标签有枝可栖。输入网址、搜索，或按 ${MOD()} K 在标签与历史里找东西。</p>
+      <button class="sp-search" data-action="focus-omnibox">
+        <span class="ico">${ICONS.search}</span>
+        <span class="ph">搜索或输入网址…</span>
+        <span class="keys"><kbd>${MOD()}</kbd><kbd>L</kbd></span>
+      </button>
+      <div class="sp-cards">
+        <div class="sp-card">
+          <div class="sp-card-title">继续浏览 <span>${recent.length ? '最近访问' : ''}</span></div>
+          ${recentHtml}
+        </div>
+        <div class="sp-card">
+          <div class="sp-card-title">快捷键</div>
+          <div class="sp-shortcuts">${shortcuts}</div>
+        </div>
+      </div>
+      <div class="sp-tips">
+        <span><b>标签 GC</b> 隐藏 3 分钟温存、15 分钟冷存，内存不随标签数无界增长</span>
+        <span><b>两级树</b> 工作区 → 分组 → 标签，收件箱与已归档内置</span>
+      </div>
+    </div>
+    ${branchArt()}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands & items                                                    */
+/* ------------------------------------------------------------------ */
+const COMMANDS = [
+  { id: 'new-tab', title: '新建标签页', sub: '回到起始页，开始新的浏览', kbd: () => `${MOD()}T`, icon: 'plus', keywords: 'new tab xinjian xinbiaoqian', run: async () => { await closeOverlayThen(() => invoke('new_tab')); } },
+  { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
+  { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
+  { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
+  { id: 'sidebar', title: '折叠 / 展开侧栏', sub: '切换为图标条或完整侧栏', kbd: () => `${MOD()}B`, icon: 'sidebar', keywords: 'sidebar celan', run: async () => { await closeOverlay(); toggleSidebar(); } },
+  { id: 'pin', title: '固定 / 取消固定当前标签', sub: '固定标签永不自动回收', icon: 'pin', keywords: 'pin guding', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('toggle_pin', { id: a.id }); } },
+  { id: 'retain', title: '保留 / 取消保留当前标签', sub: '保留的标签关闭时归档而不是删除', icon: 'star', keywords: 'retain baoliu shoucang', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('toggle_retained', { id: a.id }); } },
+  { id: 'reload', title: '刷新当前页面', sub: '重新加载当前标签页', kbd: () => `${MOD()}R`, icon: 'reload', keywords: 'reload shuaxin', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('reload', { id: a.id }); } },
+];
+
+async function runCmd(cmd, args) {
+  try {
+    const res = await invoke(cmd, args || {});
+    if (res && res.groups) setSnapshot(res);
+    return res;
+  } catch (e) {
+    toast('error', '操作失败', String(e && e.message ? e.message : e));
+    return null;
+  }
+}
+
+async function activateTab(id, archived = false) {
+  if (S.overlay) {
+    await closeOverlayThen(() => (archived ? invoke('open_archived', { id }) : invoke('activate_tab', { id })));
+    return;
+  }
+  const res = archived ? await invoke('open_archived', { id }) : await invoke('activate_tab', { id });
+  setSnapshot(res);
+}
+
+async function closeTab(id) {
+  const snap = await runCmd('close_tab', { id });
+  return snap;
+}
+
+async function toggleSidebar() {
+  if (!S.snap) return;
+  await runCmd('set_sidebar', { collapsed: !S.snap.settings.sidebar_collapsed });
+}
+
+async function newTabFromShell() {
+  if (S.overlay) {
+    await closeOverlayThen(() => invoke('new_tab'));
+    return;
+  }
+  const snap = await runCmd('new_tab');
+  if (snap) focusOmni(true);
+}
+
+async function openForceNew(url) {
+  if (S.overlay) await closeOverlayThen(() => invoke('open_url', { url, opts: { forceNew: true } }));
+  else setSnapshot(await invoke('open_url', { url, opts: { forceNew: true } }));
+}
+
+function tabItem(n, q) {
+  return {
+    type: 'tab',
+    id: n.id,
+    title: n.title || n.domain || n.url,
+    url: n.url,
+    domain: n.domain,
+    state: n.state,
+    sub: n.path ? `${n.path} · ${n.url}` : n.url,
+    group: q ? '标签' : '最近标签',
+  };
+}
+
+async function buildItems(q) {
+  const s = S.snap;
+  const items = [];
+  if (!s) return items;
+  const query = (q || '').trim();
+  const lower = query.toLowerCase();
+  const engine = s.settings.search_engine || 'bing';
+
+  if (query) {
+    const looksUrl = !/\s/.test(query) && /^(https?:\/\/|localhost(:\d+)?(\/|$)|[\w-]+(\.[\w-]+)+(\/.*)?$)/i.test(query);
+    items.push({
+      type: 'go',
+      looksUrl,
+      title: looksUrl ? `打开 ${query}` : `搜索 “${query}”`,
+      sub: looksUrl ? '在地址栏中打开' : `使用 ${ENGINE_LABEL[engine] || '必应'} 搜索`,
+      value: query,
+      group: '建议',
+    });
+  }
+
+  // local tabs from snapshot
+  const seen = new Set();
+  const local = [];
+  for (const n of [...allNodes(), ...s.pinned]) {
+    if (seen.has(n.id)) continue;
+    seen.add(n.id);
+    if (!query || (n.title || '').toLowerCase().includes(lower) || (n.url || '').toLowerCase().includes(lower)) {
+      local.push(n);
+    }
+  }
+  local.sort((a, b) => b.accessed_at - a.accessed_at);
+  const localPick = (query ? local : local.filter((n) => n.state !== 'archived')).slice(0, query ? 5 : 6);
+  for (const n of localPick) items.push(tabItem(n, query));
+
+  // backend search (all workspaces + history)
+  if (query) {
+    try {
+      const res = await invoke('search', { query });
+      const have = new Set(items.filter((i) => i.type === 'tab').map((i) => i.id));
+      for (const t of res.tabs || []) {
+        if (have.has(t.id)) continue;
+        have.add(t.id);
+        items.push({
+          type: 'tab',
+          id: t.id,
+          title: t.title,
+          url: t.url,
+          domain: t.domain,
+          state: t.state,
+          sub: `${t.path} · ${t.url}`,
+          group: '标签',
+        });
+      }
+      for (const h of res.history || []) {
+        items.push({
+          type: 'history',
+          title: h.title || h.url,
+          url: h.url,
+          domain: hostOf(h.url),
+          sub: h.url,
+          group: '历史',
+        });
+      }
+    } catch (e) {}
+  }
+
+  for (const c of COMMANDS) {
+    if (!query || c.title.toLowerCase().includes(lower) || (c.keywords || '').includes(lower)) {
+      items.push({
+        type: 'command',
+        id: c.id,
+        title: c.title,
+        sub: c.sub,
+        kbd: c.kbd ? c.kbd() : '',
+        icon: c.icon,
+        group: '命令',
+        run: c.run,
+      });
+    }
+  }
+  return items.slice(0, 30);
+}
+
+function itemHtml(it, idx, selected) {
+  let ico = '';
+  if (it.type === 'go') {
+    ico = `<span class="li-ico ${it.looksUrl ? 'go' : 'search'}">${it.looksUrl ? ICONS.globe : ICONS.search}</span>`;
+  } else if (it.type === 'tab') {
+    ico = `<span class="li-ico">${favWrap({ domain: it.domain, url: it.url })}</span>`;
+  } else if (it.type === 'history') {
+    ico = `<span class="li-ico">${ICONS.clock}</span>`;
+  } else {
+    ico = `<span class="li-ico">${ICONS[it.icon] || ICONS.command}</span>`;
+  }
+  const meta =
+    it.type === 'tab'
+      ? `<span class="badge-state ${it.state}">${STATE_LABEL[it.state] || it.state}</span>`
+      : it.type === 'go'
+      ? `<span class="li-kbd">↵</span>`
+      : it.kbd
+      ? `<span class="li-kbd">${esc(it.kbd)}</span>`
+      : '';
+  const q = S.overlay === 'palette' ? S.palQuery.trim() : S.omniQuery.trim();
+  return `<div class="list-item ${selected ? 'sel' : ''}" data-item-idx="${idx}">
+    ${ico}
+    <div class="li-main">
+      <div class="li-title">${it.type === 'go' ? esc(it.title) : hl(it.title, q)}</div>
+      ${it.sub ? `<div class="li-sub">${esc(it.sub)}</div>` : ''}
+    </div>
+    <div class="li-meta">${meta}</div>
+  </div>`;
+}
+
+function listHtml(items, sel) {
+  if (!items.length) return `<div class="pal-empty">没有匹配的标签、历史或命令</div>`;
+  let out = '';
+  let lastGroup = '';
+  items.forEach((it, idx) => {
+    if (it.group && it.group !== lastGroup) {
+      out += `<div class="list-label">${esc(it.group)}</div>`;
+      lastGroup = it.group;
+    }
+    out += itemHtml(it, idx, idx === sel);
+  });
+  return out;
+}
+
+async function executeItem(it) {
+  if (!it) return;
+  if (it.type === 'go') {
+    await closeOverlayThen(() => invoke('navigate', { input: it.value }));
+  } else if (it.type === 'tab') {
+    await closeOverlayThen(() => (it.state === 'archived' ? invoke('open_archived', { id: it.id }) : invoke('activate_tab', { id: it.id })));
+  } else if (it.type === 'history') {
+    await closeOverlayThen(() => invoke('navigate', { input: it.url }));
+  } else if (it.type === 'command') {
+    await it.run();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Overlays                                                            */
+/* ------------------------------------------------------------------ */
+const overlayRoot = $('#overlay-root');
+let overlayChain = Promise.resolve();
+function setNativeOverlay(open) {
+  overlayChain = overlayChain.then(() => invoke('set_overlay', { open }).catch(() => {}));
+  return overlayChain;
+}
+
+async function openOverlay(kind) {
+  const wasOpen = !!S.overlay;
+  S.overlay = kind;
+  if (!wasOpen) {
+    await setNativeOverlay(true);
+  }
+  renderOverlay();
+}
+
+async function closeOverlay() {
+  if (!S.overlay) return;
+  const wasOmni = S.overlay === 'omnibox';
+  S.overlay = null;
+  S.confirmData = null;
+  const ob = $('#omnibox');
+  if (ob) ob.classList.remove('focus');
+  overlayRoot.innerHTML = '';
+  if (wasOmni) {
+    const addr = $('#addr');
+    if (document.activeElement === addr) addr.blur();
+  }
+  await setNativeOverlay(false);
+  if (S.find.open) $('#find-input')?.focus();
+}
+
+/** Close the current overlay, run an action that may switch the active webview,
+ *  then reveal whatever tab is active afterwards. Avoids flashing the old page. */
+async function closeOverlayThen(fn) {
+  S.overlay = null;
+  S.confirmData = null;
+  const ob = $('#omnibox');
+  if (ob) ob.classList.remove('focus');
+  overlayRoot.innerHTML = '';
+  const addr = $('#addr');
+  if (addr && document.activeElement === addr) addr.blur();
+  let res;
+  try {
+    res = await fn();
+    if (res && res.groups) setSnapshot(res);
+  } catch (e) {
+    toast('error', '操作失败', String(e && e.message ? e.message : e));
+  }
+  await setNativeOverlay(false);
+  if (S.find.open) $('#find-input')?.focus();
+  return res;
+}
+
+function renderOverlay() {
+  if (!S.overlay) {
+    overlayRoot.innerHTML = '';
+    return;
+  }
+  if (S.overlay === 'omnibox') renderOmniPanel();
+  else if (S.overlay === 'palette') renderPalette();
+  else if (S.overlay === 'budget') renderBudget(true);
+  else if (S.overlay === 'downloads') renderDownloads();
+  else if (S.overlay === 'confirm') renderConfirm();
+}
+
+/* --- omnibox --- */
+let omniTimer = null;
+let omniSeq = 0;
+
+function scheduleOmni() {
+  clearTimeout(omniTimer);
+  omniTimer = setTimeout(refreshOmni, 70);
+}
+
+async function refreshOmni() {
+  const seq = ++omniSeq;
+  const q = S.omniQuery;
+  const items = await buildItems(q);
+  if (seq !== omniSeq) return;
+  S.omniItems = items;
+  if (S.omniSel >= items.length) S.omniSel = Math.max(0, items.length - 1);
+  if (S.overlay === 'omnibox') updateOmniList();
+}
+
+function renderOmniPanel() {
+  const addr = $('#addr');
+  const rect = addr.getBoundingClientRect();
+  if (!overlayRoot.querySelector('.omni-panel')) {
+    overlayRoot.innerHTML = `<div class="overlay-backdrop omni" data-close-overlay></div>
+      <div class="omni-panel" id="omni-panel" style="left:${Math.round(rect.left)}px; top:${Math.round(rect.bottom + 6)}px; width:${Math.round(rect.width)}px;">
+        <div class="list-scroll" id="omni-list"></div>
+        <div class="panel-foot">
+          <span class="hint"><kbd>↑↓</kbd> 选择</span>
+          <span class="hint"><kbd>↵</kbd> 打开</span>
+          <span class="hint"><kbd>esc</kbd> 关闭</span>
+          <span class="grow"></span>
+          <span id="omni-count"></span>
+        </div>
+      </div>`;
+    const panel = $('#omni-panel');
+    panel.addEventListener('mousedown', (e) => e.preventDefault());
+    panel.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-item-idx]');
+      if (row) executeItem(S.omniItems[+row.dataset.itemIdx]);
+    });
+    panel.addEventListener('mousemove', (e) => {
+      const row = e.target.closest('[data-item-idx]');
+      if (row && +row.dataset.itemIdx !== S.omniSel) {
+        S.omniSel = +row.dataset.itemIdx;
+        updateOmniList(false);
+      }
+    });
+  } else {
+    const panel = $('#omni-panel');
+    panel.style.left = `${Math.round(rect.left)}px`;
+    panel.style.top = `${Math.round(rect.bottom + 6)}px`;
+    panel.style.width = `${Math.round(rect.width)}px`;
+  }
+  updateOmniList();
+}
+
+function updateOmniList(scroll = true) {
+  const list = $('#omni-list');
+  if (!list) return;
+  list.innerHTML = listHtml(S.omniItems, S.omniSel);
+  const cnt = $('#omni-count');
+  if (cnt) cnt.textContent = S.omniItems.length ? `${S.omniItems.length} 项` : '';
+  if (scroll) {
+    const sel = list.querySelector('.list-item.sel');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function onOmniKey(e) {
+  if (e.isComposing || e.keyCode === 229) return;
+  const n = S.omniItems.length;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (n) {
+      S.omniSel = (S.omniSel + 1) % n;
+      updateOmniList();
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (n) {
+      S.omniSel = (S.omniSel - 1 + n) % n;
+      updateOmniList();
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const item = S.omniItems[S.omniSel];
+    if (item) executeItem(item);
+    else if (S.omniQuery.trim()) executeItem({ type: 'go', value: S.omniQuery.trim() });
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeOverlay();
+  }
+}
+
+async function openOmni() {
+  const ob = $('#omnibox');
+  if (ob) ob.classList.add('focus');
+  if (S.overlay !== 'omnibox') {
+    S.omniSel = 0;
+    await openOverlay('omnibox');
+  } else {
+    renderOverlay();
+  }
+  const addr = $('#addr');
+  S.omniQuery = addr ? addr.value.trim() : '';
+  refreshOmni();
+}
+
+function focusOmni(empty = false) {
+  const addr = $('#addr');
+  if (!addr) return;
+  if (S.overlay && S.overlay !== 'omnibox') closeOverlay();
+  if (empty) addr.value = '';
+  addr.focus();
+  addr.select();
+  if (S.overlay !== 'omnibox') openOmni();
+}
+
+/* --- palette --- */
+let palTimer = null;
+let palSeq = 0;
+
+function openPalette() {
+  S.palQuery = '';
+  S.palSel = 0;
+  if (S.overlay === 'palette') {
+    const inp = $('#pal-input');
+    if (inp) {
+      inp.value = '';
+      inp.focus();
+    }
+    refreshPalette();
+    return;
+  }
+  openOverlay('palette').then(() => {
+    const inp = $('#pal-input');
+    if (inp) {
+      inp.value = '';
+      inp.focus();
+    }
+    refreshPalette();
+  });
+}
+
+function renderPalette() {
+  if (!overlayRoot.querySelector('.palette')) {
+    overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+      <div class="palette">
+        <div class="pal-head">
+          <span class="lead">${ICONS.command}</span>
+          <input id="pal-input" type="text" placeholder="搜索标签、历史，或输入命令…" spellcheck="false" autocomplete="off" />
+          <kbd>esc</kbd>
+        </div>
+        <div class="list-scroll pal-list" id="pal-list"></div>
+        <div class="panel-foot">
+          <span class="hint"><kbd>↑↓</kbd> 选择</span>
+          <span class="hint"><kbd>↵</kbd> 打开</span>
+          <span class="hint"><kbd>esc</kbd> 关闭</span>
+          <span class="grow"></span>
+          <span>按意思找冷标签（语义搜索）将在接入 AI 通道后启用</span>
+        </div>
+      </div>`;
+    const inp = $('#pal-input');
+    inp.addEventListener('input', () => {
+      S.palQuery = inp.value;
+      S.palSel = 0;
+      clearTimeout(palTimer);
+      palTimer = setTimeout(refreshPalette, 70);
+    });
+    inp.addEventListener('keydown', onPalKey);
+    const list = $('#pal-list');
+    list.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-item-idx]');
+      if (row) executeItem(S.palItems[+row.dataset.itemIdx]);
+    });
+    list.addEventListener('mousemove', (e) => {
+      const row = e.target.closest('[data-item-idx]');
+      if (row && +row.dataset.itemIdx !== S.palSel) {
+        S.palSel = +row.dataset.itemIdx;
+        updatePalList(false);
+      }
+    });
+  }
+  updatePalList();
+}
+
+async function refreshPalette() {
+  const seq = ++palSeq;
+  const items = await buildItems(S.palQuery);
+  if (seq !== palSeq) return;
+  S.palItems = items;
+  if (S.palSel >= items.length) S.palSel = Math.max(0, items.length - 1);
+  if (S.overlay === 'palette') updatePalList();
+}
+
+function updatePalList(scroll = true) {
+  const list = $('#pal-list');
+  if (!list) return;
+  list.innerHTML = listHtml(S.palItems, S.palSel);
+  if (scroll) {
+    const sel = list.querySelector('.list-item.sel');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function onPalKey(e) {
+  if (e.isComposing || e.keyCode === 229) return;
+  const n = S.palItems.length;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (n) {
+      S.palSel = (S.palSel + 1) % n;
+      updatePalList();
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (n) {
+      S.palSel = (S.palSel - 1 + n) % n;
+      updatePalList();
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const item = S.palItems[S.palSel];
+    if (item) executeItem(item);
+    else if (S.palQuery.trim()) executeItem({ type: 'go', value: S.palQuery.trim() });
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeOverlay();
+  }
+}
+
+/* --- budget sheet --- */
+function platformLabel() {
+  return S.snap && S.snap.platform === 'macos' ? 'macOS · 系统 WebKit' : S.snap && S.snap.platform === 'windows' ? 'Windows · WebView2' : 'Linux · WebKitGTK';
+}
+
+function renderBudget(full) {
+  if (full) {
+    overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+      <aside class="sheet" id="budget-sheet">
+        <div class="sheet-head">
+          <h2>资源与预算</h2>
+          <span class="sub">${platformLabel()}</span>
+          <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
+        </div>
+        <div class="sheet-body" id="budget-body">
+          <div class="b-card" id="b-mem-card"></div>
+          <div class="b-card" id="b-count-card"></div>
+          <div class="b-card" id="b-loaded-card"></div>
+          <div class="b-card" id="b-policy-card"></div>
+          <div class="b-card" id="b-wl-card"></div>
+        </div>
+      </aside>`;
+    $('#b-policy-card').innerHTML = policyCardHtml();
+    $('#b-wl-card').innerHTML = wlCardHtml();
+  }
+  const b = S.snap.budget;
+  const mem = $('#b-mem-card');
+  if (mem) mem.innerHTML = memCardHtml(b);
+  const cnt = $('#b-count-card');
+  if (cnt) cnt.innerHTML = countCardHtml(b);
+  const loaded = $('#b-loaded-card');
+  if (loaded) loaded.innerHTML = loadedCardHtml(b);
+}
+
+function memCardHtml(b) {
+  const pct = Math.min(100, b.memory_budget_mb ? (b.total_mb / b.memory_budget_mb) * 100 : 0);
+  return `<div class="b-card-title">内存占用 <span class="extra">软预算 ${Math.round(b.memory_budget_mb)} MB</span></div>
+    <div class="b-hero"><span class="b-big">${Math.round(b.total_mb)}</span><span class="b-unit">MB</span></div>
+    <div class="b-bar ${pct > 90 ? 'warn' : ''}"><i style="width:${pct}%"></i></div>
+    <div class="b-breakdown">外壳 <b>${b.self_mb.toFixed(0)} MB</b> · 引擎 <b>${b.engine_mb.toFixed(0)} MB</b>（${b.child_count} 个进程）· CPU <b>${b.cpu_percent.toFixed(1)}%</b></div>
+    <div class="b-note">${ICONS.info}<span>${
+      b.reclaim_lag
+        ? 'macOS 冷存后引擎进程池回收有滞后，内存不会立刻下降；面板按进程组实际占用呈现。'
+        : 'Windows 销毁 WebView 即回收对应渲染进程，冷存后内存随之回落。'
+    }</span></div>`;
+}
+
+function countCardHtml(b) {
+  const liveW = b.cap ? Math.min(100, (b.live / b.cap) * 100) : 0;
+  const warmW = b.cap ? Math.min(100 - liveW, (b.warm / b.cap) * 100) : 0;
+  return `<div class="b-card-title">标签状态 <span class="extra">已加载 ${b.loaded} / ${b.cap}</span></div>
+    <div class="b-stats">
+      <div class="b-stat live"><div class="n">${b.live}</div><div class="l">活跃</div></div>
+      <div class="b-stat warm"><div class="n">${b.warm}</div><div class="l">温存</div></div>
+      <div class="b-stat cold"><div class="n">${b.cold}</div><div class="l">冷存</div></div>
+      <div class="b-stat"><div class="n">${b.archived}</div><div class="l">归档</div></div>
+    </div>
+    <div class="b-seg"><i class="s-live" style="width:${liveW}%"></i><i class="s-warm" style="width:${warmW}%"></i><i class="s-free" style="flex:1"></i></div>
+    <div class="b-breakdown">隐藏 <b>${b.warm_min} 分钟</b>温存，<b>${b.cold_min} 分钟</b>冷存；固定标签、播放中、未提交输入等 GC Roots 不自动回收。</div>`;
+}
+
+function loadedCardHtml(b) {
+  if (!b.loaded_tabs.length) return `<div class="b-card-title">已加载标签</div><div class="b-empty">当前没有已加载的标签页。</div>`;
+  const rows = b.loaded_tabs
+    .map((t) => {
+      const n = findNode(t.id);
+      const tag = t.root ? `<span class="root-tag ${t.is_active ? 'active' : ''}">${esc(t.root_reason || 'GC Root')}</span>` : '';
+      const action = t.is_active ? '' : `<button class="cold-mini" data-action="cold-tab" data-id="${t.id}">冷存</button>`;
+      return `<div class="b-loaded-row">
+        ${favWrap(n || { domain: t.domain, url: '' })}
+        <div class="lr-main">
+          <div class="lr-title">${esc(t.title || t.domain)}</div>
+          <div class="lr-sub">${esc(t.domain)} · ${t.state === 'warm' ? '温存' : '活跃'}${t.idle_secs > 0 ? ` · 隐藏 ${fmtIdle(t.idle_secs)}` : ''}</div>
+        </div>
+        ${tag}${action}
+      </div>`;
+    })
+    .join('');
+  return `<div class="b-card-title">已加载标签 <span class="extra">按最近使用排序</span></div>${rows}`;
+}
+
+function policyCardHtml() {
+  const b = S.snap.budget;
+  const warmOpts = [...new Set([1, 2, 3, 5, 10, b.warm_min])].sort((a, c) => a - c);
+  const coldOpts = [...new Set([5, 10, 15, 30, 60, b.cold_min])].sort((a, c) => a - c);
+  const cacheOpts = [256, 512, 1024, 2048, 4096];
+  const eng = S.snap.settings.search_engine || 'bing';
+  const sel = (opts, cur, label) => opts.map((v) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${label(v)}</option>`).join('');
+  return `<div class="b-card-title">回收策略与设置</div>
+    <div class="b-set-row">
+      <div><div class="sl">已加载标签上限</div><div class="sd">硬上限，超出时按闲置时间冷存</div></div>
+      <div class="stepper">
+        <button data-action="cap-dec" title="减少">−</button>
+        <span class="val">${b.cap}</span>
+        <button data-action="cap-inc" title="增加">+</button>
+      </div>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">进入温存</div><div class="sd">隐藏后暂停计时器与动画</div></div>
+      <select class="sel" id="set-warm">${sel(warmOpts, b.warm_min, (v) => `${v} 分钟`)}</select>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">进入冷存</div><div class="sd">销毁 WebView，仅保留描述符</div></div>
+      <select class="sel" id="set-cold">${sel(coldOpts, b.cold_min, (v) => `${v} 分钟`)}</select>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">缓存配额</div><div class="sd">站点缓存软上限（后续按站策略联动）</div></div>
+      <select class="sel" id="set-cache">${sel(cacheOpts, b.cache_quota_mb, (v) => fmtSize(v))}</select>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">默认搜索引擎</div><div class="sd">地址栏输入非网址内容时使用</div></div>
+      <select class="sel" id="set-engine">
+        ${['bing', 'google', 'duckduckgo', 'baidu'].map((k) => `<option value="${k}" ${k === eng ? 'selected' : ''}>${ENGINE_LABEL[k]}</option>`).join('')}
+      </select>
+    </div>`;
+}
+
+function wlCardHtml() {
+  const list = S.snap.settings.whitelist || [];
+  return `<div class="b-card-title">白名单站点 <span class="extra">永不自动冷存</span></div>
+    <div class="wl-chips">
+      ${list.length ? list.map((d) => `<span class="wl-chip">${esc(d)}<button data-action="wl-remove" data-domain="${esc(d)}" title="移除">${ICONS.x}</button></span>`).join('') : '<span style="font-size:11.5px;color:var(--faint)">还没有白名单站点</span>'}
+    </div>
+    <div class="wl-add">
+      <input id="wl-input" type="text" placeholder="例如 github.com，回车添加" value="${esc(S.wlDraft)}" spellcheck="false" autocomplete="off" />
+      <button class="btn" data-action="wl-add">添加</button>
+    </div>`;
+}
+
+async function updateSettings(patch) {
+  const res = await runCmd('update_settings', { patch });
+  if (res && S.overlay === 'budget') renderBudget(true);
+}
+
+async function addWhitelist() {
+  const inp = $('#wl-input');
+  const domain = (inp ? inp.value : S.wlDraft).trim();
+  if (!domain) return;
+  S.wlDraft = '';
+  const res = await runCmd('add_whitelist', { domain });
+  if (res && S.overlay === 'budget') {
+    renderBudget(true);
+    const again = $('#wl-input');
+    if (again) again.focus();
+  }
+}
+
+async function removeWhitelist(domain) {
+  const res = await runCmd('remove_whitelist', { domain });
+  if (res && S.overlay === 'budget') renderBudget(true);
+}
+
+/* --- downloads --- */
+function renderDownloads() {
+  const s = S.snap;
+  const list = s.downloads || [];
+  const rows = list.length
+    ? list
+        .map((d) => {
+          const ico = d.state === 'done' ? ICONS.check : d.state === 'failed' ? ICONS.alert : ICONS.download;
+          const label = d.state === 'done' ? '已完成' : d.state === 'failed' ? '失败' : '下载中';
+          return `<div class="dl-row">
+            <span class="dl-ico ${d.state}">${ico}</span>
+            <div class="dl-main">
+              <div class="dl-name">${esc(d.filename)}</div>
+              <div class="dl-sub">${esc(d.path)}</div>
+            </div>
+            <span class="dl-state ${d.state}">${label}</span>
+          </div>`;
+        })
+        .join('')
+    : `<div class="modal-empty">还没有下载记录。<br/>下载会保存到 下载/Qizhi 目录，完成后在这里与侧栏提示。</div>`;
+  overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+    <div class="modal">
+      <div class="modal-head">
+        <span style="color:var(--pine);display:grid;place-items:center">${ICONS.download}</span>
+        <h2>下载内容</h2>
+        <span class="sub" style="font-size:11.5px;color:var(--muted)">保存至 下载/Qizhi</span>
+        <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
+      </div>
+      <div class="modal-body">${rows}</div>
+    </div>`;
+}
+
+/* --- confirm --- */
+function confirmAction(title, text, label, danger, onConfirm) {
+  S.confirmData = { title, text, label, danger, onConfirm };
+  openOverlay('confirm');
+}
+
+function renderConfirm() {
+  const c = S.confirmData;
+  if (!c) return;
+  overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+    <div class="confirm">
+      <h3>${esc(c.title)}</h3>
+      <p>${esc(c.text)}</p>
+      <div class="confirm-actions">
+        <button class="btn" data-action="confirm-no">取消</button>
+        <button class="btn ${c.danger ? 'danger' : 'primary'}" data-action="confirm-yes">${esc(c.label || '确定')}</button>
+      </div>
+    </div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Find in page                                                        */
+/* ------------------------------------------------------------------ */
+function openFind() {
+  if (!activeNode()) {
+    toast('info', '没有打开的页面', '页内查找仅在标签页加载后可用');
+    return;
+  }
+  S.find.open = true;
+  $('#topbar').classList.add('finding');
+  const inp = $('#find-input');
+  inp.value = S.find.query;
+  inp.focus();
+  inp.select();
+  updateFindUI();
+}
+
+function closeFind() {
+  if (!S.find.open) return;
+  S.find.open = false;
+  $('#topbar').classList.remove('finding');
+  const a = activeNode();
+  if (a) {
+    invoke('clear_find', { id: a.id }).catch(() => {});
+    invoke('activate_tab', { id: a.id })
+      .then((snap) => snap && snap.groups && setSnapshot(snap))
+      .catch(() => {});
+  }
+  S.find.query = '';
+  S.find.count = 0;
+  S.find.index = -1;
+  const inp = $('#find-input');
+  if (inp) inp.value = '';
+  updateFindUI();
+}
+
+async function runFind(forward) {
+  const a = activeNode();
+  if (!a || !S.find.query) return;
+  try {
+    const res = await invoke('find_in_page', { id: a.id, query: S.find.query, forward });
+    S.find.count = res.count || 0;
+    S.find.index = res.index;
+    updateFindUI();
+  } catch (e) {}
+}
+
+function updateFindUI() {
+  const el = $('#find-count');
+  if (!el) return;
+  if (!S.find.query) {
+    el.textContent = '';
+    el.classList.remove('none');
+  } else if (!S.find.count) {
+    el.textContent = '无结果';
+    el.classList.add('none');
+  } else {
+    el.textContent = `${S.find.index + 1}/${S.find.count}`;
+    el.classList.remove('none');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Context menu & hover card                                           */
+/* ------------------------------------------------------------------ */
+const ctxRoot = $('#ctx-root');
+
+function closeCtxMenu() {
+  if (ctxRoot.innerHTML) ctxRoot.innerHTML = '';
+  S.ctxItems = [];
+}
+
+function openCtxMenu(x, y, items) {
+  S.ctxItems = items;
+  const html = items
+    .map((it) =>
+      it.sep
+        ? '<div class="ctx-sep"></div>'
+        : `<div class="ctx-item ${it.danger ? 'danger' : ''} ${it.disabled ? 'disabled' : ''}" data-ctx-id="${esc(it.id)}">
+            <span style="display:grid;place-items:center;width:14px;height:14px">${it.icon || ''}</span>
+            <span class="ctx-label">${esc(it.label)}</span>
+            ${it.kbd ? `<span class="ctx-kbd">${esc(it.kbd)}</span>` : ''}
+          </div>`
+    )
+    .join('');
+  ctxRoot.innerHTML = `<div class="ctx-menu">${html}</div>`;
+  const menu = ctxRoot.querySelector('.ctx-menu');
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  const maxX = S.overlay ? window.innerWidth - mw - 8 : Math.max(8, sidebarPx() - mw - 6);
+  const px = Math.max(8, Math.min(x, maxX));
+  const py = Math.max(8, Math.min(y, window.innerHeight - mh - 8));
+  menu.style.left = `${px}px`;
+  menu.style.top = `${py}px`;
+}
+
+ctxRoot.addEventListener('click', (e) => {
+  const row = e.target.closest('[data-ctx-id]');
+  if (!row) return;
+  const item = S.ctxItems.find((i) => i.id === row.dataset.ctxId);
+  closeCtxMenu();
+  if (item && !item.disabled && item.action) item.action();
+});
+
+function openTabMenu(x, y, id) {
+  const n = findNode(id);
+  if (!n) return;
+  const s = S.snap;
+  const items = [];
+  if (n.state === 'archived') {
+    items.push({ id: 'open', label: '恢复并打开', icon: ICONS.external, action: () => activateTab(id, true) });
+    items.push({ id: 'restore', label: '恢复到收件箱', icon: ICONS.archive, action: () => runCmd('restore_archived', { id }) });
+    items.push({ sep: true });
+    items.push({
+      id: 'del',
+      label: '彻底删除',
+      icon: ICONS.trash,
+      danger: true,
+      action: () => confirmAction('彻底删除标签', `「${n.title || n.url}」将从标签树中永久删除，且不会进入历史记录。`, '删除', true, () => runCmd('delete_node', { id })),
+    });
+  } else {
+    items.push({ id: 'open', label: '打开', icon: ICONS.external, action: () => activateTab(id) });
+    items.push({ id: 'force', label: '在新标签中强制打开', icon: ICONS.plus, action: () => openForceNew(n.url) });
+    items.push({ sep: true });
+    items.push({ id: 'pin', label: n.pinned ? '取消固定' : '固定标签', icon: ICONS.pin, action: () => runCmd('toggle_pin', { id }) });
+    items.push({ id: 'retain', label: n.retained ? '取消保留' : '保留标签（关闭后归档）', icon: ICONS.star, action: () => runCmd('toggle_retained', { id }) });
+    if ((n.state === 'live' || n.state === 'warm') && s.active_tab !== id) {
+      items.push({ id: 'cold', label: '立即冷存', icon: ICONS.moon, action: () => runCmd('cold_tab', { id }) });
+    }
+    const others = s.groups.filter((g) => g.kind !== 'archive' && g.id !== n.group_id);
+    if (others.length) {
+      items.push({ sep: true });
+      for (const g of others.slice(0, 4)) {
+        items.push({ id: `mv-${g.id}`, label: `移到「${g.name}」`, icon: ICONS.folder, action: () => runCmd('move_tab', { id, groupId: g.id }) });
+      }
+    }
+    items.push({ sep: true });
+    items.push({ id: 'close', label: '关闭标签页', icon: ICONS.x, kbd: `${MOD()}W`, action: () => closeTab(id) });
+  }
+  openCtxMenu(x, y, items);
+}
+
+function openGroupMenu(x, y, gid) {
+  const g = S.snap.groups.find((x) => x.id === gid);
+  if (!g) return;
+  const items = [];
+  if (g.kind !== 'archive') {
+    items.push({ id: 'cold', label: '整组冷存', icon: ICONS.moon, action: () => runCmd('cold_group', { id: gid }) });
+    items.push({
+      id: 'arch',
+      label: '整组归档',
+      icon: ICONS.archive,
+      disabled: !g.nodes.length,
+      action: () =>
+        confirmAction('归档分组', `「${g.name}」中的 ${g.nodes.length} 个标签将移入已归档，可随时恢复。`, '归档', false, () => runCmd('archive_group', { id: gid })),
+    });
+  }
+  if (g.kind === 'custom') {
+    items.push({
+      id: 'rename',
+      label: '重命名',
+      icon: ICONS.edit,
+      action: () => {
+        S.renamingGroup = gid;
+        renderSidebar();
+      },
+    });
+    items.push({ sep: true });
+    items.push({
+      id: 'del',
+      label: '删除分组',
+      icon: ICONS.trash,
+      danger: true,
+      action: () => confirmAction('删除分组', `「${g.name}」中的标签会移回收件箱，不会丢失。`, '删除分组', true, () => runCmd('delete_group', { id: gid })),
+    });
+  }
+  if (items.length) openCtxMenu(x, y, items);
+}
+
+let hoverTimer = null;
+function hideHoverCard() {
+  const el = $('.hover-card');
+  if (el) el.remove();
+}
+function showHoverCard(id) {
+  const n = findNode(id);
+  if (!n || S.overlay) return;
+  const row = document.querySelector(`.tab-row[data-id="${id}"]`);
+  if (!row) return;
+  hideHoverCard();
+  const rect = row.getBoundingClientRect();
+  const lastVisit = n.state === 'archived' && n.archived_at ? `归档于 ${fmtRel(n.archived_at)}` : `最后访问 ${fmtRel(n.accessed_at)}`;
+  const hint = n.state === 'archived' ? '点击恢复并打开' : '点击恢复页面';
+  const card = document.createElement('div');
+  card.className = 'hover-card';
+  card.innerHTML = `<div class="hc-head">${favWrap(n)}<div class="hc-title">${esc(n.title || n.url)}</div></div>
+    <div class="hc-url">${esc(n.url)}</div>
+    <div class="hc-meta">
+      <span class="hc-path">${esc(n.path || '')}</span>
+      <span class="hc-row"><span>${lastVisit}</span><span class="hc-hint">${hint}</span></span>
+    </div>`;
+  ctxRoot.appendChild(card);
+  const cw = 244;
+  const left = Math.max(8, Math.min(rect.right - cw - 4, sidebarPx() - cw - 8));
+  const ch = card.offsetHeight;
+  const vh = window.innerHeight;
+  // Prefer below the row so the hovered tab stays readable; flip above if tight.
+  let top;
+  if (rect.bottom + 8 + ch <= vh - 8) top = rect.bottom + 8;
+  else if (rect.top - ch - 8 >= 8) top = rect.top - ch - 8;
+  else top = Math.max(8, Math.min(rect.top - 6, vh - ch - 8));
+  card.style.left = `${left}px`;
+  card.style.top = `${top}px`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Toasts                                                              */
+/* ------------------------------------------------------------------ */
+function toast(kind, title, text) {
+  const id = ++S.toastSeq;
+  S.toasts.push({ id, kind, title, text });
+  renderToasts();
+  setTimeout(() => {
+    const el = document.querySelector(`.toast[data-tid="${id}"]`);
+    if (el) {
+      el.classList.add('out');
+      setTimeout(() => {
+        S.toasts = S.toasts.filter((t) => t.id !== id);
+        renderToasts();
+      }, 200);
+    }
+  }, 4200);
+}
+
+function renderToasts() {
+  const box = $('#toasts');
+  if (!box) return;
+  box.innerHTML = S.toasts
+    .map(
+      (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
+        <span class="toast-ico">${t.kind === 'success' ? ICONS.check : t.kind === 'error' ? ICONS.alert : ICONS.info}</span>
+        <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div></div>
+      </div>`
+    )
+    .join('');
+}
+
+/* ------------------------------------------------------------------ */
+/* Global events                                                       */
+/* ------------------------------------------------------------------ */
+function setSnapshot(snap) {
+  if (!snap) return;
+  S.snap = snap;
+  renderSidebar();
+  updateTopbar();
+  renderStartPage();
+  if (S.overlay === 'budget') renderBudget(false);
+  else if (S.overlay === 'downloads') renderDownloads();
+  else if (S.overlay === 'palette') updatePalList(false);
+  else if (S.overlay === 'omnibox') updateOmniList(false);
+}
+
+async function handleAction(action, el, e) {
+  const id = el.dataset.id;
+  switch (action) {
+    case 'activate':
+      activateTab(id);
+      break;
+    case 'close-tab':
+      closeTab(id);
+      break;
+    case 'toggle-group':
+      if (S.renamingGroup === id) break;
+      runCmd('toggle_group', { id });
+      break;
+    case 'group-menu':
+      e.stopPropagation();
+      openGroupMenu(e.clientX, e.clientY, id);
+      break;
+    case 'new-tab-rail':
+      newTabFromShell();
+      break;
+    case 'collapse-sidebar':
+      runCmd('set_sidebar', { collapsed: true });
+      break;
+    case 'expand-sidebar':
+      runCmd('set_sidebar', { collapsed: false });
+      break;
+    case 'toggle-ws-menu':
+      S.wsMenuOpen = !S.wsMenuOpen;
+      S.wsCreating = false;
+      renderSidebar();
+      break;
+    case 'switch-ws':
+      S.wsMenuOpen = false;
+      S.wsCreating = false;
+      runCmd('switch_workspace', { id });
+      break;
+    case 'delete-ws': {
+      e.stopPropagation();
+      const w = S.snap.workspaces.find((x) => x.id === id);
+      if (!w) break;
+      S.wsMenuOpen = false;
+      confirmAction('删除工作区', `「${w.name}」中的分组与全部标签将被删除，此操作不可撤销。`, '删除工作区', true, () => runCmd('delete_workspace', { id }));
+      break;
+    }
+    case 'new-ws':
+      S.wsCreating = true;
+      renderSidebar();
+      break;
+    case 'new-group': {
+      const snap = await runCmd('create_group', { name: '新分组' });
+      if (snap) {
+        const custom = snap.groups.filter((g) => g.kind === 'custom');
+        const last = custom[custom.length - 1];
+        if (last) {
+          S.renamingGroup = last.id;
+          renderSidebar();
+        }
+      }
+      break;
+    }
+    case 'open-budget':
+      openOverlay('budget');
+      break;
+    case 'open-downloads':
+      openOverlay('downloads');
+      break;
+    case 'open-palette':
+      openPalette();
+      break;
+    case 'open-find':
+      openFind();
+      break;
+    case 'focus-omnibox':
+      focusOmni(false);
+      break;
+    case 'toggle-retain': {
+      const a = activeNode();
+      if (a) runCmd('toggle_retained', { id: a.id });
+      break;
+    }
+    case 'zoom-reset': {
+      const a = activeNode();
+      if (a) runCmd('zoom_step', { id: a.id, delta: 0 });
+      break;
+    }
+    case 'cold-tab':
+      runCmd('cold_tab', { id });
+      break;
+    case 'cap-dec':
+      updateSettings({ loadedCap: Math.max(2, S.snap.budget.cap - 1) });
+      break;
+    case 'cap-inc':
+      updateSettings({ loadedCap: Math.min(24, S.snap.budget.cap + 1) });
+      break;
+    case 'wl-add':
+      addWhitelist();
+      break;
+    case 'wl-remove':
+      removeWhitelist(el.dataset.domain);
+      break;
+    case 'confirm-yes': {
+      const c = S.confirmData;
+      S.confirmData = null;
+      if (c && c.onConfirm) await closeOverlayThen(c.onConfirm);
+      else await closeOverlay();
+      break;
+    }
+    case 'confirm-no':
+      closeOverlay();
+      break;
+    default:
+      break;
+  }
+}
+
+document.addEventListener('click', (e) => {
+  const closer = e.target.closest('[data-close-overlay]');
+  if (closer) {
+    closeOverlay();
+    return;
+  }
+  if (e.target.closest('input, select, textarea')) return;
+  const el = e.target.closest('[data-action]');
+  if (!el) {
+    if (S.wsMenuOpen && !e.target.closest('.ws-switch')) {
+      S.wsMenuOpen = false;
+      renderSidebar();
+    }
+    return;
+  }
+  handleAction(el.dataset.action, el, e);
+});
+
+document.addEventListener('mousedown', (e) => {
+  if (S.overlay === 'omnibox' && e.target.closest('.omni-panel')) {
+    e.preventDefault();
+    return;
+  }
+  if (S.overlay === 'omnibox' && !e.target.closest('.omnibox') && !e.target.closest('.omni-panel')) {
+    closeOverlay();
+  }
+  if (S.wsMenuOpen && !e.target.closest('.ws-switch')) {
+    S.wsMenuOpen = false;
+    renderSidebar();
+  }
+  if (!e.target.closest('.ctx-menu')) closeCtxMenu();
+});
+
+document.addEventListener('contextmenu', (e) => {
+  const el = e.target.closest('[data-ctx="tab"]');
+  if (el) {
+    e.preventDefault();
+    openTabMenu(e.clientX, e.clientY, el.dataset.id);
+    return;
+  }
+  const grp = e.target.closest('[data-ctx="group"]');
+  if (grp) {
+    e.preventDefault();
+    openGroupMenu(e.clientX, e.clientY, grp.dataset.groupId);
+    return;
+  }
+  if (e.target.closest('.sidebar')) e.preventDefault();
+});
+
+document.addEventListener('mouseover', (e) => {
+  const row = e.target.closest('.tab-row.state-cold, .tab-row.state-archived');
+  if (!row) return;
+  clearTimeout(hoverTimer);
+  const id = row.dataset.id;
+  hoverTimer = setTimeout(() => showHoverCard(id), 380);
+});
+document.addEventListener('mouseout', (e) => {
+  const row = e.target.closest ? e.target.closest('.tab-row.state-cold, .tab-row.state-archived') : null;
+  if (!row) return;
+  if (e.relatedTarget && row.contains(e.relatedTarget)) return;
+  clearTimeout(hoverTimer);
+  hideHoverCard();
+});
+
+/* inline inputs */
+document.addEventListener('focusout', (e) => {
+  const t = e.target;
+  if (t.matches && t.matches('[data-rename-group]')) {
+    const gid = t.dataset.renameGroup;
+    const name = t.value.trim();
+    if (S.renamingGroup === gid) {
+      S.renamingGroup = null;
+      if (name) runCmd('rename_group', { id: gid, name });
+      else renderSidebar();
+    }
+  }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'wl-input') S.wlDraft = e.target.value;
+});
+
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.id === 'set-warm') updateSettings({ warmMin: +t.value });
+  else if (t.id === 'set-cold') updateSettings({ coldMin: +t.value });
+  else if (t.id === 'set-cache') updateSettings({ cacheQuotaMb: +t.value });
+  else if (t.id === 'set-engine') updateSettings({ searchEngine: t.value });
+});
+
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if (t && t.matches) {
+    if (t.matches('[data-rename-group]')) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        t.blur();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        S.renamingGroup = null;
+        t.value = '';
+        t.blur();
+        renderSidebar();
+      }
+      return;
+    }
+    if (t.matches('[data-new-ws]')) {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        const name = t.value.trim();
+        S.wsCreating = false;
+        S.wsMenuOpen = false;
+        if (name) runCmd('create_workspace', { name });
+        else renderSidebar();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        S.wsCreating = false;
+        renderSidebar();
+      }
+      return;
+    }
+    if (t.id === 'wl-input' && e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      addWhitelist();
+      return;
+    }
+  }
+
+  if (e.key === 'Escape') {
+    if (S.overlay) {
+      e.preventDefault();
+      closeOverlay();
+      return;
+    }
+    if (ctxRoot.innerHTML) {
+      closeCtxMenu();
+      return;
+    }
+    if (S.wsMenuOpen) {
+      S.wsMenuOpen = false;
+      renderSidebar();
+      return;
+    }
+    if (S.find.open) {
+      e.preventDefault();
+      closeFind();
+      return;
+    }
+    return;
+  }
+
+  if (S.overlay) return; // overlay inputs handle their own keys
+  if (t && t.closest && t.closest('input, textarea, select')) return;
+
+  const mod = IS_MAC ? e.metaKey : e.ctrlKey;
+  const key = e.key.toLowerCase();
+  const active = activeNode();
+  if (mod && key === 'k') {
+    e.preventDefault();
+    openPalette();
+  } else if (mod && key === 'l') {
+    e.preventDefault();
+    focusOmni(true);
+  } else if (mod && key === 't') {
+    e.preventDefault();
+    newTabFromShell();
+  } else if (mod && key === 'w') {
+    e.preventDefault();
+    if (active) closeTab(active.id);
+  } else if (mod && key === 'r') {
+    e.preventDefault();
+    if (active) runCmd('reload', { id: active.id });
+  } else if (mod && key === 'f') {
+    e.preventDefault();
+    openFind();
+  } else if (mod && key === 'b') {
+    e.preventDefault();
+    toggleSidebar();
+  } else if (mod && key === 'j') {
+    e.preventDefault();
+    openOverlay('downloads');
+  } else if (mod && e.key === '[') {
+    e.preventDefault();
+    if (active) runCmd('go_back', { id: active.id });
+  } else if (mod && e.key === ']') {
+    e.preventDefault();
+    if (active) runCmd('go_forward', { id: active.id });
+  } else if (mod && (e.key === '=' || e.key === '+')) {
+    e.preventDefault();
+    if (active) runCmd('zoom_step', { id: active.id, delta: 0.1 });
+  } else if (mod && e.key === '-') {
+    e.preventDefault();
+    if (active) runCmd('zoom_step', { id: active.id, delta: -0.1 });
+  } else if (mod && e.key === '0') {
+    e.preventDefault();
+    if (active) runCmd('zoom_step', { id: active.id, delta: 0 });
+  }
+});
+
+/* drag & drop between groups */
+document.addEventListener('dragstart', (e) => {
+  const row = e.target.closest ? e.target.closest('.tab-row') : null;
+  if (!row) return;
+  S.dragId = row.dataset.id;
+  row.classList.add('dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  try {
+    e.dataTransfer.setData('text/plain', row.dataset.id);
+  } catch (err) {}
+});
+
+document.addEventListener('dragend', () => {
+  S.dragId = null;
+  $$('.dragging, .drop-child, .drop-target').forEach((el) => el.classList.remove('dragging', 'drop-child', 'drop-target'));
+});
+
+document.addEventListener('dragover', (e) => {
+  if (!S.dragId) return;
+  const group = e.target.closest ? e.target.closest('.group') : null;
+  if (!group) return;
+  const row = e.target.closest('.tab-row');
+  if (row && row.dataset.id === S.dragId) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  $$('.drop-child, .drop-target').forEach((el) => el.classList.remove('drop-child', 'drop-target'));
+  if (row) row.classList.add('drop-child');
+  else group.classList.add('drop-target');
+});
+
+document.addEventListener('drop', (e) => {
+  if (!S.dragId) return;
+  const group = e.target.closest ? e.target.closest('.group') : null;
+  if (!group) return;
+  e.preventDefault();
+  const dragId = S.dragId;
+  const row = e.target.closest('.tab-row');
+  const gid = group.dataset.groupId;
+  $$('.dragging, .drop-child, .drop-target').forEach((el) => el.classList.remove('dragging', 'drop-child', 'drop-target'));
+  S.dragId = null;
+  if (row && row.dataset.id !== dragId) {
+    runCmd('move_tab', { id: dragId, groupId: row.dataset.groupId || gid, parentId: row.dataset.id });
+  } else {
+    runCmd('move_tab', { id: dragId, groupId: gid });
+  }
+});
+
+/* menu / native commands */
+async function handleUiCommand(cmd) {
+  if (cmd === 'focus-address') {
+    if (S.overlay && S.overlay !== 'omnibox') await closeOverlay();
+    focusOmni(false);
+  } else if (cmd === 'palette') {
+    openPalette();
+  } else if (cmd === 'find') {
+    if (S.overlay) await closeOverlay();
+    openFind();
+  } else if (cmd === 'budget') {
+    if (S.overlay === 'budget') await closeOverlay();
+    else openOverlay('budget');
+  } else if (cmd === 'downloads') {
+    if (S.overlay === 'downloads') await closeOverlay();
+    else openOverlay('downloads');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Boot                                                                */
+/* ------------------------------------------------------------------ */
+async function boot() {
+  document.body.classList.toggle('mac', IS_MAC);
+  initTopbar();
+
+  await listen('state-changed', (e) => setSnapshot(e.payload));
+  await listen('budget', (e) => {
+    if (!S.snap) return;
+    S.snap.budget = e.payload;
+    updateBudgetUI();
+  });
+  await listen('ui-command', (e) => handleUiCommand(e.payload));
+  await listen('toast', (e) => {
+    const p = e.payload || {};
+    toast(p.kind || 'info', p.title || '', p.text || '');
+  });
+
+  try {
+    const snap = await invoke('get_snapshot');
+    setSnapshot(snap);
+  } catch (e) {
+    console.error('snapshot failed', e);
+  }
+}
+
+boot();

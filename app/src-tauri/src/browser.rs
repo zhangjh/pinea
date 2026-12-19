@@ -1,0 +1,2109 @@
+use crate::db::*;
+use crate::gc;
+use crate::inject::PROBE_JS;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::webview::{
+    DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
+    WebviewBuilder,
+};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, Window};
+
+pub const TOPBAR_H: f64 = 48.0;
+pub const SIDEBAR_W: f64 = 288.0;
+pub const RAIL_W: f64 = 76.0;
+
+#[derive(Clone, Debug)]
+pub struct Runtime {
+    pub label: Option<String>,
+    pub restore: u32,
+    pub state: String,
+    pub hidden_since: Option<i64>,
+    pub current_url: String,
+    pub url_seq: Vec<String>,
+    pub url_idx: usize,
+    pub loading: bool,
+    pub media: bool,
+    pub dirty: bool,
+    pub scroll_y: i64,
+    pub downloading: bool,
+    pub suppress_push_until: i64,
+}
+
+impl Runtime {
+    pub fn from_node(n: &NodeRow) -> Self {
+        let mut seq = n.url_seq.clone();
+        if seq.is_empty() {
+            seq.push(n.url.clone());
+        }
+        let idx = n.url_idx.min(seq.len().saturating_sub(1));
+        Runtime {
+            label: None,
+            restore: 0,
+            state: "cold".into(),
+            hidden_since: None,
+            current_url: n.url.clone(),
+            url_seq: seq,
+            url_idx: idx,
+            loading: false,
+            media: false,
+            dirty: false,
+            scroll_y: n.scroll_y,
+            downloading: false,
+            suppress_push_until: 0,
+        }
+    }
+}
+
+pub struct Core {
+    pub db: rusqlite::Connection,
+    pub tabs: HashMap<String, Runtime>,
+    pub active: HashMap<String, Option<String>>,
+    pub workspace: String,
+    pub label_map: HashMap<String, String>,
+    pub overlay: bool,
+    pub sidebar_w: f64,
+    pub mem: MemStats,
+    pub mem_budget_mb: f64,
+}
+
+pub struct AppState(pub Mutex<Core>);
+
+impl Core {
+    pub fn new(db: rusqlite::Connection) -> Self {
+        let settings = load_settings(&db);
+        let ws: String = db
+            .query_row(
+                "SELECT id FROM workspaces ORDER BY sort ASC, created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let workspace = get_setting(&db, "active_workspace")
+            .filter(|w| {
+                db.query_row(
+                    "SELECT 1 FROM workspaces WHERE id = ?1",
+                    params![w],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
+            })
+            .unwrap_or(ws);
+        let sidebar_w = if settings.sidebar_collapsed {
+            RAIL_W
+        } else {
+            SIDEBAR_W
+        };
+        Core {
+            db,
+            tabs: HashMap::new(),
+            active: HashMap::new(),
+            workspace,
+            label_map: HashMap::new(),
+            overlay: false,
+            sidebar_w,
+            mem: MemStats::default(),
+            mem_budget_mb: 0.0,
+        }
+    }
+
+    pub fn active_id(&self) -> Option<String> {
+        self.active.get(&self.workspace).cloned().flatten()
+    }
+
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_w <= RAIL_W + 1.0
+    }
+}
+
+pub fn bounds_for(window: &Window, sidebar_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let size = window.inner_size().unwrap_or_default();
+    let w = size.width as f64 / scale;
+    let h = size.height as f64 / scale;
+    (
+        LogicalPosition::new(sidebar_w, TOPBAR_H),
+        LogicalSize::new((w - sidebar_w).max(120.0), (h - TOPBAR_H).max(120.0)),
+    )
+}
+
+pub fn snapshot_now(app: &AppHandle) -> Snapshot {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    build_snapshot(&core)
+}
+
+pub fn emit_state(app: &AppHandle) {
+    let snap = snapshot_now(app);
+    let _ = app.emit("state-changed", snap);
+}
+
+pub fn emit_toast(app: &AppHandle, kind: &str, title: &str, text: &str) {
+    let _ = app.emit(
+        "toast",
+        serde_json::json!({ "kind": kind, "title": title, "text": text }),
+    );
+}
+
+pub fn build_snapshot(core: &Core) -> Snapshot {
+    let workspaces: Vec<Workspace> = {
+        let mut stmt = core
+            .db
+            .prepare("SELECT id, name, color, isolated, sort FROM workspaces ORDER BY sort ASC, created_at ASC")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Workspace {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                    isolated: r.get::<_, i64>(3)? != 0,
+                    sort: r.get(4)?,
+                })
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    let ws_name: String = workspaces
+        .iter()
+        .find(|w| w.id == core.workspace)
+        .map(|w| w.name.clone())
+        .unwrap_or_default();
+
+    let group_rows: Vec<(String, String, String, String, bool)> = {
+        let mut stmt = core
+            .db
+            .prepare("SELECT id, name, kind, workspace_id, collapsed FROM groups WHERE workspace_id = ?1 ORDER BY sort ASC, created_at ASC")
+            .unwrap();
+        let rows = stmt
+            .query_map(params![core.workspace], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                ))
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    let mut nodes: Vec<NodeRow> = {
+        let mut stmt = core
+            .db
+            .prepare("SELECT * FROM nodes WHERE workspace_id = ?1 ORDER BY created_at ASC")
+            .unwrap();
+        let rows = stmt.query_map(params![core.workspace], NodeRow::from_row).unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    nodes.sort_by_key(|n| n.created_at);
+
+    let group_name = |gid: &str| -> String {
+        group_rows
+            .iter()
+            .find(|g| g.0 == gid)
+            .map(|g| g.1.clone())
+            .unwrap_or_else(|| "未分组".into())
+    };
+
+    let to_view = |n: &NodeRow| -> NodeView {
+        let rt = core.tabs.get(&n.id);
+        let (loading, can_back, can_forward) = match rt {
+            Some(r) => (r.loading, r.url_idx > 0, r.url_idx + 1 < r.url_seq.len()),
+            None => (false, n.url_idx > 0, n.url_idx + 1 < n.url_seq.len()),
+        };
+        NodeView {
+            id: n.id.clone(),
+            workspace_id: n.workspace_id.clone(),
+            group_id: n.group_id.clone(),
+            parent_id: n.parent_id.clone(),
+            url: n.url.clone(),
+            title: if n.title.is_empty() {
+                domain_of(&n.url)
+            } else {
+                n.title.clone()
+            },
+            domain: domain_of(&n.url),
+            favicon: favicon_of(&n.url),
+            state: n.state.clone(),
+            pinned: n.pinned,
+            retained: n.retained,
+            zoom: n.zoom,
+            created_at: n.created_at,
+            accessed_at: n.accessed_at,
+            archived_at: n.archived_at,
+            visit_count: n.visit_count,
+            loading,
+            can_back,
+            can_forward,
+            path: format!("{} / {}", ws_name, group_name(&n.group_id)),
+        }
+    };
+
+    let pinned: Vec<NodeView> = nodes
+        .iter()
+        .filter(|n| n.pinned && n.state != "archived")
+        .map(&to_view)
+        .collect();
+
+    let groups: Vec<GroupView> = group_rows
+        .iter()
+        .map(|(gid, name, kind, wsid, collapsed)| GroupView {
+            id: gid.clone(),
+            workspace_id: wsid.clone(),
+            name: name.clone(),
+            kind: kind.clone(),
+            collapsed: *collapsed,
+            nodes: nodes
+                .iter()
+                .filter(|n| &n.group_id == gid && !(n.pinned && n.state != "archived"))
+                .map(&to_view)
+                .collect(),
+        })
+        .collect();
+
+    let count_state = |state: &str| -> usize {
+        nodes.iter().filter(|n| n.state == state).count()
+    };
+
+    let downloads: Vec<DownloadView> = {
+        let mut stmt = core
+            .db
+            .prepare("SELECT id, url, filename, path, state, created_at FROM downloads ORDER BY created_at DESC LIMIT 20")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DownloadView {
+                    id: r.get(0)?,
+                    url: r.get(1)?,
+                    filename: r.get(2)?,
+                    path: r.get(3)?,
+                    state: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    Snapshot {
+        workspaces,
+        active_workspace: core.workspace.clone(),
+        groups,
+        pinned,
+        active_tab: core.active_id(),
+        settings: load_settings(&core.db),
+        budget: gc::build_budget(core),
+        downloads,
+        platform: std::env::consts::OS.to_string(),
+        counts: Counts {
+            live: count_state("live"),
+            warm: count_state("warm"),
+            cold: count_state("cold"),
+            archived: count_state("archived"),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Webview creation & page event handlers
+// ---------------------------------------------------------------------------
+
+fn create_webview(
+    app: &AppHandle,
+    id: &str,
+    url: &str,
+    label: &str,
+    zoom: f64,
+) -> Result<(), String> {
+    let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
+    let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
+    let sidebar_w = { app.state::<AppState>().0.lock().unwrap().sidebar_w };
+    let (pos, size) = bounds_for(&window, sidebar_w);
+
+    let a_pl = app.clone();
+    let id_pl = id.to_string();
+    let a_nav = app.clone();
+    let id_nav = id.to_string();
+    let a_title = app.clone();
+    let id_title = id.to_string();
+    let a_nw = app.clone();
+    let id_nw = id.to_string();
+    let a_dl = app.clone();
+    let id_dl = id.to_string();
+    let a_dl2 = app.clone();
+    let id_dl2 = id.to_string();
+
+    let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed))
+        .initialization_script(PROBE_JS)
+        .zoom_hotkeys_enabled(false)
+        .devtools(cfg!(debug_assertions))
+        .on_page_load(move |_wv, payload| match payload.event() {
+            PageLoadEvent::Started => on_load_started(&a_pl, &id_pl),
+            PageLoadEvent::Finished => on_load_finished(&a_pl, &id_pl),
+        })
+        .on_navigation(move |u| {
+            on_navigating(&a_nav, &id_nav, u.as_str());
+            true
+        })
+        .on_document_title_changed(move |_wv, title| on_title(&a_title, &id_title, &title))
+        .on_new_window(move |u, _features| {
+            let app = a_nw.clone();
+            let src = id_nw.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = open_url_internal(
+                    &app,
+                    u.as_str(),
+                    OpenOpts {
+                        parent_id: Some(src),
+                        force_new: false,
+                        group_id: None,
+                        workspace_id: None,
+                    },
+                );
+            });
+            NewWindowResponse::Deny
+        })
+        .on_download(move |_wv, event| match event {
+            DownloadEvent::Requested { url, destination } => {
+                match prepare_download(&a_dl, &id_dl, url.as_str()) {
+                    Some(path) => {
+                        *destination = path;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            DownloadEvent::Finished { url, success, .. } => {
+                finish_download(&a_dl2, &id_dl2, url.as_str(), success);
+                true
+            }
+            _ => true,
+        })
+        .on_permission_request(|_wv, kind| match kind {
+            PermissionKind::Notifications => PermissionResponse::Deny,
+            _ => PermissionResponse::Default,
+        });
+
+    window
+        .add_child(builder, pos, size)
+        .map_err(|e| e.to_string())?;
+    if let Some(wv) = window.get_webview(label) {
+        let _ = wv.set_zoom(zoom);
+    }
+    Ok(())
+}
+
+fn on_load_started(app: &AppHandle, id: &str) {
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        if let Some(rt) = core.tabs.get_mut(id) {
+            rt.loading = true;
+        }
+    }
+    emit_state(app);
+}
+
+fn on_load_finished(app: &AppHandle, id: &str) {
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        if let Some(rt) = core.tabs.get_mut(id) {
+            rt.loading = false;
+        }
+        let _ = core
+            .db
+            .execute("UPDATE nodes SET accessed_at = ?1 WHERE id = ?2", params![now_ms(), id]);
+    }
+    emit_state(app);
+}
+
+fn on_title(app: &AppHandle, id: &str, title: &str) {
+    let title = title.trim();
+    if title.is_empty() {
+        return;
+    }
+    let changed = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let old: Option<String> = core
+            .db
+            .query_row("SELECT title FROM nodes WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        if old.as_deref() == Some(title) {
+            false
+        } else {
+            let _ = core
+                .db
+                .execute("UPDATE nodes SET title = ?1 WHERE id = ?2", params![title, id]);
+            true
+        }
+    };
+    if changed {
+        emit_state(app);
+    }
+}
+
+fn on_navigating(app: &AppHandle, id: &str, url: &str) {
+    let now = now_ms();
+    let mut changed = false;
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let Some(rt) = core.tabs.get_mut(id) else {
+            return;
+        };
+        if url == rt.current_url {
+            if !rt.loading {
+                rt.loading = true;
+                changed = true;
+            }
+        } else {
+            if now <= rt.suppress_push_until {
+                rt.suppress_push_until = 0;
+            } else {
+                rt.url_seq.truncate(rt.url_idx + 1);
+                rt.url_seq.push(url.to_string());
+                rt.url_idx = rt.url_seq.len() - 1;
+            }
+            rt.current_url = url.to_string();
+            rt.loading = true;
+            let seq_json = serde_json::to_string(&rt.url_seq).unwrap_or_else(|_| "[]".into());
+            let idx = rt.url_idx as i64;
+            let title: String = core
+                .db
+                .query_row("SELECT title FROM nodes WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let _ = core.db.execute(
+                "UPDATE nodes SET url = ?1, norm_url = ?2, url_seq = ?3, url_idx = ?4, accessed_at = ?5 WHERE id = ?6",
+                params![url, normalize_url(url), seq_json, idx, now, id],
+            );
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let _ = core.db.execute(
+                    "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                    params![url, title, now],
+                );
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        emit_state(app);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation & tab lifecycle (internal)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenOpts {
+    pub parent_id: Option<String>,
+    pub force_new: bool,
+    pub group_id: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<Snapshot, String> {
+    let resolved = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
+        resolve_input(raw, &engine).ok_or_else(|| "地址为空".to_string())?
+    };
+
+    let target_id: String;
+    let mut existing: Option<String> = None;
+    let now = now_ms();
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let ws = opts
+            .workspace_id
+            .clone()
+            .filter(|w| {
+                core.db
+                    .query_row("SELECT 1 FROM workspaces WHERE id = ?1", params![w], |_| Ok(()))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            .unwrap_or_else(|| core.workspace.clone());
+        let norm = normalize_url(&resolved);
+
+        if !opts.force_new {
+            let found: Option<String> = core
+                .db
+                .query_row(
+                    "SELECT id FROM nodes WHERE workspace_id = ?1 AND profile = 'default' AND norm_url = ?2 LIMIT 1",
+                    params![ws, norm],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(fid) = found {
+                existing = Some(fid);
+                target_id = String::new();
+            } else {
+                target_id = insert_node_locked(&mut core, &ws, &resolved, &norm, &opts, now)?;
+            }
+        } else {
+            target_id = insert_node_locked(&mut core, &ws, &resolved, &norm, &opts, now)?;
+        }
+    }
+
+    if let Some(fid) = existing {
+        // Existing node: restore if archived, then activate.
+        {
+            let st = app.state::<AppState>();
+            let core = st.0.lock().unwrap();
+            let stt: Option<String> = core
+                .db
+                .query_row("SELECT state FROM nodes WHERE id = ?1", params![fid], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten();
+            drop(core);
+            if stt.as_deref() == Some("archived") {
+                let st = app.state::<AppState>();
+                let core = st.0.lock().unwrap();
+                restore_archived_locked(&core, &fid)?;
+            }
+        }
+        activate_tab_internal(app, &fid)?;
+        return Ok(snapshot_now(app));
+    }
+
+    activate_tab_internal(app, &target_id)?;
+    Ok(snapshot_now(app))
+}
+
+fn insert_node_locked(
+    core: &mut Core,
+    ws: &str,
+    url: &str,
+    norm: &str,
+    opts: &OpenOpts,
+    now: i64,
+) -> Result<String, String> {
+    // Resolve group + parent
+    let mut parent_id: Option<String> = None;
+    let mut group_id: Option<String> = None;
+    if let Some(pid) = &opts.parent_id {
+        if let Some(p) = get_node(&core.db, pid) {
+            if &p.workspace_id == ws {
+                group_id = Some(p.group_id.clone());
+                parent_id = Some(p.id.clone());
+            }
+        }
+    }
+    if group_id.is_none() {
+        if let Some(gid) = &opts.group_id {
+            let ok: bool = core
+                .db
+                .query_row(
+                    "SELECT 1 FROM groups WHERE id = ?1 AND workspace_id = ?2 AND kind != 'archive'",
+                    params![gid, ws],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+            if ok {
+                group_id = Some(gid.clone());
+            }
+        }
+    }
+    let gid = group_id
+        .or_else(|| inbox_group_id(&core.db, ws))
+        .ok_or_else(|| "找不到收件箱分组".to_string())?;
+
+    let id = new_id("n");
+    let title = domain_of(url);
+    let seq = serde_json::to_string(&vec![url.to_string()]).unwrap_or_else(|_| "[]".into());
+    core.db
+        .execute(
+            "INSERT INTO nodes (id, workspace_id, group_id, parent_id, url, norm_url, title, state, pinned, retained, zoom, profile, url_seq, url_idx, created_at, accessed_at, scroll_y, visit_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'cold', 0, 0, 1.0, 'default', ?8, 0, ?9, ?9, 0, 1)",
+            params![id, ws, gid, parent_id, url, norm, title, seq, now],
+        )
+        .map_err(|e| e.to_string())?;
+    let row = get_node(&core.db, &id).ok_or_else(|| "节点写入失败".to_string())?;
+    core.tabs.insert(id.clone(), Runtime::from_node(&row));
+    // New tab becomes active in its workspace; UI switches workspace if needed.
+    core.workspace = ws.to_string();
+    let _ = set_setting(&core.db, "active_workspace", ws);
+    Ok(id)
+}
+
+pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let now = now_ms();
+    let (url, zoom, ws, need_create, label) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let node = get_node(&core.db, id).ok_or_else(|| "标签不存在".to_string())?;
+        if node.state == "archived" {
+            return Err("该标签已归档".into());
+        }
+        let ws = node.workspace_id.clone();
+        let rt = core
+            .tabs
+            .entry(id.to_string())
+            .or_insert_with(|| Runtime::from_node(&node));
+        if rt.label.is_none() {
+            rt.restore += 1;
+            let lbl = format!(
+                "qz_{}_{}",
+                id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+                rt.restore
+            );
+            (node.url.clone(), node.zoom, ws, true, lbl)
+        } else {
+            (node.url.clone(), node.zoom, ws, false, rt.label.clone().unwrap())
+        }
+    };
+
+    if need_create {
+        if let Err(e) = create_webview(app, id, &url, &label, zoom) {
+            // roll back runtime label state
+            let st = app.state::<AppState>();
+            let mut core = st.0.lock().unwrap();
+            if let Some(rt) = core.tabs.get_mut(id) {
+                rt.label = None;
+            }
+            return Err(e);
+        }
+    }
+
+    let (others, overlay, sidebar_w) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        if let Some(rt) = core.tabs.get_mut(id) {
+            rt.label = Some(label.clone());
+            rt.state = "live".into();
+            rt.hidden_since = None;
+            if need_create {
+                rt.loading = true;
+            }
+        }
+        core.label_map.insert(label.clone(), id.to_string());
+        core.active.insert(ws.clone(), Some(id.to_string()));
+        let _ = set_setting(&core.db, "active_workspace", &ws);
+        let _ = set_setting(&core.db, "last_active", &format!("{}|{}", ws, id));
+        let _ = core.db.execute(
+            "UPDATE nodes SET state = 'live', accessed_at = ?1, archived_at = NULL, visit_count = visit_count + ?2 WHERE id = ?3",
+            params![now, if need_create { 1 } else { 0 }, id],
+        );
+        let mut others = Vec::new();
+        for (k, v) in core.tabs.iter_mut() {
+            if k != id {
+                if let Some(l) = &v.label {
+                    others.push(l.clone());
+                    if v.hidden_since.is_none() {
+                        v.hidden_since = Some(now);
+                    }
+                }
+            }
+        }
+        (others, core.overlay, core.sidebar_w)
+    };
+
+    let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
+    for l in others {
+        if let Some(wv) = window.get_webview(&l) {
+            let _ = wv.hide();
+        }
+    }
+    if !overlay {
+        let (pos, size) = bounds_for(&window, sidebar_w);
+        if let Some(wv) = window.get_webview(&label) {
+            let _ = wv.set_position(pos);
+            let _ = wv.set_size(size);
+            let _ = wv.set_zoom(zoom);
+            let _ = wv.show();
+            let _ = wv.set_focus();
+        }
+    }
+    emit_state(app);
+    Ok(())
+}
+
+pub fn new_tab_internal(app: &AppHandle) -> Result<Snapshot, String> {
+    let now = now_ms();
+    let (hide, ws) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let ws = core.workspace.clone();
+        let prev = core.active.get(&ws).cloned().flatten();
+        let mut hide = None;
+        if let Some(pid) = prev {
+            if let Some(rt) = core.tabs.get_mut(&pid) {
+                hide = rt.label.clone();
+                if rt.hidden_since.is_none() {
+                    rt.hidden_since = Some(now);
+                }
+            }
+        }
+        core.active.insert(ws.clone(), None);
+        let _ = set_setting(&core.db, "last_active", &format!("{}|", ws));
+        (hide, ws)
+    };
+    let _ = ws;
+    if let Some(l) = hide {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&l) {
+                let _ = wv.hide();
+            }
+        }
+    }
+    emit_state(app);
+    Ok(snapshot_now(app))
+}
+
+pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<(), String> {
+    let now = now_ms();
+    let (close_label, next_id) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let Some(node) = get_node(&core.db, id) else {
+            return Ok(());
+        };
+        let ws = node.workspace_id.clone();
+        let label = core.tabs.get(id).and_then(|r| r.label.clone());
+        let keep = !permanent && (node.pinned || node.retained);
+        if keep {
+            let arch = archive_group_id(&core.db, &ws).unwrap_or_else(|| node.group_id.clone());
+            let _ = core.db.execute(
+                "UPDATE nodes SET state = 'archived', archived_at = ?1, pinned = 0, group_id = ?2, parent_id = NULL WHERE id = ?3",
+                params![now, arch, id],
+            );
+            let _ = core.db.execute(
+                "UPDATE nodes SET parent_id = NULL WHERE parent_id = ?1",
+                params![id],
+            );
+        } else {
+            let _ = core.db.execute(
+                "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                params![node.url, node.title, now],
+            );
+            let _ = core.db.execute(
+                "UPDATE nodes SET parent_id = ?1 WHERE parent_id = ?2",
+                params![node.parent_id, id],
+            );
+            let _ = core.db.execute("DELETE FROM nodes WHERE id = ?1", params![id]);
+        }
+        core.tabs.remove(id);
+        if let Some(l) = &label {
+            core.label_map.remove(l);
+        }
+        let was_active = core.active.get(&ws).cloned().flatten().as_deref() == Some(id);
+        let mut next = None;
+        if was_active {
+            let nxt: Option<String> = core
+                .db
+                .query_row(
+                    "SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' ORDER BY accessed_at DESC LIMIT 1",
+                    params![ws],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            core.active.insert(ws.clone(), nxt.clone());
+            let _ = set_setting(
+                &core.db,
+                "last_active",
+                &format!("{}|{}", ws, nxt.clone().unwrap_or_default()),
+            );
+            next = nxt;
+        }
+        (label, next)
+    };
+
+    if let Some(l) = close_label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&l) {
+                let _ = wv.close();
+            }
+        }
+    }
+    match next_id {
+        Some(nid) => activate_tab_internal(app, &nid)?,
+        None => emit_state(app),
+    }
+    Ok(())
+}
+
+pub fn make_cold(app: &AppHandle, id: &str) {
+    let label = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let Some(rt) = core.tabs.get_mut(id) else {
+            return;
+        };
+        let Some(label) = rt.label.take() else {
+            return;
+        };
+        rt.state = "cold".into();
+        rt.hidden_since = None;
+        rt.loading = false;
+        let seq = serde_json::to_string(&rt.url_seq).unwrap_or_else(|_| "[]".into());
+        let idx = rt.url_idx as i64;
+        let url = rt.current_url.clone();
+        let scroll = rt.scroll_y;
+        core.label_map.remove(&label);
+        let _ = core.db.execute(
+            "UPDATE nodes SET state = 'cold', url = ?1, norm_url = ?2, url_seq = ?3, url_idx = ?4, scroll_y = ?5 WHERE id = ?6",
+            params![url, normalize_url(&url), seq, idx, scroll, id],
+        );
+        label
+    };
+    if let Some(window) = app.get_window("main") {
+        if let Some(wv) = window.get_webview(&label) {
+            let _ = wv.close();
+        }
+    }
+    emit_state(app);
+}
+
+pub fn navigate_tab_internal(app: &AppHandle, id: &str, url: &str) -> Result<(), String> {
+    let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs.get(id).and_then(|r| r.label.clone())
+    };
+    if let Some(label) = label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                wv.navigate(parsed).map_err(|e| e.to_string())?;
+                let _ = wv.set_focus();
+                return Ok(());
+            }
+        }
+    }
+    // Cold / missing webview: update descriptor and activate (will load the new url)
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let seq = serde_json::to_string(&vec![url.to_string()]).unwrap_or_else(|_| "[]".into());
+        let _ = core.db.execute(
+            "UPDATE nodes SET url = ?1, norm_url = ?2, url_seq = ?3, url_idx = 0, state = 'cold' WHERE id = ?4",
+            params![url, normalize_url(url), seq, id],
+        );
+        if let Some(rt) = core.tabs.get_mut(id) {
+            rt.current_url = url.to_string();
+            rt.url_seq = vec![url.to_string()];
+            rt.url_idx = 0;
+        } else if let Some(node) = get_node(&core.db, id) {
+            let mut rt = Runtime::from_node(&node);
+            rt.current_url = url.to_string();
+            rt.url_seq = vec![url.to_string()];
+            rt.url_idx = 0;
+            core.tabs.insert(id.to_string(), rt);
+        }
+    }
+    activate_tab_internal(app, id)
+}
+
+pub fn navigate_active_internal(app: &AppHandle, input: &str) -> Result<Snapshot, String> {
+    let resolved = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
+        resolve_input(input, &engine).ok_or_else(|| "地址为空".to_string())?
+    };
+    let active = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.active_id()
+    };
+    match active {
+        Some(id) => {
+            navigate_tab_internal(app, &id, &resolved)?;
+            Ok(snapshot_now(app))
+        }
+        None => open_url_internal(
+            app,
+            &resolved,
+            OpenOpts {
+                parent_id: None,
+                force_new: false,
+                group_id: None,
+                workspace_id: None,
+            },
+        ),
+    }
+}
+
+pub fn go_back_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let plan = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let Some(rt) = core.tabs.get_mut(id) else {
+            return Ok(());
+        };
+        if rt.url_idx == 0 {
+            return Ok(());
+        }
+        rt.url_idx -= 1;
+        let target = rt.url_seq.get(rt.url_idx).cloned().unwrap_or_default();
+        rt.suppress_push_until = now_ms() + 1500;
+        let label = rt.label.clone();
+        let idx_now = rt.url_idx as i64;
+        if label.is_none() {
+            let _ = core.db.execute(
+                "UPDATE nodes SET url = ?1, norm_url = ?2, url_idx = ?3 WHERE id = ?4",
+                params![target, normalize_url(&target), idx_now, id],
+            );
+            if let Some(r) = core.tabs.get_mut(id) {
+                r.current_url = target.clone();
+            }
+        }
+        (label, target)
+    };
+    if let Some(label) = plan.0 {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                let _ = wv.eval("history.back()");
+            }
+        }
+        emit_state(app);
+    } else {
+        activate_tab_internal(app, id)?;
+    }
+    Ok(())
+}
+
+pub fn go_forward_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let plan = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let Some(rt) = core.tabs.get_mut(id) else {
+            return Ok(());
+        };
+        if rt.url_idx + 1 >= rt.url_seq.len() {
+            return Ok(());
+        }
+        rt.url_idx += 1;
+        let target = rt.url_seq.get(rt.url_idx).cloned().unwrap_or_default();
+        rt.suppress_push_until = now_ms() + 1500;
+        let label = rt.label.clone();
+        let idx_now = rt.url_idx as i64;
+        if label.is_none() {
+            let _ = core.db.execute(
+                "UPDATE nodes SET url = ?1, norm_url = ?2, url_idx = ?3 WHERE id = ?4",
+                params![target, normalize_url(&target), idx_now, id],
+            );
+            if let Some(r) = core.tabs.get_mut(id) {
+                r.current_url = target.clone();
+            }
+        }
+        (label, target)
+    };
+    if let Some(label) = plan.0 {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                let _ = wv.eval("history.forward()");
+            }
+        }
+        emit_state(app);
+    } else {
+        activate_tab_internal(app, id)?;
+    }
+    Ok(())
+}
+
+pub fn reload_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs.get(id).and_then(|r| r.label.clone())
+    };
+    if let Some(label) = label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                wv.reload().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    } else {
+        activate_tab_internal(app, id)
+    }
+}
+
+pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String> {
+    let zoom = ((zoom * 100.0).round() / 100.0).clamp(0.5, 2.5);
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let _ = core
+            .db
+            .execute("UPDATE nodes SET zoom = ?1 WHERE id = ?2", params![zoom, id]);
+        core.tabs.get(id).and_then(|r| r.label.clone())
+    };
+    if let Some(label) = label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                let _ = wv.set_zoom(zoom);
+            }
+        }
+    }
+    emit_state(app);
+    Ok(zoom)
+}
+
+fn restore_archived_locked(core: &Core, id: &str) -> Result<(), String> {
+    let Some(node) = get_node(&core.db, id) else {
+        return Err("节点不存在".into());
+    };
+    let inbox = inbox_group_id(&core.db, &node.workspace_id).ok_or("找不到收件箱分组")?;
+    let now = now_ms();
+    core.db
+        .execute(
+            "UPDATE nodes SET state = 'cold', group_id = ?1, archived_at = NULL, accessed_at = ?2 WHERE id = ?3",
+            params![inbox, now, id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn restore_archived_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        restore_archived_locked(&core, id)?;
+    }
+    emit_state(app);
+    Ok(())
+}
+
+pub fn open_archived_internal(app: &AppHandle, id: &str) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        restore_archived_locked(&core, id)?;
+    }
+    activate_tab_internal(app, id)?;
+    Ok(snapshot_now(app))
+}
+
+// ---------------------------------------------------------------------------
+// Overlay / layout
+// ---------------------------------------------------------------------------
+
+pub fn set_overlay_internal(app: &AppHandle, open: bool) {
+    let (label, sidebar_w) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        core.overlay = open;
+        let id = core.active_id();
+        let label = id.and_then(|i| core.tabs.get(&i).and_then(|r| r.label.clone()));
+        (label, core.sidebar_w)
+    };
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    if let Some(label) = label {
+        if let Some(wv) = window.get_webview(&label) {
+            if open {
+                let _ = wv.hide();
+            } else {
+                let (pos, size) = bounds_for(&window, sidebar_w);
+                let _ = wv.set_position(pos);
+                let _ = wv.set_size(size);
+                let _ = wv.show();
+                let _ = wv.set_focus();
+            }
+        }
+    }
+}
+
+pub fn apply_layout(app: &AppHandle) {
+    let (label, overlay, sidebar_w) = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let id = core.active_id();
+        let label = id.and_then(|i| core.tabs.get(&i).and_then(|r| r.label.clone()));
+        (label, core.overlay, core.sidebar_w)
+    };
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    if let Some(label) = label {
+        if let Some(wv) = window.get_webview(&label) {
+            let (pos, size) = bounds_for(&window, sidebar_w);
+            let _ = wv.set_position(pos);
+            let _ = wv.set_size(size);
+            if overlay {
+                let _ = wv.hide();
+            }
+        }
+    }
+}
+
+pub fn set_sidebar_internal(app: &AppHandle, collapsed: bool) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        core.sidebar_w = if collapsed { RAIL_W } else { SIDEBAR_W };
+        let _ = set_setting(&core.db, "sidebar_collapsed", if collapsed { "1" } else { "0" });
+    }
+    apply_layout(app);
+    emit_state(app);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Groups / workspaces / pinning
+// ---------------------------------------------------------------------------
+
+fn create_group_internal(app: &AppHandle, workspace_id: &str, name: &str) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let sort: i64 = core
+            .db
+            .query_row(
+                "SELECT COALESCE(MAX(sort), 0) + 1 FROM groups WHERE workspace_id = ?1 AND kind = 'custom'",
+                params![workspace_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        let sort = sort.clamp(1, 900);
+        core.db
+            .execute(
+                "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, ?3, 'custom', ?4, 0, ?5)",
+                params![new_id("g"), workspace_id, name, sort, now_ms()],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    emit_state(app);
+    Ok(())
+}
+
+fn delete_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let row: Option<(String, String)> = core
+            .db
+            .query_row(
+                "SELECT workspace_id, kind FROM groups WHERE id = ?1",
+                params![group_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((ws, kind)) = row else {
+            return Ok(());
+        };
+        if kind == "inbox" || kind == "archive" {
+            return Err("内置分组不能删除".into());
+        }
+        if let Some(inbox) = inbox_group_id(&core.db, &ws) {
+            let _ = core.db.execute(
+                "UPDATE nodes SET group_id = ?1 WHERE group_id = ?2",
+                params![inbox, group_id],
+            );
+        }
+        let _ = core.db.execute("DELETE FROM groups WHERE id = ?1", params![group_id]);
+    }
+    emit_state(app);
+    Ok(())
+}
+
+fn archive_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+    let now = now_ms();
+    let labels: Vec<String> = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let Some(ws) = core
+            .db
+            .query_row(
+                "SELECT workspace_id FROM groups WHERE id = ?1",
+                params![group_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let Some(arch) = archive_group_id(&core.db, &ws) else {
+            return Ok(());
+        };
+        let ids: Vec<String> = {
+            let mut stmt = core
+                .db
+                .prepare("SELECT id FROM nodes WHERE group_id = ?1")
+                .unwrap();
+            let rows = stmt.query_map(params![group_id], |r| r.get(0)).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let mut labels = Vec::new();
+        for nid in &ids {
+            if let Some(rt) = core.tabs.remove(nid) {
+                if let Some(l) = rt.label {
+                    core.label_map.remove(&l);
+                    labels.push(l);
+                }
+            }
+            let _ = core.db.execute(
+                "UPDATE nodes SET state = 'archived', archived_at = ?1, pinned = 0, group_id = ?2 WHERE id = ?3",
+                params![now, arch, nid],
+            );
+            let _ = core.db.execute(
+                "UPDATE nodes SET parent_id = NULL WHERE parent_id = ?1",
+                params![nid],
+            );
+        }
+        if let Some(act) = core.active.get(&ws).cloned().flatten() {
+            if ids.contains(&act) {
+                core.active.insert(ws.clone(), None);
+                let _ = set_setting(&core.db, "last_active", &format!("{}|", ws));
+            }
+        }
+        labels
+    };
+    if let Some(window) = app.get_window("main") {
+        for l in labels {
+            if let Some(wv) = window.get_webview(&l) {
+                let _ = wv.close();
+            }
+        }
+    }
+    emit_state(app);
+    Ok(())
+}
+
+fn cold_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+    let ids: Vec<String> = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let active = core.active_id();
+        core.tabs
+            .iter()
+            .filter(|(id, rt)| {
+                rt.label.is_some()
+                    && Some((*id).clone()) != active
+                    && get_node(&core.db, id)
+                        .map(|n| n.group_id == group_id && !n.pinned)
+                        .unwrap_or(false)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    for id in ids {
+        make_cold(app, &id);
+    }
+    Ok(())
+}
+
+fn move_tab_internal(
+    app: &AppHandle,
+    id: &str,
+    group_id: &str,
+    parent_id: Option<String>,
+) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let Some(node) = get_node(&core.db, id) else {
+            return Ok(());
+        };
+        let valid: bool = core
+            .db
+            .query_row(
+                "SELECT 1 FROM groups WHERE id = ?1 AND workspace_id = ?2 AND kind != 'archive'",
+                params![group_id, node.workspace_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if !valid {
+            return Err("目标分组无效".into());
+        }
+        let parent = parent_id.filter(|p| p != id);
+        let _ = core.db.execute(
+            "UPDATE nodes SET group_id = ?1, parent_id = ?2 WHERE id = ?3",
+            params![group_id, parent, id],
+        );
+    }
+    emit_state(app);
+    Ok(())
+}
+
+fn create_workspace_internal(app: &AppHandle, name: &str) -> Result<(), String> {
+    let id = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let sort: i64 = core
+            .db
+            .query_row("SELECT COALESCE(MAX(sort), 0) + 1 FROM workspaces", [], |r| r.get(0))
+            .unwrap_or(1);
+        let id = new_id("w");
+        let now = now_ms();
+        core.db
+            .execute(
+                "INSERT INTO workspaces (id, name, color, isolated, sort, created_at) VALUES (?1, ?2, 'pine', 0, ?3, ?4)",
+                params![id, name, sort, now],
+            )
+            .map_err(|e| e.to_string())?;
+        create_builtin_groups(&core.db, &id)?;
+        core.workspace = id.clone();
+        let _ = set_setting(&core.db, "active_workspace", &id);
+        id
+    };
+    let _ = id;
+    // hide every loaded webview; new workspace has no active tab yet
+    hide_all_webviews(app);
+    emit_state(app);
+    Ok(())
+}
+
+fn hide_all_webviews(app: &AppHandle) {
+    let labels: Vec<String> = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs.values().filter_map(|r| r.label.clone()).collect()
+    };
+    if let Some(window) = app.get_window("main") {
+        for l in labels {
+            if let Some(wv) = window.get_webview(&l) {
+                let _ = wv.hide();
+            }
+        }
+    }
+}
+
+fn switch_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let target_active: Option<String>;
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let exists: bool = core
+            .db
+            .query_row("SELECT 1 FROM workspaces WHERE id = ?1", params![id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if !exists {
+            return Err("工作区不存在".into());
+        }
+        if core.workspace == id {
+            return Ok(());
+        }
+        core.workspace = id.to_string();
+        let _ = set_setting(&core.db, "active_workspace", id);
+        target_active = core.active.get(id).cloned().flatten();
+    }
+    hide_all_webviews(app);
+    match target_active {
+        Some(tid) => {
+            let st = app.state::<AppState>();
+            let valid = {
+                let core = st.0.lock().unwrap();
+                get_node(&core.db, &tid)
+                    .map(|n| n.state != "archived" && n.workspace_id == id)
+                    .unwrap_or(false)
+            };
+            if valid {
+                let _ = activate_tab_internal(app, &tid);
+            } else {
+                let st = app.state::<AppState>();
+                let mut core = st.0.lock().unwrap();
+                core.active.insert(id.to_string(), None);
+                drop(core);
+                emit_state(app);
+            }
+        }
+        None => emit_state(app),
+    }
+    Ok(())
+}
+
+fn delete_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let (labels, next_ws) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let total: i64 = core
+            .db
+            .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
+            .unwrap_or(0);
+        if total <= 1 {
+            return Err("至少保留一个工作区".into());
+        }
+        let ids: Vec<String> = {
+            let mut stmt = core
+                .db
+                .prepare("SELECT id FROM nodes WHERE workspace_id = ?1")
+                .unwrap();
+            let rows = stmt.query_map(params![id], |r| r.get(0)).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let mut labels = Vec::new();
+        for nid in &ids {
+            if let Some(rt) = core.tabs.remove(nid) {
+                if let Some(l) = rt.label {
+                    core.label_map.remove(&l);
+                    labels.push(l);
+                }
+            }
+        }
+        let _ = core.db.execute("DELETE FROM nodes WHERE workspace_id = ?1", params![id]);
+        let _ = core.db.execute("DELETE FROM groups WHERE workspace_id = ?1", params![id]);
+        let _ = core.db.execute("DELETE FROM workspaces WHERE id = ?1", params![id]);
+        core.active.remove(id);
+        let mut next_ws = None;
+        if core.workspace == id {
+            let first: Option<String> = core
+                .db
+                .query_row(
+                    "SELECT id FROM workspaces ORDER BY sort ASC, created_at ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(f) = first {
+                core.workspace = f.clone();
+                let _ = set_setting(&core.db, "active_workspace", &f);
+                next_ws = Some(f);
+            }
+        }
+        (labels, next_ws)
+    };
+    if let Some(window) = app.get_window("main") {
+        for l in labels {
+            if let Some(wv) = window.get_webview(&l) {
+                let _ = wv.close();
+            }
+        }
+    }
+    if let Some(ws) = next_ws {
+        let _ = switch_workspace_internal(app, &ws);
+    } else {
+        emit_state(app);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Downloads
+// ---------------------------------------------------------------------------
+
+fn downloads_dir(app: &AppHandle) -> PathBuf {
+    let base = app
+        .path()
+        .download_dir()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("Qizhi")
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if "/\\:*?\"<>|\0".contains(c) { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "download".into()
+    } else {
+        cleaned.chars().take(120).collect()
+    }
+}
+
+fn unique_path(dir: &std::path::Path, filename: &str) -> PathBuf {
+    let mut candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = std::path::Path::new(filename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    for i in 1..1000 {
+        let name = if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}", now_ms()))
+}
+
+fn prepare_download(app: &AppHandle, tab_id: &str, url: &str) -> Option<PathBuf> {
+    let dir = downloads_dir(app);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let raw_name = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|s| s.last().map(|x| x.to_string()))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "download".into());
+    let filename = sanitize_filename(&raw_name);
+    let path = unique_path(&dir, &filename);
+    let now = now_ms();
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let _ = core.db.execute(
+            "INSERT INTO downloads (url, filename, path, state, created_at) VALUES (?1, ?2, ?3, 'downloading', ?4)",
+            params![url, filename, path.to_string_lossy().to_string(), now],
+        );
+        if let Some(rt) = core.tabs.get_mut(tab_id) {
+            rt.downloading = true;
+        }
+    }
+    emit_state(app);
+    Some(path)
+}
+
+fn finish_download(app: &AppHandle, tab_id: &str, url: &str, success: bool) {
+    let filename: String;
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let state = if success { "done" } else { "failed" };
+        let _ = core.db.execute(
+            "UPDATE downloads SET state = ?1 WHERE id = (SELECT id FROM downloads WHERE url = ?2 AND state = 'downloading' ORDER BY created_at DESC LIMIT 1)",
+            params![state, url],
+        );
+        filename = core
+            .db
+            .query_row(
+                "SELECT filename FROM downloads WHERE url = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![url],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "文件".into());
+        if let Some(rt) = core.tabs.get_mut(tab_id) {
+            rt.downloading = false;
+        }
+    }
+    if success {
+        emit_toast(app, "success", "下载完成", &format!("{} 已保存到 下载/Qizhi", filename));
+    } else {
+        emit_toast(app, "error", "下载失败", &filename);
+    }
+    emit_state(app);
+}
+
+// ---------------------------------------------------------------------------
+// Session restore
+// ---------------------------------------------------------------------------
+
+/// Called once after the window exists. All persisted live/warm tabs are cold
+/// now; re-open the last active tab so the user lands where they left off.
+pub fn restore_session(app: &AppHandle) {
+    let target: Option<String> = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let _ = core
+            .db
+            .execute("UPDATE nodes SET state = 'cold' WHERE state IN ('live', 'warm')", []);
+        let raw = get_setting(&core.db, "last_active").unwrap_or_default();
+        let mut parts = raw.splitn(2, '|');
+        let ws = parts.next().unwrap_or("");
+        let tab = parts.next().unwrap_or("");
+        if tab.is_empty() {
+            None
+        } else {
+            get_node(&core.db, tab)
+                .filter(|n| n.workspace_id == ws && n.state != "archived")
+                .map(|n| n.id)
+        }
+    };
+    if let Some(id) = target {
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = activate_tab_internal(&app2, &id);
+        });
+    } else {
+        emit_state(app);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_snapshot(app: AppHandle) -> Snapshot {
+    snapshot_now(&app)
+}
+
+#[tauri::command]
+pub fn open_url(app: AppHandle, url: String, opts: Option<OpenOpts>) -> Result<Snapshot, String> {
+    open_url_internal(&app, &url, opts.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn navigate(app: AppHandle, input: String) -> Result<Snapshot, String> {
+    navigate_active_internal(&app, &input)
+}
+
+#[tauri::command]
+pub fn new_tab(app: AppHandle) -> Result<Snapshot, String> {
+    new_tab_internal(&app)
+}
+
+#[tauri::command]
+pub fn activate_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    activate_tab_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn close_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    close_tab_internal(&app, &id, false)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn delete_node(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    close_tab_internal(&app, &id, true)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn cold_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if core.active_id().as_deref() == Some(id.as_str()) {
+            return Ok(build_snapshot(&core));
+        }
+    }
+    make_cold(&app, &id);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn go_back(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    go_back_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn go_forward(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    go_forward_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn reload(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    reload_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn zoom_step(app: AppHandle, id: String, delta: f64) -> Result<f64, String> {
+    let cur = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        get_node(&core.db, &id).map(|n| n.zoom).unwrap_or(1.0)
+    };
+    let target = if delta == 0.0 { 1.0 } else { cur + delta };
+    zoom_internal(&app, &id, target)
+}
+
+#[tauri::command]
+pub fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if let Some(n) = get_node(&core.db, &id) {
+            if n.state != "archived" {
+                let _ = core
+                    .db
+                    .execute("UPDATE nodes SET pinned = ?1 WHERE id = ?2", params![if n.pinned { 0 } else { 1 }, id]);
+            }
+        }
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if let Some(n) = get_node(&core.db, &id) {
+            let _ = core.db.execute(
+                "UPDATE nodes SET retained = ?1 WHERE id = ?2",
+                params![if n.retained { 0 } else { 1 }, id],
+            );
+        }
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn create_group(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    let ws = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.workspace.clone()
+    };
+    let name = name.trim();
+    let name = if name.is_empty() { "新分组" } else { name };
+    create_group_internal(&app, &ws, name)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn rename_group(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let _ = core.db.execute(
+            "UPDATE groups SET name = ?1 WHERE id = ?2 AND kind = 'custom'",
+            params![name.trim(), id],
+        );
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn delete_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    delete_group_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn toggle_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let _ = core.db.execute(
+            "UPDATE groups SET collapsed = 1 - collapsed WHERE id = ?1",
+            params![id],
+        );
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn archive_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    archive_group_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn cold_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    cold_group_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn move_tab(
+    app: AppHandle,
+    id: String,
+    group_id: String,
+    parent_id: Option<String>,
+) -> Result<Snapshot, String> {
+    move_tab_internal(&app, &id, &group_id, parent_id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn restore_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    restore_archived_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn open_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    open_archived_internal(&app, &id)
+}
+
+#[tauri::command]
+pub fn create_workspace(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    let name = name.trim();
+    let name = if name.is_empty() { "新工作区" } else { name };
+    create_workspace_internal(&app, name)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn switch_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    switch_workspace_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn rename_workspace(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let _ = core.db.execute(
+            "UPDATE workspaces SET name = ?1 WHERE id = ?2",
+            params![name.trim(), id],
+        );
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn delete_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    delete_workspace_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub loaded_cap: Option<u32>,
+    pub warm_min: Option<u32>,
+    pub cold_min: Option<u32>,
+    pub cache_quota_mb: Option<u32>,
+    pub search_engine: Option<String>,
+}
+
+#[tauri::command]
+pub fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let cur = load_settings(&core.db);
+        let loaded_cap = patch.loaded_cap.unwrap_or(cur.loaded_cap).clamp(2, 24);
+        let warm_min = patch.warm_min.unwrap_or(cur.warm_min).clamp(1, 120);
+        let mut cold_min = patch.cold_min.unwrap_or(cur.cold_min).clamp(2, 480);
+        if cold_min <= warm_min {
+            cold_min = (warm_min + 1).min(480);
+        }
+        let cache = patch.cache_quota_mb.unwrap_or(cur.cache_quota_mb).clamp(128, 16384);
+        let engine = patch.search_engine.unwrap_or(cur.search_engine);
+        let _ = set_setting(&core.db, "loaded_cap", &loaded_cap.to_string());
+        let _ = set_setting(&core.db, "warm_min", &warm_min.to_string());
+        let _ = set_setting(&core.db, "cold_min", &cold_min.to_string());
+        let _ = set_setting(&core.db, "cache_quota_mb", &cache.to_string());
+        let _ = set_setting(&core.db, "search_engine", &engine);
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn add_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
+    let d = domain
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if !d.is_empty() {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let mut list = load_settings(&core.db).whitelist;
+        if !list.contains(&d) {
+            list.push(d);
+        }
+        let _ = set_setting(&core.db, "whitelist", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn remove_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let mut list = load_settings(&core.db).whitelist;
+        list.retain(|d| d != &domain);
+        let _ = set_setting(&core.db, "whitelist", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
+    }
+    emit_state(&app);
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn set_sidebar(app: AppHandle, collapsed: bool) -> Result<(), String> {
+    set_sidebar_internal(&app, collapsed)
+}
+
+#[tauri::command]
+pub fn set_overlay(app: AppHandle, open: bool) {
+    set_overlay_internal(&app, open);
+}
+
+#[tauri::command]
+pub fn search(app: AppHandle, query: String) -> SearchResults {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    let q = query.trim();
+    if q.is_empty() {
+        return SearchResults {
+            tabs: vec![],
+            history: vec![],
+        };
+    }
+    let pat = format!(
+        "%{}%",
+        q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    );
+    let mut tabs = Vec::new();
+    if let Ok(mut stmt) = core.db.prepare(
+        "SELECT n.id, n.title, n.url, n.state, n.accessed_at, n.pinned, n.retained, w.name, g.name
+         FROM nodes n
+         JOIN workspaces w ON w.id = n.workspace_id
+         JOIN groups g ON g.id = n.group_id
+         WHERE (n.title LIKE ?1 ESCAPE '\\' OR n.url LIKE ?1 ESCAPE '\\')
+         ORDER BY n.accessed_at DESC LIMIT 16",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![pat], |r| {
+            let url: String = r.get(2)?;
+            let ws: String = r.get(7)?;
+            let grp: String = r.get(8)?;
+            Ok(SearchTab {
+                id: r.get(0)?,
+                title: {
+                    let t: String = r.get(1)?;
+                    if t.is_empty() {
+                        domain_of(&url)
+                    } else {
+                        t
+                    }
+                },
+                url: url.clone(),
+                domain: domain_of(&url),
+                state: r.get(3)?,
+                accessed_at: r.get(4)?,
+                pinned: r.get::<_, i64>(5)? != 0,
+                retained: r.get::<_, i64>(6)? != 0,
+                path: format!("{} / {}", ws, grp),
+            })
+        }) {
+            tabs = rows.filter_map(|r| r.ok()).collect();
+        }
+    }
+    let mut history = Vec::new();
+    if let Ok(mut stmt) = core.db.prepare(
+        "SELECT url, title, MAX(visited_at) AS v FROM history
+         WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+         GROUP BY url ORDER BY v DESC LIMIT 8",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![pat], |r| {
+            Ok(SearchHistory {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                visited_at: r.get(2)?,
+            })
+        }) {
+            history = rows.filter_map(|r| r.ok()).collect();
+        }
+    }
+    SearchResults { tabs, history }
+}
+
+#[derive(Serialize)]
+pub struct FindResult {
+    pub count: usize,
+    pub index: i64,
+}
+
+#[tauri::command]
+pub async fn find_in_page(
+    app: AppHandle,
+    id: String,
+    query: String,
+    forward: bool,
+) -> Result<FindResult, String> {
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs
+            .get(&id)
+            .and_then(|r| r.label.clone())
+            .ok_or_else(|| "标签未加载".to_string())?
+    };
+    let window = app.get_window("main").ok_or("no window")?;
+    let wv = window.get_webview(&label).ok_or("webview missing")?;
+    let q = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".into());
+    let js = format!(
+        "window.__qz && window.__qz.find ? window.__qz.find({}, {}) : JSON.stringify({{count:0,index:-1}})",
+        q, forward
+    );
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    wv.eval_with_callback(js, move |v| {
+        let _ = tx.send(v);
+    })
+    .map_err(|e| e.to_string())?;
+    let raw = tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_millis(700)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+    // The eval result is JSON-serialized once more (our JS returns a JSON string).
+    let v = match v {
+        serde_json::Value::String(inner) => serde_json::from_str(&inner).unwrap_or(serde_json::Value::Null),
+        other => other,
+    };
+    Ok(FindResult {
+        count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+        index: v.get("index").and_then(|x| x.as_i64()).unwrap_or(-1),
+    })
+}
+
+#[tauri::command]
+pub fn clear_find(app: AppHandle, id: String) -> Result<(), String> {
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs.get(&id).and_then(|r| r.label.clone())
+    };
+    if let Some(label) = label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                let _ = wv.eval("window.__qz && window.__qz.clearFind && window.__qz.clearFind()");
+            }
+        }
+    }
+    Ok(())
+}

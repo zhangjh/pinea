@@ -1,0 +1,468 @@
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn new_id(prefix: &str) -> String {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("{}_{}", prefix, &raw[..10])
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub isolated: bool,
+    pub sort: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct GroupView {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub kind: String,
+    pub collapsed: bool,
+    pub nodes: Vec<NodeView>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct NodeView {
+    pub id: String,
+    pub workspace_id: String,
+    pub group_id: String,
+    pub parent_id: Option<String>,
+    pub url: String,
+    pub title: String,
+    pub domain: String,
+    pub favicon: String,
+    pub state: String,
+    pub pinned: bool,
+    pub retained: bool,
+    pub zoom: f64,
+    pub created_at: i64,
+    pub accessed_at: i64,
+    pub archived_at: Option<i64>,
+    pub visit_count: i64,
+    pub loading: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub path: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct SettingsView {
+    pub loaded_cap: u32,
+    pub warm_min: u32,
+    pub cold_min: u32,
+    pub cache_quota_mb: u32,
+    pub whitelist: Vec<String>,
+    pub search_engine: String,
+    pub sidebar_collapsed: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct DownloadView {
+    pub id: i64,
+    pub url: String,
+    pub filename: String,
+    pub path: String,
+    pub state: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct MemStats {
+    pub total_mb: f64,
+    pub self_mb: f64,
+    pub engine_mb: f64,
+    pub child_count: usize,
+    pub cpu_percent: f64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct LoadedTabView {
+    pub id: String,
+    pub title: String,
+    pub domain: String,
+    pub state: String,
+    pub idle_secs: i64,
+    pub root: bool,
+    pub root_reason: Option<String>,
+    pub is_active: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct BudgetView {
+    pub total_mb: f64,
+    pub self_mb: f64,
+    pub engine_mb: f64,
+    pub child_count: usize,
+    pub cpu_percent: f64,
+    pub memory_budget_mb: f64,
+    pub loaded: usize,
+    pub live: usize,
+    pub warm: usize,
+    pub cold: usize,
+    pub archived: usize,
+    pub cap: u32,
+    pub warm_min: u32,
+    pub cold_min: u32,
+    pub cache_quota_mb: u32,
+    pub reclaim_lag: bool,
+    pub loaded_tabs: Vec<LoadedTabView>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Counts {
+    pub live: usize,
+    pub warm: usize,
+    pub cold: usize,
+    pub archived: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Snapshot {
+    pub workspaces: Vec<Workspace>,
+    pub active_workspace: String,
+    pub groups: Vec<GroupView>,
+    pub pinned: Vec<NodeView>,
+    pub active_tab: Option<String>,
+    pub settings: SettingsView,
+    pub budget: BudgetView,
+    pub downloads: Vec<DownloadView>,
+    pub platform: String,
+    pub counts: Counts,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct SearchTab {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub domain: String,
+    pub state: String,
+    pub path: String,
+    pub accessed_at: i64,
+    pub pinned: bool,
+    pub retained: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct SearchHistory {
+    pub url: String,
+    pub title: String,
+    pub visited_at: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct SearchResults {
+    pub tabs: Vec<SearchTab>,
+    pub history: Vec<SearchHistory>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct NodeRow {
+    pub id: String,
+    pub workspace_id: String,
+    pub group_id: String,
+    pub parent_id: Option<String>,
+    pub url: String,
+    pub norm_url: String,
+    pub title: String,
+    pub state: String,
+    pub pinned: bool,
+    pub retained: bool,
+    pub zoom: f64,
+    pub profile: String,
+    pub url_seq: Vec<String>,
+    pub url_idx: usize,
+    pub created_at: i64,
+    pub accessed_at: i64,
+    pub archived_at: Option<i64>,
+    pub scroll_y: i64,
+    pub visit_count: i64,
+}
+
+impl NodeRow {
+    pub fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        let seq_raw: String = r.get("url_seq")?;
+        let url_seq: Vec<String> = serde_json::from_str(&seq_raw).unwrap_or_default();
+        Ok(NodeRow {
+            id: r.get("id")?,
+            workspace_id: r.get("workspace_id")?,
+            group_id: r.get("group_id")?,
+            parent_id: r.get("parent_id")?,
+            url: r.get("url")?,
+            norm_url: r.get("norm_url")?,
+            title: r.get("title")?,
+            state: r.get("state")?,
+            pinned: r.get::<_, i64>("pinned")? != 0,
+            retained: r.get::<_, i64>("retained")? != 0,
+            zoom: r.get("zoom")?,
+            profile: r.get("profile")?,
+            url_seq,
+            url_idx: r.get::<_, i64>("url_idx")? as usize,
+            created_at: r.get("created_at")?,
+            accessed_at: r.get("accessed_at")?,
+            archived_at: r.get("archived_at")?,
+            scroll_y: r.get("scroll_y")?,
+            visit_count: r.get("visit_count")?,
+        })
+    }
+}
+
+pub fn open(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+        .map_err(|e| e.to_string())?;
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+fn init_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS workspaces (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            color TEXT NOT NULL DEFAULT 'pine',
+            isolated INTEGER NOT NULL DEFAULT 0,
+            sort INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS groups (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'custom',
+            sort INTEGER NOT NULL DEFAULT 0,
+            collapsed INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS nodes (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            parent_id TEXT,
+            url TEXT NOT NULL,
+            norm_url TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'cold',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            retained INTEGER NOT NULL DEFAULT 0,
+            zoom REAL NOT NULL DEFAULT 1.0,
+            profile TEXT NOT NULL DEFAULT 'default',
+            url_seq TEXT NOT NULL DEFAULT '[]',
+            url_idx INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            accessed_at INTEGER NOT NULL,
+            archived_at INTEGER,
+            scroll_y INTEGER NOT NULL DEFAULT 0,
+            visit_count INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_nodes_ws ON nodes(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_nodes_dedupe ON nodes(workspace_id, profile, norm_url);
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            visited_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_history_time ON history(visited_at);
+        CREATE TABLE IF NOT EXISTS downloads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            path TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if count == 0 {
+        let ws = new_id("w");
+        conn.execute(
+            "INSERT INTO workspaces (id, name, color, isolated, sort, created_at) VALUES (?1, ?2, ?3, 0, 0, ?4)",
+            params![ws, "默认工作区", "pine", now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+        create_builtin_groups(conn, &ws)?;
+    }
+    Ok(())
+}
+
+pub fn create_builtin_groups(conn: &Connection, workspace_id: &str) -> Result<(), String> {
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, '收件箱', 'inbox', 0, 0, ?3)",
+        params![new_id("g"), workspace_id, now],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, '已归档', 'archive', 999, 1, ?3)",
+        params![new_id("g"), workspace_id, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn load_settings(conn: &Connection) -> SettingsView {
+    let num = |k: &str, d: u32| -> u32 {
+        get_setting(conn, k)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(d)
+    };
+    let whitelist = get_setting(conn, "whitelist")
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default();
+    SettingsView {
+        loaded_cap: num("loaded_cap", 7).clamp(2, 24),
+        warm_min: num("warm_min", 3).clamp(1, 120),
+        cold_min: num("cold_min", 15).clamp(2, 480),
+        cache_quota_mb: num("cache_quota_mb", 1024).clamp(128, 16384),
+        whitelist,
+        search_engine: get_setting(conn, "search_engine").unwrap_or_else(|| "bing".into()),
+        sidebar_collapsed: get_setting(conn, "sidebar_collapsed")
+            .map(|v| v == "1")
+            .unwrap_or(false),
+    }
+}
+
+pub fn inbox_group_id(conn: &Connection, workspace_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT id FROM groups WHERE workspace_id = ?1 AND kind = 'inbox' LIMIT 1",
+        params![workspace_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn archive_group_id(conn: &Connection, workspace_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT id FROM groups WHERE workspace_id = ?1 AND kind = 'archive' LIMIT 1",
+        params![workspace_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn get_node(conn: &Connection, id: &str) -> Option<NodeRow> {
+    conn.query_row("SELECT * FROM nodes WHERE id = ?1", params![id], NodeRow::from_row)
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn domain_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_default()
+}
+
+pub fn favicon_of(url: &str) -> String {
+    let d = domain_of(url);
+    if d.is_empty() {
+        String::new()
+    } else {
+        format!("https://{}/favicon.ico", d)
+    }
+}
+
+pub fn normalize_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) => {
+            u.set_fragment(None);
+            let s = u.as_str().trim_end_matches('/').to_string();
+            s
+        }
+        Err(_) => raw.trim().to_string(),
+    }
+}
+
+/// Turn whatever the user typed in the address bar into a navigable URL.
+pub fn resolve_input(input: &str, engine: &str) -> Option<String> {
+    let v = input.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let lower = v.to_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("data:")
+        || lower.starts_with("about:")
+    {
+        return Some(v.to_string());
+    }
+    if !v.contains(char::is_whitespace) {
+        // localhost / IP / domain-like input
+        let host_part = v.split('/').next().unwrap_or(v);
+        let host_only = host_part.split(':').next().unwrap_or(host_part);
+        let is_local = host_only == "localhost" || host_only.starts_with("127.0.0.1");
+        let is_ip = host_only.chars().all(|c| c.is_ascii_digit() || c == '.') && host_only.matches('.').count() == 3;
+        let is_domain = host_only.contains('.')
+            && !host_only.starts_with('.')
+            && !host_only.ends_with('.')
+            && host_only
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+        if is_local {
+            return Some(format!("http://{}", v));
+        }
+        if is_ip || is_domain {
+            return Some(format!("https://{}", v));
+        }
+    }
+    let q: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
+    let base = match engine {
+        "google" => "https://www.google.com/search?q=",
+        "duckduckgo" => "https://duckduckgo.com/?q=",
+        "baidu" => "https://www.baidu.com/s?wd=",
+        _ => "https://www.bing.com/search?q=",
+    };
+    Some(format!("{}{}", base, q))
+}
