@@ -153,3 +153,34 @@ offscreen 1.4% / tiny 1.2%，三者都低、无法区分——Xvfb 下
 - 出现一条 IMK mach port 错误日志（输入法相关），IME 专项
   验证（V1b）时需复现确认是否影响中文输入。
 - failures=0，多 WebView 生命周期在 mac 成立。
+
+### 2026-12-19 Windows 虚拟机自测（mac 下 Windows VM，debug 构建）
+
+口径：虚拟机 + ARM 版 Windows，CPU 绝对值失真，只看相对排序；
+进程模型与回收行为为真实 WebView2。
+
+| 阶段 | total_mb | child_count | CPU |
+|---|---|---|---|
+| 基线（仅外壳） | 334.0 | 6 | 11.7 |
+| 10 标签打开 | 1349.4 | 16 | 16.7 |
+| hide 隐藏 | 1337.0 | 16 | cpu_avg 6.4 |
+| offscreen 隐藏 | 1317.4 | 16 | cpu_avg 16.2 |
+| tiny 隐藏 | 1219.7 | 16 | cpu_avg 17.9 |
+| 全部冷存（5 轮） | 361–371 | 6 | — |
+| 冷恢复（data: 页） | 墙钟 654ms，页内 load 64ms | — | — |
+
+判读：
+
+- **温存 A 双平台一致**：hide cpu_avg 6.4%，明显低于
+  offscreen 16.2% / tiny 17.9%，与 mac 排序相同。hide() 为
+  双平台标准隐藏操作，温存档定版。
+- **冷存回收 Windows 立即且干净**：第一轮冷存即回落到 369MB，
+  与 mac 的延迟回收形成对比。净回收率 96.5%（增量 1015MB →
+  残留 32MB），残留约 3.2MB/标签，5 轮稳定无累积。
+  WebView2 销毁 webview 后 renderer 进程确实退出。
+- 每重型标签增量约 102MB（Windows VM，RSS 口径）。
+- 基线子进程 6 个（WebView2 browser/GPU/utility 等共享进程），
+  基线内存 334MB 高于 mac 的 195MB。
+- failures=0。V1（多 WebView 生命周期）、V2（冷存回收）、
+  温存 A 三项双平台验证通过；剩余未测：IME 专项、事件边界、
+  温存 B（TrySuspendAsync，仅 Windows）、V4–V8。
