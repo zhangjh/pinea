@@ -69,7 +69,7 @@ function render() {
 }
 async function openUrl(url) {
   const id = 't' + (++seq);
-  const label = id + '@r0';
+  const label = id + '-r0';
   await invoke('open_tab', { label, url });
   tabs.set(id, { url, label, cold: false, restoreCount: 0 });
   await activate(id);
@@ -78,7 +78,7 @@ async function activate(id) {
   const t = tabs.get(id);
   if (t.cold) {
     t.restoreCount++;
-    t.label = id + '@r' + t.restoreCount;
+    t.label = id + '-r' + t.restoreCount;
     await invoke('open_tab', { label: t.label, url: t.url });
     t.cold = false;
   }
