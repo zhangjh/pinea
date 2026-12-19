@@ -69,7 +69,9 @@ fn content_bounds(window: &Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let w = size.width as f64 / scale;
     let h = size.height as f64 / scale;
     (
-        LogicalPosition::new(SIDEBAR_W, TOPBAR_H),
+        // macOS child-webview Y is flipped (AppKit bottom-left origin
+        // leaks through wry): y=0 leaves the gap at the top there.
+        LogicalPosition::new(SIDEBAR_W, if cfg!(target_os = "macos") { 0.0 } else { TOPBAR_H }),
         LogicalSize::new((w - SIDEBAR_W).max(100.0), (h - TOPBAR_H).max(100.0)),
     )
 }
