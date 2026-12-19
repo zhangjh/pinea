@@ -13,7 +13,7 @@ const svg = (inner, vb = '0 0 24 24') =>
   `<svg class="ico" viewBox="${vb}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
 
 const ICONS = {
-  branch: svg('<path d="M12 21V8"/><path d="M12 13c0-3 2-5 5-5"/><path d="M12 16c0-2.5-1.8-4.5-4.5-4.5"/><path d="M17 4c1.8 0 3 1.2 3 3-1.8 0-3-1.2-3-3z" fill="currentColor" stroke="none"/><path d="M7.5 8C9 8 10 9 10 10.8 8.4 10.8 7.5 9.7 7.5 8z" fill="currentColor" stroke="none"/>'),
+  logo: svg('<circle cx="10.2" cy="12.6" r="4.5" stroke-width="2.5"/><path d="M 14.7 12.6 V 20.4" stroke-width="2.5" stroke-linecap="round"/><g transform="translate(10.2 5.2) scale(0.05)"><path d="M -34 10 C -30 -26 -6 -46 22 -42 C 46 -38 58 -16 56 6 C 54 28 38 44 14 46 C -8 48 -26 38 -34 10 Z" fill="#f4bc60" stroke="none"/><path d="M 54 -8 L 88 4 L 52 16 Z" fill="#e09b34" stroke="#e09b34" stroke-width="8" stroke-linejoin="round"/><path d="M -28 18 C -52 24 -70 38 -84 54 C -58 54 -36 44 -20 30 Z" fill="#f4bc60" stroke="none"/><circle cx="30" cy="-12" r="6.5" fill="#143023" stroke="none"/></g>'),
   chevD: svg('<path d="M6 9l6 6 6-6"/>'),
   chevR: svg('<path d="M9 6l6 6-6 6"/>'),
   chevU: svg('<path d="M6 15l6-6 6 6"/>'),
@@ -305,7 +305,7 @@ function renderSidebar() {
     html = `
       <div class="side-head">
         <button class="brand" data-action="expand-sidebar" title="展开侧栏 (${MOD()}B)">
-          <span class="brand-mark">${ICONS.branch}</span>
+          <span class="brand-mark">${ICONS.logo}</span>
         </button>
       </div>
       <div class="side-scroll">
@@ -320,7 +320,7 @@ function renderSidebar() {
     html = `
       <div class="side-head">
         <div class="brand">
-          <span class="brand-mark">${ICONS.branch}</span>
+          <span class="brand-mark">${ICONS.logo}</span>
           <span><div class="brand-name">栖枝</div><div class="brand-sub">Qizhi</div></span>
         </div>
         <span class="spacer"></span>
