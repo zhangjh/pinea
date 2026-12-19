@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>栖枝 Qizhi</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; font-size:13px; height:100vh; display:flex; flex-direction:column; }
+  #topbar { height:48px; flex:none; display:flex; align-items:center; gap:6px; padding:0 10px 0 290px; border-bottom:1px solid #ddd; background:#fafafa; }
+  #addr { flex:1; padding:7px 10px; border:1px solid #ccc; border-radius:8px; font-size:13px; }
+  #main { flex:1; display:flex; min-height:0; }
+  #side { width:280px; flex:none; margin-top:-48px; padding:12px; border-right:1px solid #ddd; overflow:auto; background:#f7f7f5; }
+  #side h1 { font-size:15px; margin:4px 0 2px; }
+  #side .sub { color:#888; margin-bottom:12px; }
+  .ws { font-weight:600; margin:12px 0 4px; }
+  .grp { color:#555; margin:8px 0 2px 10px; }
+  .tab { margin:2px 0 2px 20px; padding:5px 8px; border-radius:6px; cursor:pointer; word-break:break-all; }
+  .tab:hover { background:#ececea; }
+  .tab.active { background:#e2efe2; }
+  .tab.cold { opacity:.55; }
+  .tab button { float:right; border:none; background:none; cursor:pointer; color:#999; }
+  #mem { margin-top:14px; color:#666; font-variant-numeric:tabular-nums; }
+  button.nav { padding:5px 9px; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <input id="addr" placeholder="输入网址或搜索，回车打开" />
+  <button class="nav" id="newtab">新标签</button>
+</div>
+<div id="main">
+  <div id="side">
+    <h1>栖枝 Qizhi</h1>
+    <div class="sub">标签有枝可栖 · M1 外壳</div>
+    <div class="ws">工作区：默认</div>
+    <div class="grp">收件箱</div>
+    <div id="tabs"></div>
+    <div id="mem"></div>
+  </div>
+  <div style="flex:1"></div>
+</div>
+<script>
+const invoke = window.__TAURI__.core.invoke;
+let seq = 0, active = null;
+const tabs = new Map();
+function normalize(v) {
+  v = v.trim();
+  if (!v) return null;
+  if (/^https?:\/\//.test(v)) return v;
+  if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(v)) return 'https://' + v;
+  return 'https://www.google.com/search?q=' + encodeURIComponent(v);
+}
+function render() {
+  const box = document.getElementById('tabs');
+  box.innerHTML = '';
+  for (const [id, t] of tabs) {
+    const div = document.createElement('div');
+    div.className = 'tab' + (t.cold ? ' cold' : '') + (id === active ? ' active' : '');
+    div.textContent = (t.cold ? '○ ' : '● ') + t.url;
+    const x = document.createElement('button');
+    x.textContent = '冷存';
+    x.onclick = async e => { e.stopPropagation(); await cold(id); };
+    if (!t.cold) div.appendChild(x);
+    div.onclick = () => activate(id);
+    box.appendChild(div);
+  }
+}
+async function openUrl(url) {
+  const id = 't' + (++seq);
+  const label = id + '@r0';
+  await invoke('open_tab', { label, url });
+  tabs.set(id, { url, label, cold: false, restoreCount: 0 });
+  await activate(id);
+}
+async function activate(id) {
+  const t = tabs.get(id);
+  if (t.cold) {
+    t.restoreCount++;
+    t.label = id + '@r' + t.restoreCount;
+    await invoke('open_tab', { label: t.label, url: t.url });
+    t.cold = false;
+  }
+  active = id;
+  document.getElementById('addr').value = t.url;
+  await invoke('show_tab', { label: t.label });
+  render();
+}
+async function cold(id) {
+  const t = tabs.get(id);
+  await invoke('cold_tab', { label: t.label });
+  t.cold = true;
+  render();
+}
+const addr = document.getElementById('addr');
+addr.addEventListener('keydown', async e => {
+  if (e.key !== 'Enter') return;
+  const url = normalize(addr.value);
+  if (url) await openUrl(url);
+});
+document.getElementById('newtab').onclick = () => { addr.value = ''; addr.focus(); };
+async function refreshMem() {
+  try {
+    const r = await invoke('memory_report');
+    const alive = [...tabs.values()].filter(t => !t.cold).length;
+    document.getElementById('mem').textContent =
+      `已加载 ${alive} · 冷存 ${tabs.size - alive} · 内存 ${r.total_mb.toFixed(0)} MB`;
+  } catch (e) {}
+}
+setInterval(refreshMem, 5000); refreshMem();
+openUrl('https://example.com');
+</script>
+</body>
+</html>
