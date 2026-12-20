@@ -13,7 +13,7 @@ const svg = (inner, vb = '0 0 24 24') =>
   `<svg class="ico" viewBox="${vb}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
 
 const ICONS = {
-  logo: svg('<circle cx="10.2" cy="12.6" r="4.5" stroke-width="2.5"/><path d="M 14.7 12.6 V 20.4" stroke-width="2.5" stroke-linecap="round"/><g transform="translate(10.2 5.2) scale(0.05)"><path d="M -34 10 C -30 -26 -6 -46 22 -42 C 46 -38 58 -16 56 6 C 54 28 38 44 14 46 C -8 48 -26 38 -34 10 Z" fill="#f4bc60" stroke="none"/><path d="M 54 -8 L 88 4 L 52 16 Z" fill="#e09b34" stroke="#e09b34" stroke-width="8" stroke-linejoin="round"/><path d="M -28 18 C -52 24 -70 38 -84 54 C -58 54 -36 44 -20 30 Z" fill="#f4bc60" stroke="none"/><circle cx="30" cy="-12" r="6.5" fill="#143023" stroke="none"/></g>'),
+  logo: svg('<circle cx="10.2" cy="12.6" r="4.5" stroke-width="2.5"/><path d="M 14.7 12.6 V 20.4" stroke-width="2.5" stroke-linecap="round"/><g transform="translate(5.5 1.35) scale(0.088) rotate(-8 50 24)"><path d="M 0 30 C 16 4 58 -6 100 12 C 76 44 30 54 0 30 Z" fill="#a8d6b3" stroke="none"/></g>'),
   chevD: svg('<path d="M6 9l6 6 6-6"/>'),
   chevR: svg('<path d="M9 6l6 6-6 6"/>'),
   chevU: svg('<path d="M6 15l6-6 6 6"/>'),
