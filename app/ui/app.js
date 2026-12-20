@@ -138,6 +138,7 @@ const S = {
   renamingGroup: null,
   omniQuery: '',
   omniItems: [],
+  omniItemsFor: '', // trimmed query S.omniItems was built for
   omniSel: 0,
   palQuery: '',
   palItems: [],
@@ -422,12 +423,16 @@ function initTopbar() {
 
   const addr = $('#addr');
   addr.addEventListener('focus', () => {
-    addr.select();
+    // Do NOT select() here. The focus event fires during the opening mouse click,
+    // which also hides the tab webview; a programmatic selection at that moment
+    // makes WebKit keep the whole URL selected and swallow the caret on every
+    // later click, so individual characters can never be edited with the mouse.
     openOmni();
   });
   addr.addEventListener('input', () => {
     S.omniQuery = addr.value;
     S.omniSel = 0;
+    syncOmniDraft();
     scheduleOmni();
   });
   addr.addEventListener('keydown', onOmniKey);
@@ -437,9 +442,25 @@ function initTopbar() {
     }, 0);
   });
   $('#omnibox').addEventListener('mousedown', (e) => {
-    if (e.target.tagName !== 'INPUT' && !e.target.closest('button')) {
+    if (e.target === addr) {
+      // Only the click that opens the address bar selects the whole URL (so
+      // typing replaces it). Once the bar is active, leave the click to WebKit
+      // so it places the caret or drag-selects text for editing.
+      if (S.overlay !== 'omnibox') {
+        e.preventDefault();
+        addr.focus();
+        addr.select();
+      }
+      return;
+    }
+    if (!e.target.closest('button')) {
       e.preventDefault();
-      addr.focus();
+      if (S.overlay !== 'omnibox') {
+        addr.focus();
+        addr.select();
+      } else {
+        addr.focus();
+      }
     }
   });
 
@@ -757,6 +778,24 @@ function tabItem(n, q) {
   };
 }
 
+function looksLikeUrl(q) {
+  return !/\s/.test(q) && /^(https?:\/\/|localhost(:\d+)?(\/|$)|[\w-]+(\.[\w-]+)+(\/.*)?$)/i.test(q);
+}
+
+function goItem(query) {
+  const s = S.snap;
+  const engine = (s && s.settings.search_engine) || 'bing';
+  const looksUrl = looksLikeUrl(query);
+  return {
+    type: 'go',
+    looksUrl,
+    title: looksUrl ? `打开 ${query}` : `搜索 “${query}”`,
+    sub: looksUrl ? '在地址栏中打开' : `使用 ${ENGINE_LABEL[engine] || '必应'} 搜索`,
+    value: query,
+    group: '建议',
+  };
+}
+
 async function buildItems(q) {
   const s = S.snap;
   const items = [];
@@ -766,15 +805,7 @@ async function buildItems(q) {
   const engine = s.settings.search_engine || 'bing';
 
   if (query) {
-    const looksUrl = !/\s/.test(query) && /^(https?:\/\/|localhost(:\d+)?(\/|$)|[\w-]+(\.[\w-]+)+(\/.*)?$)/i.test(query);
-    items.push({
-      type: 'go',
-      looksUrl,
-      title: looksUrl ? `打开 ${query}` : `搜索 “${query}”`,
-      sub: looksUrl ? '在地址栏中打开' : `使用 ${ENGINE_LABEL[engine] || '必应'} 搜索`,
-      value: query,
-      group: '建议',
-    });
+    items.push(goItem(query));
   }
 
   // local tabs from snapshot
@@ -977,12 +1008,30 @@ function scheduleOmni() {
   omniTimer = setTimeout(refreshOmni, 70);
 }
 
+/** Reflect the typed text in the suggestion list right away. The full list is
+ *  rebuilt asynchronously (debounce + backend search), so without this an Enter
+ *  pressed soon after typing would execute a sticky suggestion from the previous
+ *  query (e.g. the tab's old URL) instead of what the user just typed. */
+function syncOmniDraft() {
+  const q = S.omniQuery.trim();
+  if (!q) {
+    // Leave the previous list on screen until refreshOmni replaces it, but mark it
+    // stale so Enter cannot fire it.
+    S.omniItemsFor = null;
+    return;
+  }
+  S.omniItems = [goItem(q)];
+  S.omniItemsFor = q;
+  if (S.overlay === 'omnibox') updateOmniList(false);
+}
+
 async function refreshOmni() {
   const seq = ++omniSeq;
   const q = S.omniQuery;
   const items = await buildItems(q);
   if (seq !== omniSeq) return;
   S.omniItems = items;
+  S.omniItemsFor = q.trim();
   if (S.omniSel >= items.length) S.omniSel = Math.max(0, items.length - 1);
   if (S.overlay === 'omnibox') updateOmniList();
 }
@@ -1053,9 +1102,10 @@ function onOmniKey(e) {
     }
   } else if (e.key === 'Enter') {
     e.preventDefault();
+    const cur = S.omniQuery.trim();
     const item = S.omniItems[S.omniSel];
-    if (item) executeItem(item);
-    else if (S.omniQuery.trim()) executeItem({ type: 'go', value: S.omniQuery.trim() });
+    if (item && S.omniItemsFor === cur) executeItem(item);
+    else if (cur) executeItem(goItem(cur));
   } else if (e.key === 'Escape') {
     e.preventDefault();
     closeOverlay();
@@ -1072,7 +1122,8 @@ async function openOmni() {
     renderOverlay();
   }
   const addr = $('#addr');
-  S.omniQuery = addr ? addr.value.trim() : '';
+  S.omniQuery = addr ? addr.value : '';
+  syncOmniDraft();
   refreshOmni();
 }
 
