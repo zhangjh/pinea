@@ -78,7 +78,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .separator()
         .item(&item("next_tab", "下一个标签页", Some("Ctrl+Tab"))?)
         .item(&item("prev_tab", "上一个标签页", Some("Ctrl+Shift+Tab"))?)
+        .separator()
         .item(&item("toggle_devtools", "开发者工具", Some("CmdOrCtrl+Alt+I"))?)
+        .item(&item("show_console", "开发者控制台", Some("CmdOrCtrl+Alt+J"))?)
         .build()?;
 
     let window_menu = SubmenuBuilder::new(app, "窗口")
@@ -141,6 +143,115 @@ pub(crate) fn activate_tab_index(app: &AppHandle, idx: usize) {
     if let Some(id) = ids.get(idx) {
         let _ = activate_tab_internal(app, id);
     }
+}
+
+/// Resolve the webview to inspect: an explicit tab, the active tab, or the shell UI.
+fn devtools_label(app: &AppHandle, tab_id: Option<&str>) -> String {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    let id = match tab_id {
+        Some(t) => Some(t.to_string()),
+        None => core.active_id(),
+    };
+    id.and_then(|i| core.tabs.get(&i).and_then(|r| r.label.clone()))
+        .unwrap_or_else(|| "main".to_string())
+}
+
+/// Show Web Inspector and (on macOS) detach it into its own window.
+///
+/// WKInspector docks by default, and docking resets the inspected child webview's
+/// frame to the full window, which would cover our sidebar and topbar. `detach`
+/// only works after the frontend page exists and is visible, so retry briefly on
+/// the main thread until it lands, then stop.
+fn show_devtools(app: &AppHandle, label: &str, console: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(wv) = app.get_webview(label) else {
+            return;
+        };
+        let _ = wv.with_webview(|pw| unsafe {
+            let obj = pw.inner() as *mut objc2::runtime::AnyObject;
+            if obj.is_null() {
+                return;
+            }
+            let inspector: *mut objc2::runtime::AnyObject =
+                objc2::msg_send![obj, _inspector];
+            if inspector.is_null() {
+                return;
+            }
+            let _: () = objc2::msg_send![inspector, show];
+        });
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let shown_console = Arc::new(AtomicBool::new(false));
+        let app = app.clone();
+        let label = label.to_string();
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let app2 = app.clone();
+                let label2 = label.clone();
+                let console_sent = shown_console.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let Some(wv) = app2.get_webview(&label2) else {
+                        return;
+                    };
+                    let _ = wv.with_webview(move |pw| unsafe {
+                        let obj = pw.inner() as *mut objc2::runtime::AnyObject;
+                        if obj.is_null() {
+                            return;
+                        }
+                        let inspector: *mut objc2::runtime::AnyObject =
+                            objc2::msg_send![obj, _inspector];
+                        if inspector.is_null() {
+                            return;
+                        }
+                        let visible: bool = objc2::msg_send![inspector, isVisible];
+                        if !visible {
+                            return;
+                        }
+                        if console && !console_sent.swap(true, Ordering::Relaxed) {
+                            let _: () = objc2::msg_send![inspector, showConsole];
+                        }
+                        let _: () = objc2::msg_send![inspector, detach];
+                    });
+                    // Docking temporarily resets the child webview frame; put it back.
+                    crate::browser::apply_layout(&app2);
+                });
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = console;
+        if let Some(wv) = app.get_webview(label) {
+            wv.open_devtools();
+        }
+    }
+}
+
+/// Show Web Inspector for a tab (used by the page context menu "检查元素").
+pub(crate) fn open_devtools(app: &AppHandle, tab_id: Option<&str>) {
+    let label = devtools_label(app, tab_id);
+    show_devtools(app, &label, false);
+}
+
+/// Show Web Inspector focused on the Console panel.
+pub(crate) fn open_console(app: &AppHandle, tab_id: Option<&str>) {
+    let label = devtools_label(app, tab_id);
+    show_devtools(app, &label, true);
+}
+
+/// Toggle Web Inspector for the active tab (or the shell UI when no tab is active).
+pub(crate) fn toggle_devtools(app: &AppHandle, tab_id: Option<&str>) {
+    let label = devtools_label(app, tab_id);
+    if let Some(wv) = app.get_webview(&label) {
+        if wv.is_devtools_open() {
+            wv.close_devtools();
+            return;
+        }
+    }
+    show_devtools(app, &label, false);
 }
 
 pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
@@ -240,17 +351,10 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
         "next_tab" => cycle_tab(app, 1),
         "prev_tab" => cycle_tab(app, -1),
         "toggle_devtools" => {
-            let label = {
-                let st = app.state::<AppState>();
-                let core = st.0.lock().unwrap();
-                core.active_id()
-                    .and_then(|a| core.tabs.get(&a).and_then(|r| r.label.clone()))
-            };
-            if let (Some(label), Some(window)) = (label, app.get_window("main")) {
-                if let Some(wv) = window.get_webview(&label) {
-                    wv.open_devtools();
-                }
-            }
+            toggle_devtools(app, None);
+        }
+        "show_console" => {
+            open_console(app, None);
         }
         _ => {}
     }
@@ -311,6 +415,8 @@ pub fn run() {
             browser::go_forward,
             browser::reload,
             browser::reload_hard,
+            browser::toggle_devtools,
+            browser::open_console,
             browser::zoom_step,
             browser::toggle_pin,
             browser::toggle_retained,

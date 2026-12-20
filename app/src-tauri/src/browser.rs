@@ -390,7 +390,7 @@ fn create_webview(
         .initialization_script(BRIDGE_JS)
         .zoom_hotkeys_enabled(false)
         .disable_drag_drop_handler()
-        .devtools(cfg!(debug_assertions))
+        .devtools(true)
         .on_page_load(move |_wv, payload| match payload.event() {
             PageLoadEvent::Started => on_load_started(&a_pl, &id_pl),
             PageLoadEvent::Finished => on_load_finished(&a_pl, &id_pl),
@@ -423,7 +423,12 @@ fn create_webview(
         })
         .on_download(move |_wv, event| match event {
             DownloadEvent::Requested { url, destination } => {
-                match prepare_download(&a_dl, &id_dl, url.as_str()) {
+                // WKWebView already resolves Content-Disposition / suggested filenames here.
+                let suggested = destination
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string());
+                match prepare_download(&a_dl, &id_dl, url.as_str(), suggested.as_deref()) {
                     Some(path) => {
                         *destination = path;
                         true
@@ -561,6 +566,12 @@ fn on_title(app: &AppHandle, id: &str, title: &str) {
             let _ = core
                 .db
                 .execute("UPDATE nodes SET title = ?1 WHERE id = ?2", params![title, id]);
+            // History entries are inserted on navigation, before the document title is known.
+            // Backfill the latest visit of this node's current URL once the title arrives.
+            let _ = core.db.execute(
+                "UPDATE history SET title = ?1 WHERE id = (SELECT h.id FROM history h JOIN nodes n ON n.url = h.url WHERE n.id = ?2 ORDER BY h.visited_at DESC LIMIT 1)",
+                params![title, id],
+            );
             true
         }
     };
@@ -866,6 +877,9 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
     let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     for l in others {
         if let Some(wv) = window.get_webview(&l) {
+            if wv.is_devtools_open() {
+                wv.close_devtools();
+            }
             let _ = wv.hide();
         }
     }
@@ -907,6 +921,9 @@ pub fn new_tab_internal(app: &AppHandle) -> Result<Snapshot, String> {
     if let Some(l) = hide {
         if let Some(window) = app.get_window("main") {
             if let Some(wv) = window.get_webview(&l) {
+                if wv.is_devtools_open() {
+                    wv.close_devtools();
+                }
                 let _ = wv.hide();
             }
         }
@@ -1783,17 +1800,26 @@ fn unique_path(dir: &std::path::Path, filename: &str) -> PathBuf {
     dir.join(format!("{stem}-{}", now_ms()))
 }
 
-fn prepare_download(app: &AppHandle, tab_id: &str, url: &str) -> Option<PathBuf> {
+fn prepare_download(
+    app: &AppHandle,
+    tab_id: &str,
+    url: &str,
+    suggested: Option<&str>,
+) -> Option<PathBuf> {
     let dir = downloads_dir(app);
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
-    let raw_name = url::Url::parse(url)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|s| s.last().map(|x| x.to_string()))
-                .filter(|s| !s.is_empty())
+    // Prefer the server/WebView suggested name (Content-Disposition), fall back to URL path.
+    let raw_name = suggested
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            url::Url::parse(url).ok().and_then(|u| {
+                u.path_segments()
+                    .and_then(|s| s.last().map(|x| x.to_string()))
+                    .filter(|s| !s.is_empty())
+            })
         })
         .unwrap_or_else(|| "download".into());
     let filename = sanitize_filename(&raw_name);
@@ -1948,6 +1974,16 @@ pub fn go_back(app: AppHandle, id: String) -> Result<Snapshot, String> {
 pub fn go_forward(app: AppHandle, id: String) -> Result<Snapshot, String> {
     go_forward_internal(&app, &id)?;
     Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub fn toggle_devtools(app: AppHandle) {
+    crate::toggle_devtools(&app, None);
+}
+
+#[tauri::command]
+pub fn open_console(app: AppHandle) {
+    crate::open_console(&app, None);
 }
 
 #[tauri::command]

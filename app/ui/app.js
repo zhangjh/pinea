@@ -46,6 +46,7 @@ const ICONS = {
   clock: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
   doc: svg('<path d="M7 3.5h7l4 4V20a1.5 1.5 0 01-1.5 1.5h-9.5A1.5 1.5 0 015 20V5a1.5 1.5 0 012-1.5z"/><path d="M14 3.5V8h4"/>'),
   dot: svg('<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>'),
+  code: svg('<path d="M8.5 7l-4 5 4 5"/><path d="M15.5 7l4 5-4 5"/><path d="M13.5 5l-3 14"/>'),
 };
 
 /* ------------------------------------------------------------------ */
@@ -252,8 +253,8 @@ function groupHtml(g, activeId, runningIds) {
     <div class="group-head" data-action="toggle-group" data-id="${g.id}" data-ctx="group" data-group-id="${g.id}">
       <span class="chev">${ICONS.chevD}</span>
       ${nameHtml}
-      <span class="group-count">${nodes.length}</span>
-      ${liveCount ? `<span class="group-live"><i></i>${liveCount}</span>` : ''}
+      <span class="group-count" title="共 ${nodes.length} 个标签">${nodes.length}</span>
+      ${liveCount && liveCount < nodes.length ? `<span class="group-live" title="${liveCount} 个活跃中"><i></i>${liveCount}</span>` : ''}
       <span class="spacer"></span>
       <button class="g-act" data-action="group-menu" data-id="${g.id}" title="分组操作">${ICONS.dot}</button>
     </div>
@@ -617,6 +618,7 @@ function renderStartPage() {
     [`缩放`, `${MOD()} + − 0`],
     [`全屏`, `⇧${MOD()} F`],
     [`打印`, `${MOD()} P`],
+    [`开发者工具`, `${ALT()}${MOD()} I`],
   ]
     .map(([label, k]) => `<div class="sp-shortcut"><span>${label}</span><kbd>${k}</kbd></div>`)
     .join('');
@@ -657,6 +659,8 @@ const COMMANDS = [
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
   { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
   { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
+  { id: 'devtools', title: '开发者工具', sub: '检查元素、查看控制台与网络请求', kbd: () => `${ALT()}${MOD()}I`, icon: 'code', keywords: 'devtools inspect console jiancha kongzhitai shencha yuansu', run: async () => { await closeOverlay(); invoke('toggle_devtools').catch(() => {}); } },
+  { id: 'console', title: '开发者控制台', sub: '打开 Console 面板查看日志与报错', kbd: () => `${ALT()}${MOD()}J`, icon: 'code', keywords: 'console devtools kongzhitai rizhi', run: async () => { await closeOverlay(); invoke('open_console').catch(() => {}); } },
   { id: 'sidebar', title: '收起 / 展开侧栏', sub: '收起后网页满宽，标签收进顶栏', kbd: () => `${MOD()}B`, icon: 'sidebar', keywords: 'sidebar celan shouqi', run: async () => { await closeOverlay(); toggleSidebar(); } },
   { id: 'tabs', title: '切换标签页', sub: '从列表选择要切换的标签', icon: 'doc', keywords: 'tabs qiehuan biaoqianye', run: async () => { await closeOverlay(); openOverlay('tabs'); } },
   { id: 'pin', title: '固定 / 取消固定当前标签', sub: '固定标签永不自动回收', icon: 'pin', keywords: 'pin guding', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('toggle_pin', { id: a.id }); } },

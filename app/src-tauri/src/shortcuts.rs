@@ -107,6 +107,7 @@ fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) 
     if cmd && alt && !ctrl {
         return match code {
             34 => Some(Menu("toggle_devtools")),
+            38 => Some(Menu("show_console")),
             123 => Some(Menu("back")),
             124 => Some(Menu("forward")),
             _ => None,
@@ -199,6 +200,7 @@ mod tests {
         assert_eq!(map_key(15, true, false, false, true, "r"), Some(Shortcut::Menu("hard_reload")));
         assert_eq!(map_key(35, true, false, false, false, "p"), Some(Shortcut::Menu("print")));
         assert_eq!(map_key(34, true, false, true, false, "i"), Some(Shortcut::Menu("toggle_devtools")));
+        assert_eq!(map_key(38, true, false, true, false, "j"), Some(Shortcut::Menu("show_console")));
     }
 
     #[test]

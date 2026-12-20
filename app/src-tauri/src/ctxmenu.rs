@@ -92,6 +92,10 @@ pub fn show_page_menu(app: &AppHandle) {
     if let Ok(it) = make("pctx:print", "打印…", true, Some("CmdOrCtrl+P")) {
         b = b.item(&it);
     }
+    b = b.separator();
+    if let Ok(it) = make("pctx:inspect", "检查元素", true, Some("CmdOrCtrl+Alt+I")) {
+        b = b.item(&it);
+    }
 
     if let Ok(menu) = b.build() {
         let _ = menu.popup(window);
@@ -177,6 +181,9 @@ pub fn handle_action(app: &AppHandle, action: &str, ctx: PageCtx) {
         }
         "print" => {
             browser::print_tab(app, &ctx.tab_id);
+        }
+        "inspect" => {
+            crate::open_devtools(app, Some(&ctx.tab_id));
         }
         _ => {}
     }
