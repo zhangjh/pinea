@@ -184,7 +184,44 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   `data_store_identifier` 自 2.13.0 起 deprecated 且 Windows 不支持；
   `tauri` 依赖须按精确版本锁定，不用 `"2"` 这类范围写法。
 - **权限默认**：通知默认拒绝；摄像头/麦克风/定位默认询问；
-  第三方 Cookie 拦截。
+  第三方 Cookie 拦截。实现（M1，macOS 实机验证）：
+  - 通知由初始化脚本重写 `window.Notification`：`permission` 恒为
+    `denied`，`requestPermission()` 返回 `denied`，构造抛
+    `TypeError`；其他未知权限种类在原生回调一律拒绝。
+  - 桥接消息里的 origin 仅作声明，不信任：外壳按当前主框架 WebView
+    URL 计算真实 origin，与声明不一致直接拒绝（防止跨源伪造授权或
+    骗取定位）。
+  - 摄像头/麦克风/定位由初始化脚本拦截 `getUserMedia` 与
+    `navigator.geolocation`，经 `qizhi-bridge://perm` 桥接导航请
+    外壳弹窗；决定写入 `site_permissions(origin, kind, decision,
+    updated_at)`，按 origin 记住。授权仅当前文档有效
+    （`perm_grants` 按标签 label 记录，主框架提交新文档即清）。
+    子框架（iframe）不发权限请求、一律立即拒绝，避免跨域 iframe
+    继承顶层授权。
+  - 包装必须打在原型（`MediaDevices.prototype.getUserMedia`、
+    `Geolocation.prototype.*`）而非实例上：WebKit 在 JS 包装对象被
+    GC 后重新访问 `navigator.mediaDevices` 会得到新的原生包装对象，
+    实例级补丁会静默丢失（表现为摄像头先请求能过、麦克风后请求就
+    绕过询问直接 `NotAllowedError`）。原型级补丁实测跨 GC 持续生效。
+  - macOS 在 `WKWebViewConfiguration` 上设私有
+    `_mediaCaptureEnabled = YES` 才启用 `getUserMedia`（否则
+    WebKit 直接 `NotAllowedError`，不回调）；原生
+    `on_permission_request` 仅在当前文档有对应 grant 时 `Allow`，
+    其余 `Deny`，系统级摄像头/麦克风授权仍由 macOS TCC 决定。
+  - macOS 无 WebKit 定位权限 API：外壳放行后经
+    `qizhi-bridge://geo` 调 CoreLocation 取坐标回填页面；系统未
+    授权/拒绝、不可用、超时分别映射为 geolocation code 1/2/3。
+  - 第三方 Cookie：WKWebView 默认 ITP 即拦截全部第三方 Cookie
+    （实测第三方 iframe 的 `document.cookie` 为空、同源带凭据
+    fetch 不带 Cookie；一阶 Cookie 正常）。不调用创建后会抛
+    异常的私有 `_setShouldRelaxThirdPartyCookieBlocking:`。
+  - 标签 URL、历史与授权清除只在主框架提交
+    （`on_page_load` Started 的 `payload.url()`）更新：
+    WKWebView 的导航策略回调会被 iframe 触发，写在
+    `on_navigation` 会把 iframe URL 写进标签并误清授权。
+  - 系统依赖：`app/src-tauri/Info.plist` 声明摄像头/麦克风/定位
+    三项 UsageDescription（打包后的应用包需带同一份）。Windows
+    侧的原生权限回调/Cookie 策略尚未实机验证，随 Windows 回归。
 - **下载**：固定目录 + 完成通知，不自动打开；危险文件拦截。
 - **外部衔接**：外部协议链接（mailto、会议软件唤起）逐个确认；
   是否设为系统默认浏览器由用户决定。

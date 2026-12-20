@@ -101,6 +101,220 @@ pub const PROBE_JS: &str = r##"
 "##;
 
 
+/// Default site permission policy, installed before page scripts run:
+/// - Notifications are always denied.
+/// - Camera / microphone / geolocation ask the shell first; only after the
+///   user approves does the wrapped call reach WebKit (or, for geolocation on
+///   macOS, the shell's CoreLocation helper via `qizhi-bridge://geo`).
+pub const PERM_JS: &str = r##"
+(() => {
+  if (window.__qzPerm) return;
+  window.__qzPerm = true;
+
+  const pending = new Map();
+  let seq = 0;
+  // Subframes are never prompted: a cross-origin iframe must not inherit the
+  // top-level document's camera/microphone/geolocation grant.
+  let isTop = false;
+  try { isTop = window.top === window; } catch (e) {}
+
+  window.__qzPermAnswer = (id, allow) => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    entry.resolve(!!allow);
+  };
+
+  const ask = (kind) => new Promise((resolve) => {
+    if (!isTop) {
+      resolve(false);
+      return;
+    }
+    let origin = '';
+    try { origin = location.origin; } catch (e) {}
+    if (!origin || origin === 'null' || !/^https?:$/.test(location.protocol)) {
+      resolve(false);
+      return;
+    }
+    const id = 'p' + (++seq) + '_' + Date.now();
+    const timer = setTimeout(() => {
+      if (pending.delete(id)) resolve(false);
+    }, 45000);
+    pending.set(id, { resolve, timer });
+    try {
+      window.location.href = 'qizhi-bridge://perm?d=' + encodeURIComponent(JSON.stringify({ id, kind, origin }));
+    } catch (e) {
+      pending.delete(id);
+      clearTimeout(timer);
+      resolve(false);
+    }
+  });
+
+  // --- Notifications: always denied ---
+  try {
+    const deniedNotification = function Notification() {
+      throw new TypeError('Notifications are blocked');
+    };
+    deniedNotification.permission = 'denied';
+    deniedNotification.maxActions = 0;
+    deniedNotification.requestPermission = function (cb) {
+      if (typeof cb === 'function') { try { setTimeout(() => cb('denied'), 0); } catch (e) {} }
+      return Promise.resolve('denied');
+    };
+    Object.defineProperty(window, 'Notification', {
+      value: deniedNotification, configurable: true, writable: true
+    });
+  } catch (e) {
+    try { window.Notification = undefined; } catch (e2) {}
+  }
+
+  // --- Camera / microphone: ask before calling WebKit ---
+  // Patch the prototype, not the instance: WebKit may hand out a fresh
+  // wrapper for `navigator.mediaDevices` once the one seen at document start
+  // is garbage collected, which would silently drop an instance-level patch.
+  try {
+    const md = navigator.mediaDevices;
+    if (md && typeof md.getUserMedia === 'function') {
+      const proto = Object.getPrototypeOf(md) || md;
+      const nativeGetUserMedia = md.getUserMedia.bind(md);
+      const wrappedGetUserMedia = async function (constraints) {
+        const c = constraints || {};
+        let allowed = true;
+        if (c.video) allowed = await ask('camera');
+        if (allowed && c.audio) allowed = await ask('microphone');
+        if (!allowed) throw new DOMException('Permission denied', 'NotAllowedError');
+        return nativeGetUserMedia(constraints);
+      };
+      try {
+        Object.defineProperty(proto, 'getUserMedia', {
+          value: wrappedGetUserMedia, configurable: true, writable: true
+        });
+      } catch (e) {
+        proto.getUserMedia = wrappedGetUserMedia;
+      }
+    }
+  } catch (e) {}
+
+  // --- Geolocation: ask first; on macOS resolve through the shell helper ---
+  try {
+    const geo = navigator.geolocation;
+    const isMac = /Macintosh/i.test(navigator.userAgent || '');
+    if (geo) {
+      let geoSeq = 0;
+      const geoPending = new Map();
+      const geoError = (code, message) => ({
+        code, message,
+        PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3
+      });
+      window.__qzGeoResult = (id, res) => {
+        const entry = geoPending.get(id);
+        if (!entry) return;
+        geoPending.delete(id);
+        clearTimeout(entry.timer);
+        if (entry.cancelled) return;
+        if (res && res.ok) {
+          const position = {
+            coords: {
+              latitude: res.lat, longitude: res.lon, accuracy: res.acc || 0,
+              altitude: null, altitudeAccuracy: null, heading: null, speed: null
+            },
+            timestamp: res.ts || Date.now()
+          };
+          try { if (typeof entry.success === 'function') entry.success(position); } catch (e) {}
+        } else {
+          try {
+            if (typeof entry.error === 'function') {
+              entry.error(geoError((res && res.code) || 2, (res && res.message) || 'Position unavailable'));
+            }
+          } catch (e) {}
+        }
+      };
+      const locateViaShell = (success, error) => {
+        let origin = '';
+        try { origin = location.origin; } catch (e) {}
+        if (!origin || origin === 'null' || !/^https?:$/.test(location.protocol)) {
+          if (typeof error === 'function') { try { error(geoError(1, 'User denied Geolocation')); } catch (e) {} }
+          return;
+        }
+        const id = 'g' + (++geoSeq) + '_' + Date.now();
+        const timer = setTimeout(() => {
+          if (!geoPending.delete(id)) return;
+          if (typeof error === 'function') { try { error(geoError(3, 'Timeout expired')); } catch (e) {} }
+        }, 15000);
+        geoPending.set(id, { success, error, timer, cancelled: false });
+        try {
+          window.location.href = 'qizhi-bridge://geo?d=' + encodeURIComponent(JSON.stringify({ id, origin }));
+        } catch (e) {
+          geoPending.delete(id);
+          clearTimeout(timer);
+          if (typeof error === 'function') { try { error(geoError(2, 'Position unavailable')); } catch (e2) {} }
+        }
+      };
+      const nativeGet = geo.getCurrentPosition ? geo.getCurrentPosition.bind(geo) : null;
+      const nativeWatch = geo.watchPosition ? geo.watchPosition.bind(geo) : null;
+      const nativeClear = geo.clearWatch ? geo.clearWatch.bind(geo) : null;
+      const getPos = function (success, error, options) {
+        ask('geolocation').then((allow) => {
+          if (!allow) {
+            if (typeof error === 'function') { try { error(geoError(1, 'User denied Geolocation')); } catch (e) {} }
+            return;
+          }
+          if (isMac) {
+            locateViaShell(success, error);
+          } else if (nativeGet) {
+            nativeGet(success, error, options);
+          } else if (typeof error === 'function') {
+            try { error(geoError(2, 'Position unavailable')); } catch (e) {}
+          }
+        });
+      };
+      const watches = new Map();
+      let watchSeq = 0;
+      const watchPos = function (success, error, options) {
+        const fake = ++watchSeq;
+        const state = { cancelled: false, real: null };
+        watches.set(fake, state);
+        if (isMac) {
+          getPos(
+            (p) => { if (!state.cancelled && typeof success === 'function') { try { success(p); } catch (e) {} } },
+            (err) => { if (!state.cancelled && typeof error === 'function') { try { error(err); } catch (e) {} } },
+            options
+          );
+        } else {
+          ask('geolocation').then((allow) => {
+            if (state.cancelled) return;
+            if (!allow) {
+              if (typeof error === 'function') { try { error(geoError(1, 'User denied Geolocation')); } catch (e) {} }
+              return;
+            }
+            if (nativeWatch) state.real = nativeWatch(success, error, options);
+          });
+        }
+        return fake;
+      };
+      const clearWatch = function (id) {
+        const state = watches.get(id);
+        if (!state) return;
+        state.cancelled = true;
+        watches.delete(id);
+        if (state.real != null && nativeClear) { try { nativeClear(state.real); } catch (e) {} }
+      };
+      const def = (obj, name, fn) => {
+        try { Object.defineProperty(obj, name, { value: fn, configurable: true, writable: true }); }
+        catch (e) { try { obj[name] = fn; } catch (e2) {} }
+      };
+      // Same wrapper-lifetime caveat as getUserMedia: patch the prototype so
+      // fresh Geolocation wrappers keep the permission gate.
+      const geoProto = Object.getPrototypeOf(geo) || geo;
+      def(geoProto, 'getCurrentPosition', getPos);
+      def(geoProto, 'watchPosition', watchPos);
+      def(geoProto, 'clearWatch', clearWatch);
+    }
+  } catch (e) {}
+})();
+"##;
+
 /// Page -> shell bridge. Signals are sent as blocked `qizhi-bridge://` iframe navigations,
 /// which do not need Tauri IPC access for remote origins.
 pub const BRIDGE_JS: &str = r##"

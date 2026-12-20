@@ -291,6 +291,13 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS site_permissions (
+            origin TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (origin, kind)
+        );
         "#,
     )
     .map_err(|e| e.to_string())?;

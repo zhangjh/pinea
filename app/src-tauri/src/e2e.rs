@@ -95,6 +95,24 @@ pub fn maybe_spawn(app: AppHandle) {
                         browser::eval_in_tab(&app, &id, rest);
                     }
                 }
+                "tabeval" => {
+                    let active = browser::snapshot_now(&app).active_tab;
+                    if let Some(id) = active {
+                        if let (Some(label), Some(w)) =
+                            (browser::tab_label_of(&app, &id), app.get_window("main"))
+                        {
+                            if let Some(wv) = w.get_webview(&label) {
+                                let _ = wv.eval_with_callback(rest, |v| {
+                                    println!(
+                                        "E2E_TABEVAL {}",
+                                        v.chars().take(900).collect::<String>()
+                                    );
+                                });
+                                std::thread::sleep(Duration::from_millis(450));
+                            }
+                        }
+                    }
+                }
                 "menu" => {
                     crate::handle_menu(&app, rest.trim());
                 }

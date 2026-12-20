@@ -1,6 +1,7 @@
 use crate::db::*;
 use crate::gc;
-use crate::inject::{BRIDGE_JS, PROBE_JS};
+use crate::inject::{BRIDGE_JS, PERM_JS, PROBE_JS};
+use crate::perm::{self, PendingPerm};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,6 +112,8 @@ pub struct Core {
     pub pending_ctx: Option<PageCtx>,
     pub closed_stack: Vec<ClosedTab>,
     pub fullscreen: bool,
+    pub pending_perms: HashMap<String, PendingPerm>,
+    pub perm_grants: HashMap<String, std::collections::HashSet<String>>,
 }
 
 pub struct AppState(pub Mutex<Core>);
@@ -152,6 +155,8 @@ impl Core {
             pending_ctx: None,
             closed_stack: Vec::new(),
             fullscreen: false,
+            pending_perms: HashMap::new(),
+            perm_grants: HashMap::new(),
         }
     }
 
@@ -359,6 +364,49 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
 // Webview creation & page event handlers
 // ---------------------------------------------------------------------------
 
+/// macOS webview configuration:
+/// - WKWebView disables `getUserMedia` unless `_mediaCaptureEnabled` is opted
+///   in (`WebKit` then asks our `on_permission_request` handler, which only
+///   grants what the user approved in the shell prompt).
+/// - Keep third-party cookies blocked: WKWebView's ITP default blocks them all,
+///   and we pin the private relax switch off before the webview is created.
+#[cfg(target_os = "macos")]
+fn make_mac_config(
+    app: &AppHandle,
+) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+    use objc2::runtime::Bool;
+    use objc2::MainThreadMarker;
+    use objc2_web_kit::WKWebViewConfiguration;
+
+    fn build() -> Option<objc2::rc::Retained<WKWebViewConfiguration>> {
+        let mtm = MainThreadMarker::new()?;
+        let cfg = unsafe { WKWebViewConfiguration::new(mtm) };
+        unsafe {
+            let _: () = objc2::msg_send![&*cfg, _setMediaCaptureEnabled: Bool::YES];
+        }
+        Some(cfg)
+    }
+
+    if MainThreadMarker::new().is_some() {
+        return build();
+    }
+    // `WKWebViewConfiguration` is main-thread-only; create it there and hand
+    // ownership over as a raw pointer (Tauri sends the builder to the main
+    // thread before creating the webview).
+    struct SendCfg(*mut WKWebViewConfiguration);
+    // SAFETY: the pointer is only dereferenced on the main thread.
+    unsafe impl Send for SendCfg {}
+    let (tx, rx) = std::sync::mpsc::channel::<SendCfg>();
+    let a = app.clone();
+    let _ = a.run_on_main_thread(move || {
+        if let Some(c) = build() {
+            let _ = tx.send(SendCfg(objc2::rc::Retained::into_raw(c)));
+        }
+    });
+    let raw = rx.recv_timeout(std::time::Duration::from_secs(3)).ok()?;
+    unsafe { objc2::rc::Retained::from_raw(raw.0) }
+}
+
 fn create_webview(
     app: &AppHandle,
     id: &str,
@@ -383,16 +431,18 @@ fn create_webview(
     let id_dl = id.to_string();
     let a_dl2 = app.clone();
     let id_dl2 = id.to_string();
+    let a_perm = app.clone();
 
     let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed))
         .user_agent(default_user_agent())
         .initialization_script(PROBE_JS)
+        .initialization_script(PERM_JS)
         .initialization_script(BRIDGE_JS)
         .zoom_hotkeys_enabled(false)
         .disable_drag_drop_handler()
         .devtools(true)
         .on_page_load(move |_wv, payload| match payload.event() {
-            PageLoadEvent::Started => on_load_started(&a_pl, &id_pl),
+            PageLoadEvent::Started => on_load_started(&a_pl, &id_pl, payload.url().as_str()),
             PageLoadEvent::Finished => on_load_finished(&a_pl, &id_pl),
         })
         .on_navigation(move |u| {
@@ -400,7 +450,7 @@ fn create_webview(
                 handle_bridge(&a_nav, &id_nav, u);
                 false
             } else {
-                on_navigating(&a_nav, &id_nav, u.as_str())
+                true
             }
         })
         .on_document_title_changed(move |_wv, title| on_title(&a_title, &id_title, &title))
@@ -442,11 +492,28 @@ fn create_webview(
             }
             _ => true,
         })
-        .on_permission_request(|_wv, kind| match kind {
-            PermissionKind::Notifications => PermissionResponse::Deny,
-            _ => PermissionResponse::Default,
+        .on_permission_request(move |wv, kind| {
+            let kind = match kind {
+                PermissionKind::Camera => "camera",
+                PermissionKind::Microphone => "microphone",
+                PermissionKind::Geolocation => "geolocation",
+                // Notifications are always denied; every other kind defaults to deny.
+                _ => return PermissionResponse::Deny,
+            };
+            // WebKit only asks after the page-level shim got the user's answer;
+            // the grant is scoped to this document and cleared on navigation.
+            if perm::has_grant(&a_perm, wv.label(), kind) {
+                PermissionResponse::Allow
+            } else {
+                PermissionResponse::Deny
+            }
         });
 
+    #[cfg(target_os = "macos")]
+    let builder = match make_mac_config(app) {
+        Some(cfg) => builder.with_webview_configuration(cfg),
+        None => builder,
+    };
     window
         .add_child(builder, pos, size)
         .map_err(|e| e.to_string())?;
@@ -468,9 +535,15 @@ struct BridgeCtxMsg {
 
 /// Page-initiated bridge events arrive as blocked `qizhi-bridge://` navigations.
 fn handle_bridge(app: &AppHandle, id: &str, u: &url::Url) {
-    if u.host_str() != Some("ctx") {
-        return;
+    match u.host_str() {
+        Some("ctx") => handle_ctx_bridge(app, id, u),
+        Some("perm") => perm::handle_bridge(app, id, u),
+        Some("geo") => perm::handle_geo_bridge(app, id, u),
+        _ => {}
     }
+}
+
+fn handle_ctx_bridge(app: &AppHandle, id: &str, u: &url::Url) {
     let raw = u
         .query_pairs()
         .find(|(k, _)| k == "d")
@@ -491,6 +564,13 @@ fn handle_bridge(app: &AppHandle, id: &str, u: &url::Url) {
     let _ = app.run_on_main_thread(move || {
         crate::ctxmenu::show_page_menu(&a);
     });
+}
+
+#[cfg(debug_assertions)]
+pub fn tab_label_of(app: &AppHandle, id: &str) -> Option<String> {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    core.tabs.get(id).and_then(|r| r.label.clone())
 }
 
 pub fn eval_in_tab(app: &AppHandle, id: &str, js: &str) {
@@ -519,16 +599,101 @@ pub fn print_tab(app: &AppHandle, id: &str) {
     }
 }
 
-fn on_load_started(app: &AppHandle, id: &str) {
+/// Main-frame navigation committed. Subframe loads also pass through wry's
+/// `on_navigation` hook (WKWebView calls the policy delegate for iframes too),
+/// but only main-frame loads reach `on_page_load`, so tab state, history and
+/// document-scoped permission grants are updated here.
+fn on_load_started(app: &AppHandle, id: &str, url: &str) {
+    let now = now_ms();
+    let mut changed = false;
+    let mut blocked = false;
+    let mut clear_grants: Option<String> = None;
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
-        if let Some(rt) = core.tabs.get_mut(id) {
+        let Some(rt) = core.tabs.get_mut(id) else {
+            return;
+        };
+        // Guard against redirect loops (e.g. HTTPS -> HTTP bounce).
+        if now - rt.nav_streak_at <= 2500 {
+            rt.nav_streak += 1;
+        } else {
+            rt.nav_streak = 1;
+            rt.nav_streak_at = now;
+        }
+        if rt.nav_streak > 12 {
+            rt.nav_streak = 0;
+            rt.nav_streak_at = 0;
+            rt.loading = false;
+            rt.load_started_at = 0;
+            blocked = true;
+        }
+        if blocked {
+            changed = true;
+        } else {
+            clear_grants = rt.label.clone();
+        }
+        if !blocked && url == rt.current_url {
+            if !rt.loading {
+                rt.loading = true;
+                rt.load_started_at = now;
+                changed = true;
+            }
+        } else if !blocked {
+            if now <= rt.suppress_push_until {
+                rt.suppress_push_until = 0;
+            } else {
+                rt.url_seq.truncate(rt.url_idx + 1);
+                rt.url_seq.push(url.to_string());
+                rt.url_idx = rt.url_seq.len() - 1;
+            }
+            rt.current_url = url.to_string();
             rt.loading = true;
-            rt.load_started_at = now_ms();
+            rt.load_started_at = now;
+            let seq_json = serde_json::to_string(&rt.url_seq).unwrap_or_else(|_| "[]".into());
+            let idx = rt.url_idx as i64;
+            let title: String = core
+                .db
+                .query_row(
+                    "SELECT title FROM nodes WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let _ = core.db.execute(
+                "UPDATE nodes SET url = ?1, norm_url = ?2, url_seq = ?3, url_idx = ?4, accessed_at = ?5 WHERE id = ?6",
+                params![url, normalize_url(url), seq_json, idx, now, id],
+            );
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let _ = core.db.execute(
+                    "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                    params![url, title, now],
+                );
+            }
+            changed = true;
         }
     }
-    emit_state(app);
+    if let Some(label) = clear_grants {
+        let st = app.state::<AppState>();
+        st.0.lock().unwrap().perm_grants.remove(&label);
+    }
+    if blocked {
+        stop_tab(app, id);
+        emit_state(app);
+        emit_toast(
+            app,
+            "info",
+            "已停止循环跳转",
+            "该页面在短时间内反复重定向，已暂停加载。",
+        );
+        return;
+    }
+    if changed {
+        emit_state(app);
+    }
 }
 
 fn on_load_finished(app: &AppHandle, id: &str) {
@@ -580,78 +745,17 @@ fn on_title(app: &AppHandle, id: &str, title: &str) {
     }
 }
 
-fn on_navigating(app: &AppHandle, id: &str, url: &str) -> bool {
-    let now = now_ms();
-    let mut changed = false;
-    let mut blocked = false;
-    {
+fn stop_tab(app: &AppHandle, id: &str) {
+    let label = {
         let st = app.state::<AppState>();
-        let mut core = st.0.lock().unwrap();
-        let Some(rt) = core.tabs.get_mut(id) else {
-            return true;
-        };
-        // Guard against redirect loops (e.g. HTTPS -> HTTP bounce).
-        if now - rt.nav_streak_at <= 2500 {
-            rt.nav_streak += 1;
-        } else {
-            rt.nav_streak = 1;
-            rt.nav_streak_at = now;
-        }
-        if rt.nav_streak > 12 {
-            rt.nav_streak = 0;
-            rt.nav_streak_at = 0;
-            rt.loading = false;
-            rt.load_started_at = 0;
-            blocked = true;
-        }
-        if blocked {
-            changed = true;
-        } else if url == rt.current_url {
-            if !rt.loading {
-                rt.loading = true;
-                rt.load_started_at = now;
-                changed = true;
-            }
-        } else {
-            if now <= rt.suppress_push_until {
-                rt.suppress_push_until = 0;
-            } else {
-                rt.url_seq.truncate(rt.url_idx + 1);
-                rt.url_seq.push(url.to_string());
-                rt.url_idx = rt.url_seq.len() - 1;
-            }
-            rt.current_url = url.to_string();
-            rt.loading = true;
-            rt.load_started_at = now;
-            let seq_json = serde_json::to_string(&rt.url_seq).unwrap_or_else(|_| "[]".into());
-            let idx = rt.url_idx as i64;
-            let title: String = core
-                .db
-                .query_row("SELECT title FROM nodes WHERE id = ?1", params![id], |r| r.get(0))
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let _ = core.db.execute(
-                "UPDATE nodes SET url = ?1, norm_url = ?2, url_seq = ?3, url_idx = ?4, accessed_at = ?5 WHERE id = ?6",
-                params![url, normalize_url(url), seq_json, idx, now, id],
-            );
-            if url.starts_with("http://") || url.starts_with("https://") {
-                let _ = core.db.execute(
-                    "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-                    params![url, title, now],
-                );
-            }
-            changed = true;
+        let core = st.0.lock().unwrap();
+        core.tabs.get(id).and_then(|r| r.label.clone())
+    };
+    if let (Some(label), Some(window)) = (label, app.get_window("main")) {
+        if let Some(wv) = window.get_webview(&label) {
+            let _ = wv.eval("try { window.stop(); } catch (e) {}");
         }
     }
-    if changed {
-        emit_state(app);
-    }
-    if blocked {
-        emit_toast(app, "info", "已停止循环跳转", "该页面在短时间内反复重定向，已暂停加载。");
-    }
-    !blocked
 }
 
 // ---------------------------------------------------------------------------

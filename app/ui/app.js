@@ -47,6 +47,9 @@ const ICONS = {
   doc: svg('<path d="M7 3.5h7l4 4V20a1.5 1.5 0 01-1.5 1.5h-9.5A1.5 1.5 0 015 20V5a1.5 1.5 0 012-1.5z"/><path d="M14 3.5V8h4"/>'),
   dot: svg('<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>'),
   code: svg('<path d="M8.5 7l-4 5 4 5"/><path d="M15.5 7l4 5-4 5"/><path d="M13.5 5l-3 14"/>'),
+  camera: svg('<rect x="3.5" y="7" width="12" height="10" rx="2.2"/><path d="M15.5 10.5l5-3v9l-5-3z"/>'),
+  mic: svg('<rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0013 0"/><path d="M12 18v2.5"/>'),
+  location: svg('<path d="M12 21s6.5-5.4 6.5-11a6.5 6.5 0 10-13 0c0 5.6 6.5 11 6.5 11z"/><circle cx="12" cy="10" r="2.4"/>'),
 };
 
 /* ------------------------------------------------------------------ */
@@ -129,7 +132,7 @@ document.addEventListener(
 /* ------------------------------------------------------------------ */
 const S = {
   snap: null,
-  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'downloads' | 'confirm'
+  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'downloads' | 'confirm' | 'tabs' | 'permission'
   wsMenuOpen: false,
   wsCreating: false,
   renamingGroup: null,
@@ -144,6 +147,8 @@ const S = {
   tabSel: 0,
   find: { open: false, query: '', count: 0, index: -1 },
   confirmData: null,
+  permQueue: [],
+  permCurrent: null,
   ctxItems: [],
   dragId: null,
   wlDraft: '',
@@ -960,6 +965,7 @@ function renderOverlay() {
   else if (S.overlay === 'downloads') renderDownloads();
   else if (S.overlay === 'confirm') renderConfirm();
   else if (S.overlay === 'tabs') renderTabsPanel();
+  else if (S.overlay === 'permission') renderPermission();
 }
 
 /* --- omnibox --- */
@@ -1478,6 +1484,81 @@ function renderConfirm() {
     </div>`;
 }
 
+/* --- site permission prompt --- */
+const PERM_LABEL = { camera: '摄像头', microphone: '麦克风', geolocation: '位置信息' };
+const PERM_HINT = {
+  camera: '页面将可以拍摄照片或视频。',
+  microphone: '页面将可以录制声音。',
+  geolocation: '页面将可以获取你当前的大致位置。',
+};
+
+function originLabel(origin) {
+  return String(origin || '').replace(/^https?:\/\//, '');
+}
+
+function enqueuePermission(req) {
+  if (!req || !req.token) return;
+  S.permQueue.push(req);
+  if (S.overlay === 'permission') {
+    if (!S.permCurrent) showNextPermission();
+    return;
+  }
+  showNextPermission();
+}
+
+function showNextPermission() {
+  const req = S.permQueue[0] || null;
+  S.permCurrent = req;
+  if (!req) {
+    if (S.overlay === 'permission') return closeOverlay();
+    return;
+  }
+  openOverlay('permission');
+}
+
+async function answerPermission(allow) {
+  const req = S.permCurrent || S.permQueue[0];
+  if (!req) {
+    if (S.overlay === 'permission') await closeOverlay();
+    return;
+  }
+  S.permQueue = S.permQueue.filter((r) => r.token !== req.token);
+  S.permCurrent = null;
+  invoke('answer_permission', { token: req.token, allow: !!allow }).catch((e) =>
+    toast('error', '权限设置失败', String(e && e.message ? e.message : e))
+  );
+  if (S.permQueue.length) {
+    S.permCurrent = S.permQueue[0];
+    renderOverlay();
+  } else {
+    await closeOverlay();
+  }
+}
+
+function renderPermission() {
+  const req = S.permCurrent;
+  if (!req) return;
+  const kind = PERM_LABEL[req.kind] ? req.kind : 'camera';
+  const icon = kind === 'camera' ? ICONS.camera : kind === 'microphone' ? ICONS.mic : ICONS.location;
+  const origin = originLabel(req.origin);
+  overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+    <div class="confirm perm-prompt" role="dialog" aria-modal="true">
+      <div class="perm-head">
+        <span class="perm-ico">${icon}</span>
+        <div class="perm-copy">
+          <h3>允许 ${esc(origin)} 使用${PERM_LABEL[kind]}？</h3>
+          <p>${esc(PERM_HINT[kind])}选择会被记住。</p>
+        </div>
+      </div>
+      <div class="confirm-actions">
+        <button class="btn" data-action="perm-deny">拒绝</button>
+        <button class="btn primary" data-action="perm-allow">允许</button>
+      </div>
+    </div>`;
+  const allow = overlayRoot.querySelector('[data-action="perm-allow"]');
+  if (allow) allow.focus();
+}
+
 /* ------------------------------------------------------------------ */
 /* Find in page                                                        */
 /* ------------------------------------------------------------------ */
@@ -1876,6 +1957,12 @@ async function handleAction(action, el, e) {
     case 'confirm-no':
       closeOverlay();
       break;
+    case 'perm-allow':
+      answerPermission(true);
+      break;
+    case 'perm-deny':
+      answerPermission(false);
+      break;
     default:
       break;
   }
@@ -1884,7 +1971,8 @@ async function handleAction(action, el, e) {
 document.addEventListener('click', (e) => {
   const closer = e.target.closest('[data-close-overlay]');
   if (closer) {
-    closeOverlay();
+    if (S.overlay === 'permission') answerPermission(false);
+    else closeOverlay();
     return;
   }
   if (e.target.closest('input, select, textarea')) return;
@@ -2012,7 +2100,8 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (S.overlay) {
       e.preventDefault();
-      closeOverlay();
+      if (S.overlay === 'permission') answerPermission(false);
+      else closeOverlay();
       return;
     }
     if (ctxRoot.innerHTML) {
@@ -2189,6 +2278,7 @@ async function boot() {
     const p = e.payload || {};
     toast(p.kind || 'info', p.title || '', p.text || '');
   });
+  await listen('permission-request', (e) => enqueuePermission(e.payload));
 
   try {
     const snap = await invoke('get_snapshot');

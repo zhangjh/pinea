@@ -5,6 +5,7 @@ mod db;
 mod e2e;
 mod gc;
 mod inject;
+mod perm;
 mod shortcuts;
 
 use browser::{
@@ -441,6 +442,7 @@ pub fn run() {
             browser::search,
             browser::find_in_page,
             browser::clear_find,
+            perm::answer_permission,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Qizhi");
