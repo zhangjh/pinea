@@ -1560,36 +1560,119 @@ fn cold_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Move a tab directly into the archive group: stop its webview, mark it archived
+/// (same shape as closing a retained tab) and hand focus to the next remaining tab.
+fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let now = now_ms();
+    let (label, next) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let Some(node) = get_node(&core.db, id) else {
+            return Ok(());
+        };
+        if node.state == "archived" {
+            return Ok(());
+        }
+        let ws = node.workspace_id.clone();
+        let Some(arch) = archive_group_id(&core.db, &ws) else {
+            return Ok(());
+        };
+        let label = core.tabs.remove(id).and_then(|rt| rt.label).map(|l| {
+            core.label_map.remove(&l);
+            l
+        });
+        let _ = core.db.execute(
+            "UPDATE nodes SET state = 'archived', archived_at = ?1, pinned = 0, group_id = ?2, parent_id = NULL WHERE id = ?3",
+            params![now, arch, id],
+        );
+        let _ = core.db.execute(
+            "UPDATE nodes SET parent_id = NULL WHERE parent_id = ?1",
+            params![id],
+        );
+        let was_active = core.active.get(&ws).cloned().flatten().as_deref() == Some(id);
+        let mut next = None;
+        if was_active {
+            let nxt: Option<String> = core
+                .db
+                .query_row(
+                    "SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' ORDER BY accessed_at DESC LIMIT 1",
+                    params![ws],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            core.active.insert(ws.clone(), nxt.clone());
+            let _ = set_setting(
+                &core.db,
+                "last_active",
+                &format!("{}|{}", ws, nxt.clone().unwrap_or_default()),
+            );
+            next = nxt;
+        }
+        (label, next)
+    };
+    if let Some(l) = label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&l) {
+                let _ = wv.close();
+            }
+        }
+    }
+    match next {
+        Some(nid) => activate_tab_internal(app, &nid)?,
+        None => emit_state(app),
+    }
+    Ok(())
+}
+
 fn move_tab_internal(
     app: &AppHandle,
     id: &str,
     group_id: &str,
     parent_id: Option<String>,
 ) -> Result<(), String> {
-    {
+    let target_is_archive = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
         let Some(node) = get_node(&core.db, id) else {
             return Ok(());
         };
-        let valid: bool = core
+        let kind: Option<String> = core
             .db
             .query_row(
-                "SELECT 1 FROM groups WHERE id = ?1 AND workspace_id = ?2 AND kind != 'archive'",
+                "SELECT kind FROM groups WHERE id = ?1 AND workspace_id = ?2",
                 params![group_id, node.workspace_id],
-                |_| Ok(()),
+                |r| r.get(0),
             )
             .optional()
             .ok()
-            .flatten()
-            .is_some();
-        if !valid {
-            return Err("目标分组无效".into());
+            .flatten();
+        match kind.as_deref() {
+            Some("archive") => true,
+            Some(_) => false,
+            None => return Err("目标分组无效".into()),
+        }
+    };
+    if target_is_archive {
+        return archive_node_internal(app, id);
+    }
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if get_node(&core.db, id).is_none() {
+            return Ok(());
         }
         let parent = parent_id.filter(|p| p != id);
+        let now = now_ms();
+        // Dragging an archived node out of the archive restores it as a cold tab in the target group.
         let _ = core.db.execute(
-            "UPDATE nodes SET group_id = ?1, parent_id = ?2 WHERE id = ?3",
-            params![group_id, parent, id],
+            "UPDATE nodes SET group_id = ?1, parent_id = ?2, \
+             state = CASE WHEN state = 'archived' THEN 'cold' ELSE state END, \
+             archived_at = CASE WHEN state = 'archived' THEN NULL ELSE archived_at END, \
+             accessed_at = CASE WHEN state = 'archived' THEN ?4 ELSE accessed_at END \
+             WHERE id = ?3",
+            params![group_id, parent, id, now],
         );
     }
     emit_state(app);
