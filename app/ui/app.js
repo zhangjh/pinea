@@ -138,6 +138,9 @@ const S = {
   palQuery: '',
   palItems: [],
   palSel: 0,
+  tabSections: [],
+  tabItems: [],
+  tabSel: 0,
   find: { open: false, query: '', count: 0, index: -1 },
   confirmData: null,
   ctxItems: [],
@@ -168,7 +171,7 @@ function activeNode() {
 }
 
 function sidebarPx() {
-  return S.snap && S.snap.settings.sidebar_collapsed ? 76 : 288;
+  return S.snap && S.snap.settings.sidebar_collapsed ? 0 : 288;
 }
 
 /* ------------------------------------------------------------------ */
@@ -185,7 +188,6 @@ function budgetChipHtml(s) {
     </div>
     <div class="chip-meter"><i style="width:${pct}%"></i></div>
     <div class="chip-sub">活跃 ${b.live} · 温存 ${b.warm} · 冷存 ${b.cold} · 归档 ${b.archived}</div>
-    <span class="rail-mem">${Math.round(b.total_mb)}<small>${b.loaded}/${b.cap}</small></span>
   </button>`;
 }
 
@@ -198,7 +200,7 @@ function pinTileHtml(n, activeId) {
 function tabRowHtml(n, depth, activeId) {
   const flags = [];
   if (n.pinned) flags.push(`<span class="flag-pin" title="固定">${ICONS.pinFill}</span>`);
-  if (n.retained) flags.push(`<span class="flag-keep" title="已保留：关闭后归档">${ICONS.starFill}</span>`);
+  if (n.retained) flags.push(`<span class="flag-keep" title="已收藏：关闭后归档保留">${ICONS.starFill}</span>`);
   const status = n.loading ? '<span class="spinner"></span>' : '<span class="state-dot"></span>';
   return `<div class="tab-row state-${n.state} ${n.id === activeId ? 'active' : ''} ${depth ? 'child' : ''}"
       draggable="true" data-action="activate" data-id="${n.id}" data-ctx="tab" data-group="${n.group_id}">
@@ -206,7 +208,7 @@ function tabRowHtml(n, depth, activeId) {
     <span class="tab-title">${esc(n.title || n.domain || n.url)}</span>
     <span class="tab-flags">${flags.join('')}</span>
     <span class="tab-status">${status}</span>
-    <button class="tab-close" data-action="close-tab" data-id="${n.id}" title="关闭 (${MOD()}W)">${ICONS.x}</button>
+    <button class="tab-close" data-action="close-tab" data-id="${n.id}" title="${n.state === 'archived' ? '从归档移除' : `关闭 (${MOD()}W)`}">${ICONS.x}</button>
   </div>`;
 }
 
@@ -243,7 +245,7 @@ function groupHtml(g, activeId, runningIds) {
 
   let empty = '';
   if (!nodes.length && g.kind === 'inbox') empty = `<div class="group-empty">还没有标签。按 ${MOD()}T 新建，或在上方输入网址。</div>`;
-  else if (!nodes.length && g.kind === 'archive') empty = `<div class="group-empty">关闭「已保留」或固定的标签后，会归档到这里。</div>`;
+  else if (!nodes.length && g.kind === 'archive') empty = `<div class="group-empty">关闭「已收藏」或固定的标签后，会归档到这里。</div>`;
   else if (!nodes.length && g.kind === 'custom') empty = `<div class="group-empty">把标签拖到这个分组里。</div>`;
 
   return `<section class="group kind-${g.kind} ${g.collapsed ? 'collapsed' : ''}" data-group-id="${g.id}">
@@ -282,6 +284,10 @@ function wsMenuHtml(s) {
 }
 
 function renderSidebar() {
+  if (sidebarFrame) {
+    cancelAnimationFrame(sidebarFrame);
+    sidebarFrame = 0;
+  }
   const s = S.snap;
   if (!s) return;
   const sidebar = $('#sidebar');
@@ -294,37 +300,27 @@ function renderSidebar() {
 
   document.body.classList.toggle('collapsed', collapsed);
   document.body.classList.toggle('mac', IS_MAC);
-  document.documentElement.style.setProperty('--sidebar-w', collapsed ? '76px' : '288px');
+  document.documentElement.style.setProperty('--sidebar-w', collapsed ? '0px' : '288px');
 
-  let html = '';
   if (collapsed) {
-    const pinnedIds = new Set(s.pinned.map((n) => n.id));
-    const loadedNodes = s.budget.loaded_tabs
-      .map((t) => findNode(t.id))
-      .filter((n) => n && !pinnedIds.has(n.id));
-    html = `
-      <div class="side-head">
-        <button class="brand" data-action="expand-sidebar" title="展开侧栏 (${MOD()}B)">
-          <span class="brand-mark">${ICONS.logo}</span>
-        </button>
-      </div>
-      <div class="side-scroll">
-        <button class="rail-item rail-new" data-action="new-tab-rail" title="新建标签页 (${MOD()}T)">${ICONS.plus}</button>
-        ${s.pinned.map((n) => `<button class="rail-item state-${n.state} ${n.id === activeId ? 'active' : ''}" data-action="activate" data-id="${n.id}" title="${esc(n.title)}">${favWrap(n)}</button>`).join('')}
-        ${loadedNodes.length ? '<div class="rail-sep"></div>' : ''}
-        ${loadedNodes.map((n) => `<button class="rail-item state-${n.state} ${n.id === activeId ? 'active' : ''}" data-action="activate" data-id="${n.id}" title="${esc(n.title)}">${favWrap(n)}</button>`).join('')}
-      </div>
-      <div class="toasts" id="toasts"></div>
-      ${budgetChipHtml(s)}`;
-  } else {
-    html = `
+    S.wsMenuOpen = false;
+    S.renamingGroup = null;
+    S.wsCreating = false;
+    sidebar.className = 'sidebar';
+    sidebar.innerHTML = '';
+    renderToasts();
+    return;
+  }
+
+  const html = `
       <div class="side-head">
         <div class="brand">
           <span class="brand-mark">${ICONS.logo}</span>
           <span><div class="brand-name">栖枝</div><div class="brand-sub">Qizhi</div></span>
         </div>
         <span class="spacer"></span>
-        <button class="icon-btn collapse-btn" data-action="collapse-sidebar" title="折叠侧栏 (${MOD()}B)">${ICONS.sidebar}</button>
+        <button class="icon-btn new-tab-btn" data-action="new-tab" title="新建标签页 (${MOD()}T)">${ICONS.plus}</button>
+        <button class="icon-btn collapse-btn" data-action="collapse-sidebar" title="收起侧栏 (${MOD()}B)">${ICONS.sidebar}</button>
       </div>
       <div class="ws-switch">
         <button class="ws-pill" data-action="toggle-ws-menu">
@@ -343,8 +339,7 @@ function renderSidebar() {
       </div>
       <div class="toasts" id="toasts"></div>
       ${budgetChipHtml(s)}`;
-  }
-  sidebar.className = 'sidebar' + (collapsed ? ' rail' : '');
+  sidebar.className = 'sidebar';
   sidebar.innerHTML = html;
   const sc = sidebar.querySelector('.side-scroll');
   if (sc) sc.scrollTop = prevScroll;
@@ -382,6 +377,16 @@ function updateBudgetUI() {
 function initTopbar() {
   const tb = $('#topbar');
   tb.innerHTML = `
+    <div class="side-tools" id="side-tools">
+      <button class="icon-btn" data-action="expand-sidebar" title="展开侧栏 (${MOD()}B)">${ICONS.sidebar}</button>
+      <button class="tab-capsule" id="tab-capsule" data-action="open-tabs" title="切换标签页">
+        <span class="cap-fav" id="cap-fav"></span>
+        <span class="cap-title" id="cap-title"></span>
+        <span class="cap-count" id="cap-count"></span>
+        <span class="cap-chev">${ICONS.chevD}</span>
+      </button>
+      <button class="icon-btn top-newtab" data-action="new-tab" title="新建标签页 (${MOD()}T)">${ICONS.plus}</button>
+    </div>
     <div class="nav-btns">
       <button class="nav-btn" id="btn-back" title="后退 (${MOD()}${ALT()}←)">${ICONS.back}</button>
       <button class="nav-btn" id="btn-fwd" title="前进 (${MOD()}${ALT()}→)">${ICONS.fwd}</button>
@@ -406,6 +411,7 @@ function initTopbar() {
       <button class="find-btn" id="find-next" title="下一个 (↵)">${ICONS.chevD}</button>
       <button class="find-btn" id="find-close" title="关闭 (esc)">${ICONS.x}</button>
     </div>
+    <div class="top-toast" id="top-toast"></div>
     <div class="progress" id="progress"></div>`;
 
   const addr = $('#addr');
@@ -505,8 +511,8 @@ function updateTopbar() {
   let right = '';
   if (active) {
     right += active.retained
-      ? `<button class="omni-btn on" data-action="toggle-retain" title="已保留：关闭后归档">${ICONS.starFill}</button>`
-      : `<button class="omni-btn" data-action="toggle-retain" title="保留标签（关闭后归档）">${ICONS.star}</button>`;
+      ? `<button class="omni-btn on" data-action="toggle-retain" title="已收藏（${MOD()}D）：关闭后归档保留">${ICONS.starFill}</button>`
+      : `<button class="omni-btn" data-action="toggle-retain" title="收藏标签（${MOD()}D，关闭后归档）">${ICONS.star}</button>`;
     if (Math.abs((active.zoom || 1) - 1) > 0.001) {
       right += `<button class="zoom-pill" data-action="zoom-reset" title="恢复 100%">${Math.round(active.zoom * 100)}%</button>`;
     }
@@ -522,6 +528,23 @@ function updateTopbar() {
   if (mt) mt.textContent = `${Math.round(b.total_mb)} MB`;
   pill.classList.toggle('warn', b.loaded > b.cap);
   $('#topbar').classList.toggle('finding', S.find.open);
+
+  const cap = $('#tab-capsule');
+  if (cap) {
+    const fav = $('#cap-fav');
+    const sig = active ? `${active.id}|${active.favicon || ''}` : '';
+    if (fav && fav.dataset.sig !== sig) {
+      fav.dataset.sig = sig;
+      fav.innerHTML = active ? favWrap(active) : `<span class="fav-wrap">${ICONS.globe}</span>`;
+    }
+    const title = $('#cap-title');
+    const activeTitle = active ? active.title || active.domain || active.url : '新标签页';
+    if (title) title.textContent = activeTitle;
+    const count = s.pinned.length + allNodes().filter((n) => n.state !== 'archived').length;
+    const cnt = $('#cap-count');
+    if (cnt) cnt.textContent = String(count);
+    cap.title = active ? `${activeTitle} · ${count} 个标签` : `切换标签页 · ${count} 个标签`;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -576,17 +599,24 @@ function renderStartPage() {
           </button>`
         )
         .join('')
-    : `<div class="sp-empty">还没有标签。在上方输入网址或搜索，新标签会落进「${esc(ws ? ws.name : '')} / 收件箱」。</div>`;
+    : `<div class="sp-empty">还没有标签。在上方输入网址或搜索，新标签会落进「${esc(ws ? ws.name : '')} / 默认分组」。</div>`;
 
   const shortcuts = [
     [`新建标签页`, `${MOD()} T`],
+    [`收藏当前标签`, `${MOD()} D`],
     [`命令面板`, `${MOD()} K`],
     [`聚焦地址栏`, `${MOD()} L`],
     [`页内查找`, `${MOD()} F`],
+    [`强制刷新`, `⇧${MOD()} R`],
     [`资源与预算`, `${MOD()} ⇧ M`],
     [`折叠侧栏`, `${MOD()} B`],
-    [`后退 / 前进`, `${MOD()} ${ALT()} ← →`],
+    [`后退 / 前进`, `${MOD()} [ / ]`],
     [`切换标签页`, `Ctrl ⇥`],
+    [`指定标签页`, `${MOD()} 1–9`],
+    [`恢复标签页`, `${MOD()} ⇧ T`],
+    [`缩放`, `${MOD()} + − 0`],
+    [`全屏`, `⇧${MOD()} F`],
+    [`打印`, `${MOD()} P`],
   ]
     .map(([label, k]) => `<div class="sp-shortcut"><span>${label}</span><kbd>${k}</kbd></div>`)
     .join('');
@@ -613,7 +643,7 @@ function renderStartPage() {
       </div>
       <div class="sp-tips">
         <span><b>标签 GC</b> 隐藏 3 分钟温存、15 分钟冷存，内存不随标签数无界增长</span>
-        <span><b>两级树</b> 工作区 → 分组 → 标签，收件箱与已归档内置</span>
+        <span><b>两级树</b> 工作区 → 分组 → 标签，默认分组与已归档内置</span>
       </div>
     </div>
     ${branchArt()}`;
@@ -627,10 +657,12 @@ const COMMANDS = [
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
   { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
   { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
-  { id: 'sidebar', title: '折叠 / 展开侧栏', sub: '切换为图标条或完整侧栏', kbd: () => `${MOD()}B`, icon: 'sidebar', keywords: 'sidebar celan', run: async () => { await closeOverlay(); toggleSidebar(); } },
+  { id: 'sidebar', title: '收起 / 展开侧栏', sub: '收起后网页满宽，标签收进顶栏', kbd: () => `${MOD()}B`, icon: 'sidebar', keywords: 'sidebar celan shouqi', run: async () => { await closeOverlay(); toggleSidebar(); } },
+  { id: 'tabs', title: '切换标签页', sub: '从列表选择要切换的标签', icon: 'doc', keywords: 'tabs qiehuan biaoqianye', run: async () => { await closeOverlay(); openOverlay('tabs'); } },
   { id: 'pin', title: '固定 / 取消固定当前标签', sub: '固定标签永不自动回收', icon: 'pin', keywords: 'pin guding', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('toggle_pin', { id: a.id }); } },
-  { id: 'retain', title: '保留 / 取消保留当前标签', sub: '保留的标签关闭时归档而不是删除', icon: 'star', keywords: 'retain baoliu shoucang', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('toggle_retained', { id: a.id }); } },
+  { id: 'retain', title: '收藏 / 取消收藏当前标签', sub: '收藏的标签关闭后归档保留，不会丢失', icon: 'star', keywords: 'bookmark shoucang baoliu 收藏', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('toggle_retained', { id: a.id }); } },
   { id: 'reload', title: '刷新当前页面', sub: '重新加载当前标签页', kbd: () => `${MOD()}R`, icon: 'reload', keywords: 'reload shuaxin', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('reload', { id: a.id }); } },
+  { id: 'reload-hard', title: '强制刷新当前页面', sub: '忽略缓存，向服务器重新校验', kbd: () => `⇧${MOD()}R`, icon: 'reload', keywords: 'hard reload qiangzhi shuaxin', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('reload_hard', { id: a.id }); } },
 ];
 
 async function runCmd(cmd, args) {
@@ -665,11 +697,37 @@ async function toggleSidebar() {
 
 async function newTabFromShell() {
   if (S.overlay) {
-    await closeOverlayThen(() => invoke('new_tab'));
+    const snap = await closeOverlayThen(() => invoke('new_tab'));
+    if (snap) focusOmni(true);
     return;
   }
   const snap = await runCmd('new_tab');
   if (snap) focusOmni(true);
+}
+
+function tabPickerSections(s) {
+  const sections = [];
+  if (s.pinned.length) sections.push({ label: '固定', nodes: s.pinned });
+  for (const g of s.groups) {
+    if (g.kind === 'archive') continue;
+    const nodes = g.nodes.filter((n) => n.state !== 'archived');
+    if (nodes.length) sections.push({ label: g.name, nodes });
+  }
+  return sections;
+}
+
+function switchableTabs() {
+  if (!S.snap) return [];
+  return tabPickerSections(S.snap).flatMap((sec) => sec.nodes);
+}
+
+function cycleTab(dir) {
+  const list = switchableTabs();
+  if (!list.length) return;
+  let idx = list.findIndex((n) => n.id === S.snap.active_tab);
+  if (idx < 0) idx = dir > 0 ? -1 : 0;
+  const next = list[(idx + dir + list.length) % list.length];
+  if (next) activateTab(next.id);
 }
 
 async function openForceNew(url) {
@@ -897,6 +955,7 @@ function renderOverlay() {
   else if (S.overlay === 'budget') renderBudget(true);
   else if (S.overlay === 'downloads') renderDownloads();
   else if (S.overlay === 'confirm') renderConfirm();
+  else if (S.overlay === 'tabs') renderTabsPanel();
 }
 
 /* --- omnibox --- */
@@ -1128,6 +1187,87 @@ function onPalKey(e) {
     e.preventDefault();
     closeOverlay();
   }
+}
+
+/* --- tab switcher --- */
+function renderTabsPanel() {
+  const s = S.snap;
+  if (!s) return;
+  S.tabSections = tabPickerSections(s);
+  S.tabItems = S.tabSections.flatMap((sec) => sec.nodes);
+  const existed = !!overlayRoot.querySelector('.tabs-panel');
+  if (!existed) {
+    const cap = $('#tab-capsule');
+    const rect = cap ? cap.getBoundingClientRect() : { left: 80, bottom: 48 };
+    const width = Math.min(380, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    const top = Math.round(rect.bottom + 8);
+    overlayRoot.innerHTML = `<div class="overlay-backdrop tabs" data-close-overlay></div>
+      <div class="tabs-panel" id="tabs-panel" style="left:${Math.round(left)}px;top:${top}px;width:${Math.round(width)}px;max-height:calc(100vh - ${top + 12}px)">
+        <div class="tabs-head">
+          <span class="tabs-head-title">标签页</span>
+          <span class="tabs-head-sub" id="tabs-sub"></span>
+          <span class="grow"></span>
+          <button class="icon-btn" data-action="new-tab" title="新建标签页 (${MOD()}T)">${ICONS.plus}</button>
+        </div>
+        <div class="list-scroll tabs-list" id="tabs-list"></div>
+        <div class="panel-foot">
+          <span class="hint"><kbd>↑↓</kbd> 选择</span>
+          <span class="hint"><kbd>↵</kbd> 切换</span>
+          <span class="hint"><kbd>esc</kbd> 关闭</span>
+          <span class="grow"></span>
+          <span class="hint"><kbd>${MOD()}⇧]</kbd> 下一个</span>
+        </div>
+      </div>`;
+    const activeIdx = s.active_tab ? S.tabItems.findIndex((n) => n.id === s.active_tab) : -1;
+    S.tabSel = activeIdx >= 0 ? activeIdx : 0;
+  } else if (S.tabSel >= S.tabItems.length) {
+    S.tabSel = Math.max(0, S.tabItems.length - 1);
+  }
+  renderTabsList();
+}
+
+function renderTabsList() {
+  const list = $('#tabs-list');
+  if (!list) return;
+  const activeId = S.snap ? S.snap.active_tab : null;
+  let idx = 0;
+  const sectionsHtml = S.tabSections
+    .map((sec) => {
+      const rows = sec.nodes
+        .map((n) => {
+          const my = idx++;
+          const loading = n.loading ? '<span class="spinner"></span>' : '';
+          const keep = n.retained ? `<span class="flag-keep" title="已收藏：关闭后归档保留">${ICONS.starFill}</span>` : '';
+          const cur = n.id === activeId ? '<span class="pick-cur">当前</span>' : '';
+          return `<div class="list-item tab-pick ${n.id === activeId ? 'current' : ''} ${my === S.tabSel ? 'sel' : ''}" data-tab-idx="${my}" data-action="activate" data-id="${n.id}">
+            ${favWrap(n)}
+            <div class="li-main">
+              <div class="li-title">${esc(n.title || n.domain || n.url)}</div>
+              <div class="li-sub">${esc(n.domain || hostOf(n.url))}</div>
+            </div>
+            <span class="li-meta">${loading}${keep}${cur}</span>
+          </div>`;
+        })
+        .join('');
+      return `<div class="list-label">${esc(sec.label)} <span class="pick-count">${sec.nodes.length}</span></div>${rows}`;
+    })
+    .join('');
+  list.innerHTML = sectionsHtml || '<div class="pal-empty">还没有打开的标签页</div>';
+  const sub = $('#tabs-sub');
+  if (sub) sub.textContent = `${S.tabItems.length} 个标签`;
+  const sel = list.querySelector('.list-item.sel');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+function updateTabsSel() {
+  const list = $('#tabs-list');
+  if (!list) return;
+  list.querySelectorAll('[data-tab-idx]').forEach((el) => {
+    el.classList.toggle('sel', +el.dataset.tabIdx === S.tabSel);
+  });
+  const sel = list.querySelector('.list-item.sel');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
 }
 
 /* --- budget sheet --- */
@@ -1445,7 +1585,7 @@ function openTabMenu(x, y, id) {
   const items = [];
   if (n.state === 'archived') {
     items.push({ id: 'open', label: '恢复并打开', icon: ICONS.external, action: () => activateTab(id, true) });
-    items.push({ id: 'restore', label: '恢复到收件箱', icon: ICONS.archive, action: () => runCmd('restore_archived', { id }) });
+    items.push({ id: 'restore', label: '恢复到默认分组', icon: ICONS.archive, action: () => runCmd('restore_archived', { id }) });
     items.push({ sep: true });
     items.push({
       id: 'del',
@@ -1459,7 +1599,7 @@ function openTabMenu(x, y, id) {
     items.push({ id: 'force', label: '在新标签中强制打开', icon: ICONS.plus, action: () => openForceNew(n.url) });
     items.push({ sep: true });
     items.push({ id: 'pin', label: n.pinned ? '取消固定' : '固定标签', icon: ICONS.pin, action: () => runCmd('toggle_pin', { id }) });
-    items.push({ id: 'retain', label: n.retained ? '取消保留' : '保留标签（关闭后归档）', icon: ICONS.star, action: () => runCmd('toggle_retained', { id }) });
+    items.push({ id: 'retain', label: n.retained ? '取消收藏' : '收藏标签（关闭后归档）', icon: ICONS.star, action: () => runCmd('toggle_retained', { id }) });
     if ((n.state === 'live' || n.state === 'warm') && s.active_tab !== id) {
       items.push({ id: 'cold', label: '立即冷存', icon: ICONS.moon, action: () => runCmd('cold_tab', { id }) });
     }
@@ -1507,7 +1647,7 @@ function openGroupMenu(x, y, gid) {
       label: '删除分组',
       icon: ICONS.trash,
       danger: true,
-      action: () => confirmAction('删除分组', `「${g.name}」中的标签会移回收件箱，不会丢失。`, '删除分组', true, () => runCmd('delete_group', { id: gid })),
+      action: () => confirmAction('删除分组', `「${g.name}」中的标签会移回默认分组，不会丢失。`, '删除分组', true, () => runCmd('delete_group', { id: gid })),
     });
   }
   if (items.length) openCtxMenu(x, y, items);
@@ -1570,30 +1710,52 @@ function toast(kind, title, text) {
 
 function renderToasts() {
   const box = $('#toasts');
-  if (!box) return;
-  box.innerHTML = S.toasts
-    .map(
-      (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
+  if (box) {
+    box.innerHTML = S.toasts
+      .map(
+        (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
         <span class="toast-ico">${t.kind === 'success' ? ICONS.check : t.kind === 'error' ? ICONS.alert : ICONS.info}</span>
         <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div></div>
       </div>`
-    )
-    .join('');
+      )
+      .join('');
+  }
+  const tt = $('#top-toast');
+  if (tt) {
+    const last = S.toasts[S.toasts.length - 1];
+    if (last) {
+      tt.className = `top-toast show ${last.kind}`;
+      tt.innerHTML = `<span class="toast-ico">${last.kind === 'success' ? ICONS.check : last.kind === 'error' ? ICONS.alert : ICONS.info}</span><span class="tt-title">${esc(last.title)}</span><span class="tt-text">${esc(last.text)}</span>`;
+    } else {
+      tt.className = 'top-toast';
+      tt.innerHTML = '';
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
 /* Global events                                                       */
 /* ------------------------------------------------------------------ */
+let sidebarFrame = 0;
+function scheduleSidebarRender() {
+  if (sidebarFrame) return;
+  sidebarFrame = requestAnimationFrame(() => {
+    sidebarFrame = 0;
+    renderSidebar();
+  });
+}
+
 function setSnapshot(snap) {
   if (!snap) return;
   S.snap = snap;
-  renderSidebar();
+  scheduleSidebarRender();
   updateTopbar();
   renderStartPage();
   if (S.overlay === 'budget') renderBudget(false);
   else if (S.overlay === 'downloads') renderDownloads();
   else if (S.overlay === 'palette') updatePalList(false);
   else if (S.overlay === 'omnibox') updateOmniList(false);
+  else if (S.overlay === 'tabs') renderTabsPanel();
 }
 
 async function handleAction(action, el, e) {
@@ -1613,8 +1775,12 @@ async function handleAction(action, el, e) {
       e.stopPropagation();
       openGroupMenu(e.clientX, e.clientY, id);
       break;
-    case 'new-tab-rail':
+    case 'new-tab':
       newTabFromShell();
+      break;
+    case 'open-tabs':
+      if (S.overlay === 'tabs') closeOverlay();
+      else openOverlay('tabs');
       break;
     case 'collapse-sidebar':
       runCmd('set_sidebar', { collapsed: true });
@@ -1862,13 +2028,37 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (S.overlay === 'tabs') {
+    const n = S.tabItems.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (n) {
+        S.tabSel = (S.tabSel + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+        updateTabsSel();
+      }
+      return;
+    }
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      const it = S.tabItems[S.tabSel];
+      if (it) activateTab(it.id);
+      return;
+    }
+  }
+
   if (S.overlay) return; // overlay inputs handle their own keys
   if (t && t.closest && t.closest('input, textarea, select')) return;
 
   const mod = IS_MAC ? e.metaKey : e.ctrlKey;
   const key = e.key.toLowerCase();
   const active = activeNode();
-  if (mod && key === 'k') {
+  if (e.ctrlKey && e.key === 'Tab') {
+    e.preventDefault();
+    cycleTab(e.shiftKey ? -1 : 1);
+  } else if (mod && e.shiftKey && (e.code === 'BracketRight' || e.code === 'BracketLeft')) {
+    e.preventDefault();
+    cycleTab(e.code === 'BracketRight' ? 1 : -1);
+  } else if (mod && key === 'k') {
     e.preventDefault();
     openPalette();
   } else if (mod && key === 'l') {
@@ -1990,6 +2180,7 @@ async function boot() {
     updateBudgetUI();
   });
   await listen('ui-command', (e) => handleUiCommand(e.payload));
+  await listen('fullscreen-changed', (e) => document.body.classList.toggle('fullscreen', !!e.payload));
   await listen('toast', (e) => {
     const p = e.payload || {};
     toast(p.kind || 'info', p.title || '', p.text || '');

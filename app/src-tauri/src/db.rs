@@ -307,13 +307,18 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         create_builtin_groups(conn, &ws)?;
     }
+    // Migration: the built-in inbox group was renamed 「收件箱」→「未分组」→「浏览中」→「默认分组」.
+    let _ = conn.execute(
+        "UPDATE groups SET name = '默认分组' WHERE kind = 'inbox' AND name IN ('收件箱', '未分组', '浏览中')",
+        [],
+    );
     Ok(())
 }
 
 pub fn create_builtin_groups(conn: &Connection, workspace_id: &str) -> Result<(), String> {
     let now = now_ms();
     conn.execute(
-        "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, '收件箱', 'inbox', 0, 0, ?3)",
+        "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, '默认分组', 'inbox', 0, 0, ?3)",
         params![new_id("g"), workspace_id, now],
     )
     .map_err(|e| e.to_string())?;

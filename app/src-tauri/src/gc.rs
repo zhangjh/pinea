@@ -294,6 +294,14 @@ fn gc_tick(app: &AppHandle) {
         let settings = load_settings(&core.db);
         let now = now_ms();
         let active = core.active_id();
+        // Clear a stale loading flag if a navigation never reports Finished.
+        for rt in core.tabs.values_mut() {
+            if rt.loading && rt.load_started_at > 0 && now - rt.load_started_at > 30_000 {
+                rt.loading = false;
+                rt.load_started_at = 0;
+                changed = true;
+            }
+        }
         let wl = settings.whitelist.clone();
         let warm_ms = settings.warm_min as i64 * 60_000;
         let cold_ms = settings.cold_min as i64 * 60_000;

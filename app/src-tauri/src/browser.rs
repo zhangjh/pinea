@@ -1,6 +1,6 @@
 use crate::db::*;
 use crate::gc;
-use crate::inject::PROBE_JS;
+use crate::inject::{BRIDGE_JS, PROBE_JS};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,7 +15,6 @@ use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUr
 
 pub const TOPBAR_H: f64 = 48.0;
 pub const SIDEBAR_W: f64 = 288.0;
-pub const RAIL_W: f64 = 76.0;
 
 #[derive(Clone, Debug)]
 pub struct Runtime {
@@ -32,6 +31,27 @@ pub struct Runtime {
     pub scroll_y: i64,
     pub downloading: bool,
     pub suppress_push_until: i64,
+    pub nav_streak: u32,
+    pub nav_streak_at: i64,
+    pub load_started_at: i64,
+}
+
+/// Sites often sniff for an embedded WebView and serve degraded pages or
+/// forced HTTP redirects (which loop forever under WebKit's HTTPS upgrades).
+/// Present a normal desktop browser UA instead of the bare WebKit token.
+fn default_user_agent() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
 }
 
 impl Runtime {
@@ -55,8 +75,27 @@ impl Runtime {
             scroll_y: n.scroll_y,
             downloading: false,
             suppress_push_until: 0,
+            nav_streak: 0,
+            nav_streak_at: 0,
+            load_started_at: 0,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PageCtx {
+    pub tab_id: String,
+    pub link: String,
+    pub img: String,
+    pub has_sel: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosedTab {
+    pub url: String,
+    pub group_id: Option<String>,
+    pub workspace_id: String,
+    pub zoom: f64,
 }
 
 pub struct Core {
@@ -69,6 +108,9 @@ pub struct Core {
     pub sidebar_w: f64,
     pub mem: MemStats,
     pub mem_budget_mb: f64,
+    pub pending_ctx: Option<PageCtx>,
+    pub closed_stack: Vec<ClosedTab>,
+    pub fullscreen: bool,
 }
 
 pub struct AppState(pub Mutex<Core>);
@@ -96,11 +138,7 @@ impl Core {
                 .is_some()
             })
             .unwrap_or(ws);
-        let sidebar_w = if settings.sidebar_collapsed {
-            RAIL_W
-        } else {
-            SIDEBAR_W
-        };
+        let sidebar_w = if settings.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
         Core {
             db,
             tabs: HashMap::new(),
@@ -111,6 +149,9 @@ impl Core {
             sidebar_w,
             mem: MemStats::default(),
             mem_budget_mb: 0.0,
+            pending_ctx: None,
+            closed_stack: Vec::new(),
+            fullscreen: false,
         }
     }
 
@@ -119,7 +160,7 @@ impl Core {
     }
 
     pub fn sidebar_collapsed(&self) -> bool {
-        self.sidebar_w <= RAIL_W + 1.0
+        self.sidebar_w <= 0.5
     }
 }
 
@@ -212,7 +253,7 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             .iter()
             .find(|g| g.0 == gid)
             .map(|g| g.1.clone())
-            .unwrap_or_else(|| "未分组".into())
+            .unwrap_or_else(|| "默认分组".into())
     };
 
     let to_view = |n: &NodeRow| -> NodeView {
@@ -344,16 +385,23 @@ fn create_webview(
     let id_dl2 = id.to_string();
 
     let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed))
+        .user_agent(default_user_agent())
         .initialization_script(PROBE_JS)
+        .initialization_script(BRIDGE_JS)
         .zoom_hotkeys_enabled(false)
+        .disable_drag_drop_handler()
         .devtools(cfg!(debug_assertions))
         .on_page_load(move |_wv, payload| match payload.event() {
             PageLoadEvent::Started => on_load_started(&a_pl, &id_pl),
             PageLoadEvent::Finished => on_load_finished(&a_pl, &id_pl),
         })
         .on_navigation(move |u| {
-            on_navigating(&a_nav, &id_nav, u.as_str());
-            true
+            if u.scheme() == "qizhi-bridge" {
+                handle_bridge(&a_nav, &id_nav, u);
+                false
+            } else {
+                on_navigating(&a_nav, &id_nav, u.as_str())
+            }
         })
         .on_document_title_changed(move |_wv, title| on_title(&a_title, &id_title, &title))
         .on_new_window(move |u, _features| {
@@ -403,12 +451,76 @@ fn create_webview(
     Ok(())
 }
 
+#[derive(Deserialize, Default)]
+struct BridgeCtxMsg {
+    #[serde(default)]
+    link: String,
+    #[serde(default)]
+    img: String,
+    #[serde(default)]
+    sel: bool,
+}
+
+/// Page-initiated bridge events arrive as blocked `qizhi-bridge://` navigations.
+fn handle_bridge(app: &AppHandle, id: &str, u: &url::Url) {
+    if u.host_str() != Some("ctx") {
+        return;
+    }
+    let raw = u
+        .query_pairs()
+        .find(|(k, _)| k == "d")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
+    let msg: BridgeCtxMsg = serde_json::from_str(&raw).unwrap_or_default();
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        core.pending_ctx = Some(PageCtx {
+            tab_id: id.to_string(),
+            link: msg.link,
+            img: msg.img,
+            has_sel: msg.sel,
+        });
+    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::ctxmenu::show_page_menu(&a);
+    });
+}
+
+pub fn eval_in_tab(app: &AppHandle, id: &str, js: &str) {
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs.get(id).and_then(|r| r.label.clone())
+    };
+    if let (Some(label), Some(window)) = (label, app.get_window("main")) {
+        if let Some(wv) = window.get_webview(&label) {
+            let _ = wv.eval(js);
+        }
+    }
+}
+
+pub fn print_tab(app: &AppHandle, id: &str) {
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs.get(id).and_then(|r| r.label.clone())
+    };
+    if let (Some(label), Some(window)) = (label, app.get_window("main")) {
+        if let Some(wv) = window.get_webview(&label) {
+            let _ = wv.print();
+        }
+    }
+}
+
 fn on_load_started(app: &AppHandle, id: &str) {
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         if let Some(rt) = core.tabs.get_mut(id) {
             rt.loading = true;
+            rt.load_started_at = now_ms();
         }
     }
     emit_state(app);
@@ -420,6 +532,7 @@ fn on_load_finished(app: &AppHandle, id: &str) {
         let mut core = st.0.lock().unwrap();
         if let Some(rt) = core.tabs.get_mut(id) {
             rt.loading = false;
+            rt.load_started_at = 0;
         }
         let _ = core
             .db
@@ -456,18 +569,36 @@ fn on_title(app: &AppHandle, id: &str, title: &str) {
     }
 }
 
-fn on_navigating(app: &AppHandle, id: &str, url: &str) {
+fn on_navigating(app: &AppHandle, id: &str, url: &str) -> bool {
     let now = now_ms();
     let mut changed = false;
+    let mut blocked = false;
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         let Some(rt) = core.tabs.get_mut(id) else {
-            return;
+            return true;
         };
-        if url == rt.current_url {
+        // Guard against redirect loops (e.g. HTTPS -> HTTP bounce).
+        if now - rt.nav_streak_at <= 2500 {
+            rt.nav_streak += 1;
+        } else {
+            rt.nav_streak = 1;
+            rt.nav_streak_at = now;
+        }
+        if rt.nav_streak > 12 {
+            rt.nav_streak = 0;
+            rt.nav_streak_at = 0;
+            rt.loading = false;
+            rt.load_started_at = 0;
+            blocked = true;
+        }
+        if blocked {
+            changed = true;
+        } else if url == rt.current_url {
             if !rt.loading {
                 rt.loading = true;
+                rt.load_started_at = now;
                 changed = true;
             }
         } else {
@@ -480,6 +611,7 @@ fn on_navigating(app: &AppHandle, id: &str, url: &str) {
             }
             rt.current_url = url.to_string();
             rt.loading = true;
+            rt.load_started_at = now;
             let seq_json = serde_json::to_string(&rt.url_seq).unwrap_or_else(|_| "[]".into());
             let idx = rt.url_idx as i64;
             let title: String = core
@@ -505,6 +637,10 @@ fn on_navigating(app: &AppHandle, id: &str, url: &str) {
     if changed {
         emit_state(app);
     }
+    if blocked {
+        emit_toast(app, "info", "已停止循环跳转", "该页面在短时间内反复重定向，已暂停加载。");
+    }
+    !blocked
 }
 
 // ---------------------------------------------------------------------------
@@ -635,7 +771,7 @@ fn insert_node_locked(
     }
     let gid = group_id
         .or_else(|| inbox_group_id(&core.db, ws))
-        .ok_or_else(|| "找不到收件箱分组".to_string())?;
+        .ok_or_else(|| "找不到默认分组".to_string())?;
 
     let id = new_id("n");
     let title = domain_of(url);
@@ -789,7 +925,20 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
         };
         let ws = node.workspace_id.clone();
         let label = core.tabs.get(id).and_then(|r| r.label.clone());
-        let keep = !permanent && (node.pinned || node.retained);
+        // Archived nodes are already closed; closing them via x removes the entry from the tree
+        // (retained flag must not send them back into archive again).
+        let keep = !permanent && node.state != "archived" && (node.pinned || node.retained);
+        if !permanent && !keep && !node.url.is_empty() {
+            core.closed_stack.push(ClosedTab {
+                url: node.url.clone(),
+                group_id: Some(node.group_id.clone()),
+                workspace_id: node.workspace_id.clone(),
+                zoom: node.zoom,
+            });
+            if core.closed_stack.len() > 20 {
+                core.closed_stack.remove(0);
+            }
+        }
         if keep {
             let arch = archive_group_id(&core.db, &ws).unwrap_or_else(|| node.group_id.clone());
             let _ = core.db.execute(
@@ -801,10 +950,13 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
                 params![id],
             );
         } else {
-            let _ = core.db.execute(
-                "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-                params![node.url, node.title, now],
-            );
+            // 彻底删除（permanent）不进历史；普通关闭/移除归档节点进历史，可搜索找回。
+            if !permanent {
+                let _ = core.db.execute(
+                    "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                    params![node.url, node.title, now],
+                );
+            }
             let _ = core.db.execute(
                 "UPDATE nodes SET parent_id = ?1 WHERE parent_id = ?2",
                 params![node.parent_id, id],
@@ -849,6 +1001,34 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
     match next_id {
         Some(nid) => activate_tab_internal(app, &nid)?,
         None => emit_state(app),
+    }
+    Ok(())
+}
+
+pub fn reopen_closed_internal(app: &AppHandle) -> Result<(), String> {
+    let closed = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        core.closed_stack.pop()
+    };
+    let Some(c) = closed else {
+        emit_toast(app, "info", "没有可重新打开的标签页", "关闭标签页后可以在这里找回。");
+        return Ok(());
+    };
+    let snap = open_url_internal(
+        app,
+        &c.url,
+        OpenOpts {
+            parent_id: None,
+            force_new: true,
+            group_id: c.group_id,
+            workspace_id: Some(c.workspace_id),
+        },
+    )?;
+    if let Some(active) = snap.active_tab {
+        if (c.zoom - 1.0).abs() > 0.001 {
+            let _ = zoom_internal(app, &active, c.zoom);
+        }
     }
     Ok(())
 }
@@ -1051,6 +1231,39 @@ pub fn reload_internal(app: &AppHandle, id: &str) -> Result<(), String> {
     }
 }
 
+/// Hard reload: revalidate through the network bypassing the web cache.
+/// Uses WKWebView's `reloadFromOrigin` on macOS; falls back to a normal reload.
+pub fn reload_hard_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    let label = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.tabs.get(id).and_then(|r| r.label.clone())
+    };
+    if let Some(label) = label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                #[cfg(target_os = "macos")]
+                {
+                    let hooked = wv.with_webview(|pw| unsafe {
+                        let obj = pw.inner() as *mut objc2::runtime::AnyObject;
+                        if !obj.is_null() {
+                            let _: *mut objc2::runtime::AnyObject =
+                                objc2::msg_send![obj, reloadFromOrigin];
+                        }
+                    });
+                    if hooked.is_ok() {
+                        return Ok(());
+                    }
+                }
+                wv.reload().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    } else {
+        activate_tab_internal(app, id)
+    }
+}
+
 pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String> {
     let zoom = ((zoom * 100.0).round() / 100.0).clamp(0.5, 2.5);
     let label = {
@@ -1076,7 +1289,7 @@ fn restore_archived_locked(core: &Core, id: &str) -> Result<(), String> {
     let Some(node) = get_node(&core.db, id) else {
         return Err("节点不存在".into());
     };
-    let inbox = inbox_group_id(&core.db, &node.workspace_id).ok_or("找不到收件箱分组")?;
+    let inbox = inbox_group_id(&core.db, &node.workspace_id).ok_or("找不到默认分组")?;
     let now = now_ms();
     core.db
         .execute(
@@ -1139,16 +1352,25 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
 }
 
 pub fn apply_layout(app: &AppHandle) {
-    let (label, overlay, sidebar_w) = {
+    let (label, overlay, sidebar_w, was_fs) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
         let id = core.active_id();
         let label = id.and_then(|i| core.tabs.get(&i).and_then(|r| r.label.clone()));
-        (label, core.overlay, core.sidebar_w)
+        (label, core.overlay, core.sidebar_w, core.fullscreen)
     };
     let Some(window) = app.get_window("main") else {
         return;
     };
+    let fs = window.is_fullscreen().unwrap_or(false);
+    if fs != was_fs {
+        {
+            let st = app.state::<AppState>();
+            let mut core = st.0.lock().unwrap();
+            core.fullscreen = fs;
+        }
+        let _ = app.emit("fullscreen-changed", fs);
+    }
     if let Some(label) = label {
         if let Some(wv) = window.get_webview(&label) {
             let (pos, size) = bounds_for(&window, sidebar_w);
@@ -1165,7 +1387,7 @@ pub fn set_sidebar_internal(app: &AppHandle, collapsed: bool) -> Result<(), Stri
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
-        core.sidebar_w = if collapsed { RAIL_W } else { SIDEBAR_W };
+        core.sidebar_w = if collapsed { 0.0 } else { SIDEBAR_W };
         let _ = set_setting(&core.db, "sidebar_collapsed", if collapsed { "1" } else { "0" });
     }
     apply_layout(app);
@@ -1729,6 +1951,12 @@ pub fn go_forward(app: AppHandle, id: String) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
+pub fn reload_hard(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    reload_hard_internal(&app, &id)?;
+    Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
 pub fn reload(app: AppHandle, id: String) -> Result<Snapshot, String> {
     reload_internal(&app, &id)?;
     Ok(snapshot_now(&app))
@@ -1764,17 +1992,28 @@ pub fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> {
 
 #[tauri::command]
 pub fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    let mut toast: Option<(bool, String)> = None;
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
         if let Some(n) = get_node(&core.db, &id) {
+            let next = !n.retained;
             let _ = core.db.execute(
                 "UPDATE nodes SET retained = ?1 WHERE id = ?2",
-                params![if n.retained { 0 } else { 1 }, id],
+                params![if next { 1 } else { 0 }, id],
             );
+            let label = if n.title.trim().is_empty() { n.url } else { n.title };
+            toast = Some((next, label));
         }
     }
     emit_state(&app);
+    if let Some((on, label)) = toast {
+        if on {
+            emit_toast(&app, "success", "已收藏", &format!("{} · 关闭后归档保留", label));
+        } else {
+            emit_toast(&app, "info", "已取消收藏", &label);
+        }
+    }
     Ok(snapshot_now(&app))
 }
 

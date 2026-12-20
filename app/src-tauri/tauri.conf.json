@@ -14,7 +14,8 @@
         "minHeight": 660,
         "center": true,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "hiddenTitle": true,
+        "dragDropEnabled": false
       }
     ],
     "withGlobalTauri": true

@@ -1,0 +1,218 @@
+//! App-wide browser keyboard shortcuts.
+//!
+//! A local NSEvent monitor sees keys before they reach either the shell page or
+//! a page webview (and before native menu key equivalents), so shortcuts such as
+//! zoom and fullscreen work wherever focus is.
+
+#[cfg(target_os = "macos")]
+pub fn install(app: &tauri::AppHandle) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+    use std::ptr::NonNull;
+
+    let handle = app.clone();
+    let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        let ev = unsafe { event.as_ref() };
+        if handle_key(&handle, ev) {
+            std::ptr::null_mut()
+        } else {
+            event.as_ptr()
+        }
+    });
+    unsafe {
+        if let Some(monitor) =
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+        {
+            // Keep both alive for the app lifetime.
+            std::mem::forget(monitor);
+        }
+    }
+    std::mem::forget(block);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install(_app: &tauri::AppHandle) {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    Menu(&'static str),
+    CycleTab(i32),
+    TabIndex(usize),
+    Fullscreen,
+    CloseTab,
+}
+
+fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) -> Option<Shortcut> {
+    use Shortcut::*;
+
+    // F11
+    if !cmd && !ctrl && !alt && !shift && code == 103 {
+        return Some(Fullscreen);
+    }
+    // Control + Tab / Control + Shift + Tab
+    if ctrl && !cmd && !alt && code == 48 {
+        return Some(CycleTab(if shift { -1 } else { 1 }));
+    }
+
+    if cmd && !ctrl && !alt {
+        // Zoom works with =/+ and -/0 regardless of shift.
+        if matches!(code, 24 | 69) || key == "=" || key == "+" {
+            return Some(Menu("zoom_in"));
+        }
+        if matches!(code, 27 | 78) || key == "-" {
+            return Some(Menu("zoom_out"));
+        }
+        if matches!(code, 29 | 82) || key == "0" {
+            return Some(Menu("zoom_reset"));
+        }
+
+        if shift {
+            return match code {
+                3 => Some(Fullscreen),
+                17 => Some(Menu("reopen_closed")),
+                15 => Some(Menu("hard_reload")),
+                46 => Some(Menu("budget")),
+                30 => Some(CycleTab(1)),
+                33 => Some(CycleTab(-1)),
+                _ => None,
+            };
+        }
+
+        return match code {
+            17 => Some(Menu("new_tab")),
+            13 => Some(CloseTab),
+            2 => Some(Menu("bookmark")),
+            15 => Some(Menu("reload")),
+            37 => Some(Menu("focus_address")),
+            3 => Some(Menu("find")),
+            11 => Some(Menu("toggle_sidebar")),
+            38 => Some(Menu("downloads")),
+            40 => Some(Menu("palette")),
+            35 => Some(Menu("print")),
+            33 => Some(Menu("back")),
+            30 => Some(Menu("forward")),
+            18 => Some(TabIndex(0)),
+            19 => Some(TabIndex(1)),
+            20 => Some(TabIndex(2)),
+            21 => Some(TabIndex(3)),
+            23 => Some(TabIndex(4)),
+            22 => Some(TabIndex(5)),
+            26 => Some(TabIndex(6)),
+            28 => Some(TabIndex(7)),
+            25 => Some(TabIndex(8)),
+            _ => None,
+        };
+    }
+
+    if cmd && alt && !ctrl {
+        return match code {
+            34 => Some(Menu("toggle_devtools")),
+            123 => Some(Menu("back")),
+            124 => Some(Menu("forward")),
+            _ => None,
+        };
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn handle_key(app: &tauri::AppHandle, ev: &objc2_app_kit::NSEvent) -> bool {
+    use objc2_app_kit::NSEventModifierFlags as MF;
+
+    let flags = ev.modifierFlags();
+    let cmd = flags.contains(MF::Command);
+    let ctrl = flags.contains(MF::Control);
+    let alt = flags.contains(MF::Option);
+    let shift = flags.contains(MF::Shift);
+    let code = ev.keyCode();
+    let key = ev
+        .charactersIgnoringModifiers()
+        .map(|s| s.to_string().to_lowercase())
+        .unwrap_or_default();
+
+    let Some(sc) = map_key(code, cmd, ctrl, alt, shift, &key) else {
+        return false;
+    };
+    match sc {
+        Shortcut::Fullscreen => toggle_fullscreen(app),
+        Shortcut::CycleTab(dir) => crate::cycle_tab(app, dir),
+        Shortcut::TabIndex(idx) => crate::activate_tab_index(app, idx),
+        Shortcut::CloseTab => {
+            if !ev.isARepeat() {
+                crate::handle_menu(app, "close_tab");
+            }
+        }
+        Shortcut::Menu(id) => crate::handle_menu(app, id),
+    }
+    true
+}
+
+pub fn toggle_fullscreen(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(w) = app.get_window("main") {
+        let cur = w.is_fullscreen().unwrap_or(false);
+        let _ = w.set_fullscreen(!cur);
+        let a = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            let a2 = a.clone();
+            let _ = a.run_on_main_thread(move || {
+                crate::browser::apply_layout(&a2);
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_family() {
+        assert_eq!(map_key(24, true, false, false, false, "="), Some(Shortcut::Menu("zoom_in")));
+        assert_eq!(map_key(24, true, false, false, true, "+"), Some(Shortcut::Menu("zoom_in")));
+        assert_eq!(map_key(27, true, false, false, false, "-"), Some(Shortcut::Menu("zoom_out")));
+        assert_eq!(map_key(29, true, false, false, false, "0"), Some(Shortcut::Menu("zoom_reset")));
+    }
+
+    #[test]
+    fn tabs_and_navigation() {
+        assert_eq!(map_key(17, true, false, false, false, "t"), Some(Shortcut::Menu("new_tab")));
+        assert_eq!(map_key(17, true, false, false, true, "t"), Some(Shortcut::Menu("reopen_closed")));
+        assert_eq!(map_key(13, true, false, false, false, "w"), Some(Shortcut::CloseTab));
+        assert_eq!(map_key(48, false, true, false, false, "\t"), Some(Shortcut::CycleTab(1)));
+        assert_eq!(map_key(48, false, true, false, true, "\t"), Some(Shortcut::CycleTab(-1)));
+        assert_eq!(map_key(30, true, false, false, true, "}"), Some(Shortcut::CycleTab(1)));
+        assert_eq!(map_key(33, true, false, false, false, "["), Some(Shortcut::Menu("back")));
+        assert_eq!(map_key(30, true, false, false, false, "]"), Some(Shortcut::Menu("forward")));
+        assert_eq!(map_key(123, true, false, true, false, ""), Some(Shortcut::Menu("back")));
+        assert_eq!(map_key(18, true, false, false, false, "1"), Some(Shortcut::TabIndex(0)));
+        assert_eq!(map_key(25, true, false, false, false, "9"), Some(Shortcut::TabIndex(8)));
+        assert_eq!(map_key(37, true, false, false, false, "l"), Some(Shortcut::Menu("focus_address")));
+        assert_eq!(map_key(40, true, false, false, false, "k"), Some(Shortcut::Menu("palette")));
+        assert_eq!(map_key(3, true, false, false, false, "f"), Some(Shortcut::Menu("find")));
+        assert_eq!(map_key(46, true, false, false, true, "m"), Some(Shortcut::Menu("budget")));
+        assert_eq!(map_key(11, true, false, false, false, "b"), Some(Shortcut::Menu("toggle_sidebar")));
+        assert_eq!(map_key(38, true, false, false, false, "j"), Some(Shortcut::Menu("downloads")));
+        assert_eq!(map_key(15, true, false, false, false, "r"), Some(Shortcut::Menu("reload")));
+        assert_eq!(map_key(15, true, false, false, true, "r"), Some(Shortcut::Menu("hard_reload")));
+        assert_eq!(map_key(35, true, false, false, false, "p"), Some(Shortcut::Menu("print")));
+        assert_eq!(map_key(34, true, false, true, false, "i"), Some(Shortcut::Menu("toggle_devtools")));
+    }
+
+    #[test]
+    fn fullscreen_and_editing_untouched() {
+        assert_eq!(map_key(3, true, true, false, false, "f"), None);
+        assert_eq!(map_key(3, true, false, false, true, "f"), Some(Shortcut::Fullscreen));
+        assert_eq!(map_key(103, false, false, false, false, ""), Some(Shortcut::Fullscreen));
+        assert_eq!(map_key(2, true, false, false, false, "d"), Some(Shortcut::Menu("bookmark")));
+        assert_eq!(map_key(2, true, false, false, true, "d"), None);
+        // Editing shortcuts are left to the system.
+        assert_eq!(map_key(8, true, false, false, false, "c"), None);
+        assert_eq!(map_key(9, true, false, false, false, "v"), None);
+        assert_eq!(map_key(0, true, false, false, false, "a"), None);
+        assert_eq!(map_key(6, true, false, false, false, "z"), None);
+        assert_eq!(map_key(12, true, false, false, false, "q"), None);
+    }
+}

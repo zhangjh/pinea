@@ -99,3 +99,41 @@ pub const PROBE_JS: &str = r##"
   };
 })();
 "##;
+
+
+/// Page -> shell bridge. Signals are sent as blocked `qizhi-bridge://` iframe navigations,
+/// which do not need Tauri IPC access for remote origins.
+pub const BRIDGE_JS: &str = r##"
+(() => {
+  if (window.__qzBridge) return;
+  window.__qzBridge = true;
+  const send = (kind, data) => {
+    try {
+      // Top-level navigation is intercepted and cancelled in Rust. Unlike an iframe
+      // this is not blocked by page CSP (frame-src), and the page stays in place.
+      window.location.href = 'qizhi-bridge://' + kind + '?d=' + encodeURIComponent(JSON.stringify(data || {}));
+    } catch (e) {}
+  };
+  document.addEventListener('contextmenu', (e) => {
+    try {
+      const t = e.target;
+      const closest = (sel) => (t && t.closest ? t.closest(sel) : null);
+      if (closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
+      e.preventDefault();
+      const a = closest('a[href]');
+      const img = closest('img');
+      let link = a ? (a.href || '') : '';
+      if (link.length > 2048) link = '';
+      let imgSrc = '';
+      if (img) {
+        const s = img.currentSrc || img.src || '';
+        if (s && !s.startsWith('data:') && s.length < 2048) imgSrc = s;
+      }
+      const sel = window.getSelection ? String(window.getSelection()) : '';
+      send('ctx', { link, img: imgSrc, sel: sel.length > 0 });
+    } catch (err) {
+      send('ctx', { link: '', img: '', sel: false });
+    }
+  }, true);
+})();
+"##;

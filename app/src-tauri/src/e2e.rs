@@ -89,6 +89,26 @@ pub fn maybe_spawn(app: AppHandle) {
                         println!("E2E_PINNED state={} title={:?} url={}", n.state, n.title, n.url);
                     }
                 }
+                "pageeval" => {
+                    let active = browser::snapshot_now(&app).active_tab;
+                    if let Some(id) = active {
+                        browser::eval_in_tab(&app, &id, rest);
+                    }
+                }
+                "menu" => {
+                    crate::handle_menu(&app, rest.trim());
+                }
+                "ctxdump" => {
+                    let st = app.state::<crate::browser::AppState>();
+                    let core = st.0.lock().unwrap();
+                    println!("E2E_CTX {:?}", core.pending_ctx);
+                }
+                "fullscreen" => {
+                    let a = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        crate::shortcuts::toggle_fullscreen(&a);
+                    });
+                }
                 "cold" => {
                     browser::make_cold(&app, rest.trim());
                 }

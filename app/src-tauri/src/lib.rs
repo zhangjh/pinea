@@ -1,13 +1,16 @@
 mod browser;
+mod ctxmenu;
 mod db;
 #[cfg(debug_assertions)]
 mod e2e;
 mod gc;
 mod inject;
+mod shortcuts;
 
 use browser::{
     activate_tab_internal, close_tab_internal, emit_state, go_back_internal, go_forward_internal,
-    new_tab_internal, reload_internal, restore_session, set_sidebar_internal, zoom_internal,
+    new_tab_internal, reload_hard_internal, reload_internal, restore_session, set_sidebar_internal,
+    zoom_internal,
     AppState, Core,
 };
 use rusqlite::params;
@@ -38,6 +41,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let tab_menu = SubmenuBuilder::new(app, "标签")
         .item(&item("new_tab", "新建标签页", Some("CmdOrCtrl+T"))?)
         .item(&item("close_tab", "关闭标签页", Some("CmdOrCtrl+W"))?)
+        .item(&item("reopen_closed", "重新打开关闭的标签页", Some("CmdOrCtrl+Shift+T"))?)
+        .separator()
+        .item(&item("bookmark", "收藏当前标签", Some("CmdOrCtrl+D"))?)
         .separator()
         .item(&item("focus_address", "聚焦地址栏", Some("CmdOrCtrl+L"))?)
         .item(&item("palette", "命令面板", Some("CmdOrCtrl+K"))?)
@@ -61,8 +67,10 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .item(&item("back", "后退", Some("CmdOrCtrl+Alt+Left"))?)
         .item(&item("forward", "前进", Some("CmdOrCtrl+Alt+Right"))?)
         .item(&item("reload", "重新加载", Some("CmdOrCtrl+R"))?)
+        .item(&item("hard_reload", "强制重新加载", Some("CmdOrCtrl+Shift+R"))?)
         .separator()
         .item(&item("find", "页内查找", Some("CmdOrCtrl+F"))?)
+        .item(&item("print", "打印…", Some("CmdOrCtrl+P"))?)
         .separator()
         .item(&item("zoom_in", "放大", Some("CmdOrCtrl++"))?)
         .item(&item("zoom_out", "缩小", Some("CmdOrCtrl+-"))?)
@@ -91,7 +99,7 @@ fn active_id(app: &AppHandle) -> Option<String> {
     core.active_id()
 }
 
-fn cycle_tab(app: &AppHandle, dir: i32) {
+pub(crate) fn cycle_tab(app: &AppHandle, dir: i32) {
     let (ids, active): (Vec<String>, Option<String>) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -118,7 +126,35 @@ fn cycle_tab(app: &AppHandle, dir: i32) {
     let _ = activate_tab_internal(app, &ids[next]);
 }
 
-fn handle_menu(app: &AppHandle, id: &str) {
+pub(crate) fn activate_tab_index(app: &AppHandle, idx: usize) {
+    let ids: Vec<String> = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let ws = core.workspace.clone();
+        let mut stmt = core
+            .db
+            .prepare("SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' ORDER BY created_at ASC")
+            .unwrap();
+        let rows = stmt.query_map(params![ws], |r| r.get::<_, String>(0)).unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if let Some(id) = ids.get(idx) {
+        let _ = activate_tab_internal(app, id);
+    }
+}
+
+pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
+    if let Some(action) = id.strip_prefix("pctx:") {
+        let ctx = {
+            let st = app.state::<AppState>();
+            let mut core = st.0.lock().unwrap();
+            core.pending_ctx.take()
+        };
+        if let Some(ctx) = ctx {
+            ctxmenu::handle_action(app, action, ctx);
+        }
+        return;
+    }
     match id {
         "new_tab" => {
             let _ = new_tab_internal(app);
@@ -126,6 +162,16 @@ fn handle_menu(app: &AppHandle, id: &str) {
         "close_tab" => {
             if let Some(a) = active_id(app) {
                 let _ = close_tab_internal(app, &a, false);
+            }
+        }
+        "reopen_closed" => {
+            let _ = browser::reopen_closed_internal(app);
+        }
+        "bookmark" => {
+            if let Some(a) = active_id(app) {
+                let _ = browser::toggle_retained(app.clone(), a);
+            } else {
+                browser::emit_toast(app, "info", "没有打开的页面", "先打开一个页面再收藏。");
             }
         }
         "focus_address" => {
@@ -164,6 +210,16 @@ fn handle_menu(app: &AppHandle, id: &str) {
         "reload" => {
             if let Some(a) = active_id(app) {
                 let _ = reload_internal(app, &a);
+            }
+        }
+        "hard_reload" => {
+            if let Some(a) = active_id(app) {
+                let _ = reload_hard_internal(app, &a);
+            }
+        }
+        "print" => {
+            if let Some(a) = active_id(app) {
+                browser::print_tab(app, &a);
             }
         }
         "zoom_in" | "zoom_out" | "zoom_reset" => {
@@ -222,6 +278,7 @@ pub fn run() {
             app.on_menu_event(|app, event| {
                 handle_menu(app, event.id().as_ref());
             });
+            shortcuts::install(&handle);
 
             if let Some(window) = app.get_window("main") {
                 let win = window.clone();
@@ -253,6 +310,7 @@ pub fn run() {
             browser::go_back,
             browser::go_forward,
             browser::reload,
+            browser::reload_hard,
             browser::zoom_step,
             browser::toggle_pin,
             browser::toggle_retained,
