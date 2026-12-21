@@ -67,6 +67,8 @@ pub struct SettingsView {
     pub whitelist: Vec<String>,
     pub search_engine: String,
     pub sidebar_collapsed: bool,
+    /// History retention in days; 0 keeps everything until the row cap.
+    pub history_days: u32,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -150,8 +152,33 @@ pub struct Snapshot {
     pub settings: SettingsView,
     pub budget: BudgetView,
     pub downloads: Vec<DownloadView>,
+    pub closed_tabs: Vec<ClosedTabView>,
     pub platform: String,
     pub counts: Counts,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ClosedTabView {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub domain: String,
+    pub closed_at: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct HistoryView {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub domain: String,
+    pub visited_at: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct HistoryPage {
+    pub items: Vec<HistoryView>,
+    pub total: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -287,9 +314,22 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             url TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT '',
-            visited_at INTEGER NOT NULL
+            visited_at INTEGER NOT NULL,
+            norm_url TEXT NOT NULL DEFAULT '',
+            domain TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_history_time ON history(visited_at);
+        CREATE INDEX IF NOT EXISTS idx_history_url ON history(url, visited_at);
+        CREATE TABLE IF NOT EXISTS closed_tabs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            workspace_id TEXT NOT NULL,
+            group_id TEXT,
+            zoom REAL NOT NULL DEFAULT 1.0,
+            closed_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_closed_time ON closed_tabs(closed_at);
         CREATE TABLE IF NOT EXISTS downloads (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             url TEXT NOT NULL,
@@ -312,6 +352,17 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(|e| e.to_string())?;
+
+    // Migration: the history browser needs derived columns for grouping. These
+    // ALTERs fail harmlessly on databases created with the columns above.
+    let _ = conn.execute(
+        "ALTER TABLE history ADD COLUMN norm_url TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE history ADD COLUMN domain TEXT NOT NULL DEFAULT ''",
+        [],
+    );
 
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
@@ -387,6 +438,10 @@ pub fn load_settings(conn: &Connection) -> SettingsView {
         sidebar_collapsed: get_setting(conn, "sidebar_collapsed")
             .map(|v| v == "1")
             .unwrap_or(false),
+        history_days: get_setting(conn, "history_days")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(180)
+            .min(3650),
     }
 }
 
@@ -443,6 +498,132 @@ pub fn normalize_url(raw: &str) -> String {
             s
         }
         Err(_) => raw.trim().to_string(),
+    }
+}
+
+/// Visits to the same URL inside this window collapse into one row, so reloads,
+/// redirect chains and close-time backfills do not spam the history list.
+const HISTORY_MERGE_WINDOW_MS: i64 = 30 * 60 * 1000;
+/// Hard row cap; bounds the table even when retention is set to "forever".
+const HISTORY_MAX_ROWS: i64 = 200_000;
+
+/// Record one main-frame visit and return the row id, so the caller can
+/// backfill the title once the document reports it.
+pub fn record_history(conn: &Connection, url: &str, title: &str, now: i64) -> Option<i64> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let norm = normalize_url(url);
+    let domain = domain_of(url);
+    let recent: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM history WHERE url = ?1 AND visited_at >= ?2 ORDER BY visited_at DESC LIMIT 1",
+            params![url, now - HISTORY_MERGE_WINDOW_MS],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(hid) = recent {
+        let _ = conn.execute(
+            "UPDATE history SET visited_at = ?1, title = CASE WHEN ?2 <> '' THEN ?2 ELSE title END, norm_url = ?3, domain = ?4 WHERE id = ?5",
+            params![now, title, norm, domain, hid],
+        );
+        Some(hid)
+    } else {
+        conn.execute(
+            "INSERT INTO history (url, title, visited_at, norm_url, domain) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![url, title, now, norm, domain],
+        )
+        .ok()?;
+        Some(conn.last_insert_rowid())
+    }
+}
+
+/// Drop visits older than the retention window (0 = keep everything), then
+/// enforce the hard row cap.
+pub fn prune_history(conn: &Connection, days: u32) {
+    if days > 0 {
+        let cutoff = now_ms() - days as i64 * 86_400_000;
+        let _ = conn.execute(
+            "DELETE FROM history WHERE visited_at < ?1",
+            params![cutoff],
+        );
+    }
+    let _ = conn.execute(
+        "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY visited_at DESC LIMIT ?1)",
+        params![HISTORY_MAX_ROWS],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn
+    }
+
+    fn count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn history_merges_recent_visits() {
+        let conn = mem();
+        let now = 1_700_000_000_000i64;
+        let a = record_history(&conn, "https://example.com/a", "", now).unwrap();
+        let b = record_history(&conn, "https://example.com/a", "标题", now + 60_000).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(count(&conn), 1);
+        let title: String = conn
+            .query_row("SELECT title FROM history WHERE id = ?1", params![a], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "标题");
+        let domain: String = conn
+            .query_row("SELECT domain FROM history WHERE id = ?1", params![a], |r| r.get(0))
+            .unwrap();
+        assert_eq!(domain, "example.com");
+    }
+
+    #[test]
+    fn history_opens_a_new_row_outside_the_merge_window() {
+        let conn = mem();
+        let now = 1_700_000_000_000i64;
+        let a = record_history(&conn, "https://example.com/a", "", now).unwrap();
+        let c = record_history(&conn, "https://example.com/a", "", now + 32 * 60_000).unwrap();
+        assert_ne!(a, c);
+        assert_eq!(count(&conn), 2);
+    }
+
+    #[test]
+    fn history_ignores_non_web_urls() {
+        let conn = mem();
+        assert!(record_history(&conn, "about:blank", "", now_ms()).is_none());
+        assert!(record_history(&conn, "file:///tmp/a.html", "", now_ms()).is_none());
+        assert_eq!(count(&conn), 0);
+    }
+
+    #[test]
+    fn prune_history_applies_retention_window() {
+        let conn = mem();
+        let now = now_ms();
+        record_history(&conn, "https://old.example.com/", "", now - 400 * 86_400_000);
+        record_history(&conn, "https://new.example.com/", "", now);
+        assert_eq!(count(&conn), 2);
+        prune_history(&conn, 180);
+        let urls: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT url FROM history").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        assert_eq!(urls, vec!["https://new.example.com/".to_string()]);
+        // 0 means "keep everything until the row cap".
+        prune_history(&conn, 0);
+        assert_eq!(count(&conn), 1);
     }
 }
 

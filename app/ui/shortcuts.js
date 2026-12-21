@@ -60,6 +60,7 @@
     if (code('KeyF') || key('f')) return 'find';
     if (code('KeyB') || key('b')) return 'toggle_sidebar';
     if (code('KeyJ') || key('j')) return 'downloads';
+    if (code('KeyH') || key('h')) return 'history';
     if (code('KeyK') || key('k')) return 'palette';
     if (code('KeyP') || key('p')) return 'print';
     if (code('BracketLeft') || key('[')) return 'back';

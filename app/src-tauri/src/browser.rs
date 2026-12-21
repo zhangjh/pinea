@@ -39,6 +39,9 @@ pub struct Runtime {
     /// Per-webview bridge key token (also embedded in KEYS_JS). Kept here so
     /// the debug E2E driver can replay the real `qizhi-bridge://key` path.
     pub key_token: Option<String>,
+    /// Row id of the history entry for the current document, used to backfill
+    /// the title and to collapse reloads into the same visit.
+    pub last_history_id: Option<i64>,
 }
 
 /// Sites often sniff for an embedded WebView and serve degraded pages or
@@ -84,6 +87,7 @@ impl Runtime {
             nav_streak_at: 0,
             load_started_at: 0,
             key_token: None,
+            last_history_id: None,
         }
     }
 }
@@ -94,14 +98,6 @@ pub struct PageCtx {
     pub link: String,
     pub img: String,
     pub has_sel: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct ClosedTab {
-    pub url: String,
-    pub group_id: Option<String>,
-    pub workspace_id: String,
-    pub zoom: f64,
 }
 
 pub struct Core {
@@ -115,10 +111,11 @@ pub struct Core {
     pub mem: MemStats,
     pub mem_budget_mb: f64,
     pub pending_ctx: Option<PageCtx>,
-    pub closed_stack: Vec<ClosedTab>,
     pub fullscreen: bool,
     pub pending_perms: HashMap<String, PendingPerm>,
     pub perm_grants: HashMap<String, std::collections::HashSet<String>>,
+    /// Last time the history table was pruned, throttles the GC sweep.
+    pub last_history_prune: i64,
 }
 
 pub struct AppState(pub Mutex<Core>);
@@ -158,10 +155,10 @@ impl Core {
             mem: MemStats::default(),
             mem_budget_mb: 0.0,
             pending_ctx: None,
-            closed_stack: Vec::new(),
             fullscreen: false,
             pending_perms: HashMap::new(),
             perm_grants: HashMap::new(),
+            last_history_prune: 0,
         }
     }
 
@@ -351,6 +348,26 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         rows.filter_map(|r| r.ok()).collect()
     };
 
+    let closed_tabs: Vec<ClosedTabView> = {
+        let mut stmt = core
+            .db
+            .prepare("SELECT id, url, title, closed_at FROM closed_tabs ORDER BY closed_at DESC LIMIT 10")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                let url: String = r.get(1)?;
+                Ok(ClosedTabView {
+                    id: r.get(0)?,
+                    title: r.get(2)?,
+                    domain: domain_of(&url),
+                    url,
+                    closed_at: r.get(3)?,
+                })
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
     Snapshot {
         workspaces,
         active_workspace: core.workspace.clone(),
@@ -360,6 +377,7 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         settings: load_settings(&core.db),
         budget: gc::build_budget(core),
         downloads,
+        closed_tabs,
         platform: std::env::consts::OS.to_string(),
         counts: Counts {
             live: count_state("live"),
@@ -726,26 +744,17 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
             rt.load_started_at = now;
             let seq_json = serde_json::to_string(&rt.url_seq).unwrap_or_else(|_| "[]".into());
             let idx = rt.url_idx as i64;
-            let title: String = core
-                .db
-                .query_row(
-                    "SELECT title FROM nodes WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or_default();
             let _ = core.db.execute(
                 "UPDATE nodes SET url = ?1, norm_url = ?2, url_seq = ?3, url_idx = ?4, accessed_at = ?5 WHERE id = ?6",
                 params![url, normalize_url(url), seq_json, idx, now, id],
             );
             if url.starts_with("http://") || url.starts_with("https://") {
-                let _ = core.db.execute(
-                    "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-                    params![url, title, now],
-                );
+                // The document title is unknown at commit time; `on_title`
+                // backfills it via the returned row id.
+                let hid = record_history(&core.db, url, "", now);
+                if let Some(rt) = core.tabs.get_mut(id) {
+                    rt.last_history_id = hid;
+                }
             }
             changed = true;
         }
@@ -826,12 +835,20 @@ fn on_title(app: &AppHandle, id: &str, title: &str) {
             let _ = core
                 .db
                 .execute("UPDATE nodes SET title = ?1 WHERE id = ?2", params![title, id]);
-            // History entries are inserted on navigation, before the document title is known.
-            // Backfill the latest visit of this node's current URL once the title arrives.
-            let _ = core.db.execute(
-                "UPDATE history SET title = ?1 WHERE id = (SELECT h.id FROM history h JOIN nodes n ON n.url = h.url WHERE n.id = ?2 ORDER BY h.visited_at DESC LIMIT 1)",
-                params![title, id],
-            );
+            // History rows are written on navigation commit, before the document
+            // title is known. Backfill the row this tab recorded; only fall back
+            // to a URL join for session-restored tabs that never navigated here.
+            let hid = core.tabs.get(id).and_then(|r| r.last_history_id);
+            if let Some(hid) = hid {
+                let _ = core
+                    .db
+                    .execute("UPDATE history SET title = ?1 WHERE id = ?2", params![title, hid]);
+            } else {
+                let _ = core.db.execute(
+                    "UPDATE history SET title = ?1 WHERE id = (SELECT h.id FROM history h JOIN nodes n ON n.url = h.url WHERE n.id = ?2 ORDER BY h.visited_at DESC LIMIT 1)",
+                    params![title, id],
+                );
+            }
             true
         }
     };
@@ -1158,15 +1175,21 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
         // (retained flag must not send them back into archive again).
         let keep = !permanent && node.state != "archived" && (node.pinned || node.retained);
         if !permanent && !keep && !node.url.is_empty() {
-            core.closed_stack.push(ClosedTab {
-                url: node.url.clone(),
-                group_id: Some(node.group_id.clone()),
-                workspace_id: node.workspace_id.clone(),
-                zoom: node.zoom,
-            });
-            if core.closed_stack.len() > 20 {
-                core.closed_stack.remove(0);
-            }
+            let _ = core.db.execute(
+                "INSERT INTO closed_tabs (url, title, workspace_id, group_id, zoom, closed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    node.url,
+                    node.title,
+                    node.workspace_id,
+                    node.group_id,
+                    node.zoom,
+                    now
+                ],
+            );
+            let _ = core.db.execute(
+                "DELETE FROM closed_tabs WHERE id NOT IN (SELECT id FROM closed_tabs ORDER BY closed_at DESC LIMIT 50)",
+                [],
+            );
         }
         if keep {
             let arch = archive_group_id(&core.db, &ws).unwrap_or_else(|| node.group_id.clone());
@@ -1181,10 +1204,7 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
         } else {
             // 彻底删除（permanent）不进历史；普通关闭/移除归档节点进历史，可搜索找回。
             if !permanent {
-                let _ = core.db.execute(
-                    "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-                    params![node.url, node.title, now],
-                );
+                record_history(&core.db, &node.url, &node.title, now);
             }
             let _ = core.db.execute(
                 "UPDATE nodes SET parent_id = ?1 WHERE parent_id = ?2",
@@ -1237,32 +1257,76 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
     Ok(())
 }
 
-pub fn reopen_closed_internal(app: &AppHandle) -> Result<(), String> {
-    let closed = {
-        let st = app.state::<AppState>();
-        let mut core = st.0.lock().unwrap();
-        core.closed_stack.pop()
+struct ClosedRow {
+    id: i64,
+    url: String,
+    workspace_id: String,
+    group_id: Option<String>,
+    zoom: f64,
+}
+
+fn closed_row(app: &AppHandle, id: Option<i64>) -> Option<ClosedRow> {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    let sql = match id {
+        Some(_) => "SELECT id, url, workspace_id, group_id, zoom FROM closed_tabs WHERE id = ?1",
+        None => "SELECT id, url, workspace_id, group_id, zoom FROM closed_tabs ORDER BY closed_at DESC LIMIT 1",
     };
-    let Some(c) = closed else {
-        emit_toast(app, "info", "没有可重新打开的标签页", "关闭标签页后可以在这里找回。");
-        return Ok(());
+    let mut stmt = core.db.prepare(sql).ok()?;
+    let map = |r: &rusqlite::Row<'_>| {
+        Ok(ClosedRow {
+            id: r.get(0)?,
+            url: r.get(1)?,
+            workspace_id: r.get(2)?,
+            group_id: r.get(3)?,
+            zoom: r.get(4)?,
+        })
     };
+    match id {
+        Some(id) => stmt.query_row(params![id], map).optional().ok().flatten(),
+        None => stmt.query_row([], map).optional().ok().flatten(),
+    }
+}
+
+fn restore_closed_row(app: &AppHandle, row: ClosedRow) -> Result<Snapshot, String> {
     let snap = open_url_internal(
         app,
-        &c.url,
+        &row.url,
         OpenOpts {
             parent_id: None,
             force_new: true,
-            group_id: c.group_id,
-            workspace_id: Some(c.workspace_id),
+            group_id: row.group_id,
+            workspace_id: Some(row.workspace_id),
         },
     )?;
-    if let Some(active) = snap.active_tab {
-        if (c.zoom - 1.0).abs() > 0.001 {
-            let _ = zoom_internal(app, &active, c.zoom);
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let _ = core
+            .db
+            .execute("DELETE FROM closed_tabs WHERE id = ?1", params![row.id]);
+    }
+    if let Some(active) = snap.active_tab.as_deref() {
+        if (row.zoom - 1.0).abs() > 0.001 {
+            let _ = zoom_internal(app, active, row.zoom);
         }
     }
+    Ok(snapshot_now(app))
+}
+
+pub fn reopen_closed_internal(app: &AppHandle) -> Result<(), String> {
+    let Some(row) = closed_row(app, None) else {
+        emit_toast(app, "info", "没有可重新打开的标签页", "关闭标签页后可以在这里找回。");
+        return Ok(());
+    };
+    restore_closed_row(app, row)?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn restore_closed(app: AppHandle, id: i64) -> Result<Snapshot, String> {
+    let row = closed_row(&app, Some(id)).ok_or_else(|| "该记录已不存在".to_string())?;
+    restore_closed_row(&app, row)
 }
 
 pub fn make_cold(app: &AppHandle, id: &str) {
@@ -2615,6 +2679,7 @@ pub struct SettingsPatch {
     pub cold_min: Option<u32>,
     pub cache_quota_mb: Option<u32>,
     pub search_engine: Option<String>,
+    pub history_days: Option<u32>,
 }
 
 #[tauri::command]
@@ -2631,11 +2696,15 @@ pub async fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Sna
         }
         let cache = patch.cache_quota_mb.unwrap_or(cur.cache_quota_mb).clamp(128, 16384);
         let engine = patch.search_engine.unwrap_or(cur.search_engine);
+        let history_days = patch.history_days.unwrap_or(cur.history_days).min(3650);
         let _ = set_setting(&core.db, "loaded_cap", &loaded_cap.to_string());
         let _ = set_setting(&core.db, "warm_min", &warm_min.to_string());
         let _ = set_setting(&core.db, "cold_min", &cold_min.to_string());
         let _ = set_setting(&core.db, "cache_quota_mb", &cache.to_string());
         let _ = set_setting(&core.db, "search_engine", &engine);
+        let _ = set_setting(&core.db, "history_days", &history_days.to_string());
+        // Apply retention immediately so shrinking the window is observable.
+        prune_history(&core.db, history_days);
     }
     emit_state(&app);
     Ok(snapshot_now(&app))
@@ -2685,6 +2754,90 @@ pub async fn set_sidebar(app: AppHandle, collapsed: bool) -> Result<(), String> 
 #[tauri::command]
 pub async fn set_overlay(app: AppHandle, open: bool) {
     set_overlay_internal(&app, open);
+}
+
+#[tauri::command]
+pub async fn history_list(
+    app: AppHandle,
+    query: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> Result<HistoryPage, String> {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    let offset = offset.unwrap_or(0).max(0);
+    let limit = limit.unwrap_or(100).clamp(1, 500);
+    let q = query.unwrap_or_default();
+    let q = q.trim();
+    let map = |r: &rusqlite::Row<'_>| {
+        let url: String = r.get(1)?;
+        let domain: String = r.get(3)?;
+        Ok(HistoryView {
+            id: r.get(0)?,
+            title: r.get(2)?,
+            domain: if domain.is_empty() { domain_of(&url) } else { domain },
+            url,
+            visited_at: r.get(4)?,
+        })
+    };
+    let mut items = Vec::new();
+    let total: i64;
+    if q.is_empty() {
+        total = core
+            .db
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap_or(0);
+        if let Ok(mut stmt) = core.db.prepare(
+            "SELECT id, url, title, domain, visited_at FROM history ORDER BY visited_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![limit, offset], map) {
+                items = rows.filter_map(|r| r.ok()).collect();
+            }
+        }
+    } else {
+        let pat = format!(
+            "%{}%",
+            q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        );
+        total = core
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'",
+                params![pat],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if let Ok(mut stmt) = core.db.prepare(
+            "SELECT id, url, title, domain, visited_at FROM history WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' ORDER BY visited_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![pat, limit, offset], map) {
+                items = rows.filter_map(|r| r.ok()).collect();
+            }
+        }
+    }
+    Ok(HistoryPage { items, total })
+}
+
+#[tauri::command]
+pub async fn history_delete(app: AppHandle, ids: Vec<i64>) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    if let Ok(mut stmt) = core.db.prepare("DELETE FROM history WHERE id = ?1") {
+        for id in ids {
+            let _ = stmt.execute(params![id]);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn history_clear(app: AppHandle) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let core = st.0.lock().unwrap();
+    core.db
+        .execute("DELETE FROM history", [])
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]

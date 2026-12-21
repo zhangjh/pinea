@@ -326,6 +326,9 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
         "downloads" => {
             let _ = app.emit("ui-command", "downloads");
         }
+        "history" => {
+            let _ = app.emit("ui-command", "history");
+        }
         "toggle_sidebar" => {
             let collapsed = {
                 let st = app.state::<AppState>();
@@ -471,6 +474,10 @@ pub fn run() {
             browser::set_sidebar,
             browser::set_overlay,
             browser::search,
+            browser::history_list,
+            browser::history_delete,
+            browser::history_clear,
+            browser::restore_closed,
             browser::find_in_page,
             browser::clear_find,
             perm::answer_permission,

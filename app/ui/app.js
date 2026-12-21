@@ -5,6 +5,8 @@ const { listen } = window.__TAURI__.event;
 const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
 const MOD = () => (IS_MAC ? '⌘' : 'Ctrl');
 const ALT = () => (IS_MAC ? '⌥' : 'Alt');
+// Cmd+H is the macOS "hide app" shortcut, so history uses Cmd+Y there.
+const HIST_KEY = () => (IS_MAC ? '⌘ Y' : 'Ctrl H');
 
 /* ------------------------------------------------------------------ */
 /* Icons                                                               */
@@ -132,10 +134,12 @@ document.addEventListener(
 /* ------------------------------------------------------------------ */
 const S = {
   snap: null,
-  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'downloads' | 'confirm' | 'tabs' | 'permission'
+  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'downloads' | 'history' | 'confirm' | 'tabs' | 'permission'
   wsMenuOpen: false,
   wsCreating: false,
   renamingGroup: null,
+  recentOpen: true,
+  history: { query: '', items: [], total: 0, loading: false, seq: 0 },
   omniQuery: '',
   omniItems: [],
   omniItemsFor: '', // trimmed query S.omniItems was built for
@@ -268,6 +272,31 @@ function groupHtml(g, activeId, runningIds) {
   </section>`;
 }
 
+function recentClosedHtml() {
+  const list = (S.snap && S.snap.closed_tabs) || [];
+  const open = list.length > 0 && S.recentOpen;
+  const rows = list
+    .map(
+      (t) => `<div class="rc-row" data-action="restore-closed" data-id="${t.id}" title="重新打开 · ${esc(t.url)}">
+        ${favWrap({ domain: t.domain, url: t.url })}
+        <span class="rc-title">${esc(t.title || t.domain || t.url)}</span>
+        <span class="rc-time">${fmtRel(t.closed_at)}</span>
+      </div>`
+    )
+    .join('');
+  return `<section class="recent-closed ${open ? 'open' : ''}">
+    <div class="rc-head" data-action="toggle-recent">
+      <span class="chev">${ICONS.chevD}</span>
+      <span class="rc-label">最近关闭</span>
+      ${list.length ? `<span class="count">${list.length}</span>` : ''}
+      <span class="spacer"></span>
+      <button class="rc-all" data-action="open-history" title="浏览全部历史 (${HIST_KEY()})">${ICONS.clock}<span>历史</span></button>
+    </div>
+    ${open ? `<div class="rc-body">${rows}</div>` : ''}
+    ${list.length ? '' : '<div class="rc-empty">关闭标签后可以在这里找回。</div>'}
+  </section>`;
+}
+
 function wsMenuHtml(s) {
   const rows = s.workspaces
     .map(
@@ -343,6 +372,7 @@ function renderSidebar() {
           <div class="pinned-grid">${s.pinned.map((n) => pinTileHtml(n, activeId)).join('')}</div>` : ''}
         ${s.groups.map((g) => groupHtml(g, activeId, runningIds)).join('')}
         <button class="new-group-btn" data-action="new-group">${ICONS.plus}新建分组</button>
+        ${recentClosedHtml()}
       </div>
       <div class="toasts" id="toasts"></div>
       ${budgetChipHtml(s)}`;
@@ -641,6 +671,7 @@ function renderStartPage() {
     [`切换标签页`, `Ctrl ⇥`],
     [`指定标签页`, `${MOD()} 1–9`],
     [`恢复标签页`, `${MOD()} ⇧ T`],
+    [`历史记录`, HIST_KEY()],
     [`缩放`, `${MOD()} + − 0`],
     [`全屏`, `⇧${MOD()} F`],
     [`打印`, `${MOD()} P`],
@@ -684,6 +715,7 @@ const COMMANDS = [
   { id: 'new-tab', title: '新建标签页', sub: '回到起始页，开始新的浏览', kbd: () => `${MOD()}T`, icon: 'plus', keywords: 'new tab xinjian xinbiaoqian', run: async () => { await closeOverlayThen(() => invoke('new_tab')); } },
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
   { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
+  { id: 'history', title: '历史记录', sub: '按天浏览访问历史，可搜索、删除', kbd: () => HIST_KEY(), icon: 'clock', keywords: 'history lishi lishijilu fangwen jilu', run: async () => { await openHistory(); } },
   { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
   { id: 'devtools', title: '开发者工具', sub: '检查元素、查看控制台与网络请求', kbd: () => `${ALT()} ${MOD()} I`, icon: 'code', keywords: 'devtools inspect console jiancha kongzhitai shencha yuansu', run: async () => { await closeOverlay(); invoke('toggle_devtools').catch(() => {}); } },
   { id: 'console', title: '开发者控制台', sub: '打开 Console 面板查看日志与报错', kbd: () => `${ALT()} ${MOD()} J`, icon: 'code', keywords: 'console devtools kongzhitai rizhi', run: async () => { await closeOverlay(); invoke('open_console').catch(() => {}); } },
@@ -1009,6 +1041,7 @@ function renderOverlay() {
   else if (S.overlay === 'palette') renderPalette();
   else if (S.overlay === 'budget') renderBudget(true);
   else if (S.overlay === 'downloads') renderDownloads();
+  else if (S.overlay === 'history') renderHistory();
   else if (S.overlay === 'confirm') renderConfirm();
   else if (S.overlay === 'tabs') renderTabsPanel();
   else if (S.overlay === 'permission') renderPermission();
@@ -1470,6 +1503,20 @@ function policyCardHtml() {
       <select class="sel" id="set-engine">
         ${['bing', 'google', 'duckduckgo', 'baidu'].map((k) => `<option value="${k}" ${k === eng ? 'selected' : ''}>${ENGINE_LABEL[k]}</option>`).join('')}
       </select>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">历史保留</div><div class="sd">超期记录由后台自动清理</div></div>
+      <select class="sel" id="set-history-days">
+        ${[
+          [30, '30 天'],
+          [90, '90 天'],
+          [180, '180 天'],
+          [365, '1 年'],
+          [0, '永久保留'],
+        ]
+          .map(([v, label]) => `<option value="${v}" ${S.snap.settings.history_days === v ? 'selected' : ''}>${label}</option>`)
+          .join('')}
+      </select>
     </div>`;
 }
 
@@ -1542,6 +1589,155 @@ function renderDownloads() {
       </div>
       <div class="modal-body">${rows}</div>
     </div>`;
+}
+
+/* --- history --- */
+let histSearchTimer = 0;
+
+function historyDayLabel(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((startOf(now) - startOf(d)) / 86400000);
+  if (diff <= 0) return '今天';
+  if (diff === 1) return '昨天';
+  if (diff < 7) return `${diff} 天前`;
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日 周${'日一二三四五六'[d.getDay()]}`;
+}
+
+function historyTime(ts) {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+async function openHistory() {
+  S.history = { query: '', items: [], total: 0, loading: true, seq: S.history.seq + 1 };
+  await openOverlay('history');
+  loadHistory(true);
+}
+
+async function loadHistory(reset) {
+  const h = S.history;
+  const seq = ++h.seq;
+  h.loading = true;
+  if (reset) {
+    h.items = [];
+    h.total = 0;
+    if (S.overlay === 'history') renderHistory();
+  }
+  try {
+    const page = await invoke('history_list', {
+      query: h.query,
+      offset: reset ? 0 : h.items.length,
+      limit: 100,
+    });
+    if (seq !== h.seq) return;
+    h.items = reset ? page.items : h.items.concat(page.items);
+    h.total = page.total;
+  } catch (e) {
+    if (seq === h.seq) toast('error', '历史读取失败', String(e && e.message ? e.message : e));
+  } finally {
+    if (seq === h.seq) {
+      h.loading = false;
+      if (S.overlay === 'history') renderHistory();
+    }
+  }
+}
+
+function historyRowsHtml(items) {
+  const groups = [];
+  let cur = null;
+  for (const it of items) {
+    const label = historyDayLabel(it.visited_at);
+    if (!cur || cur.label !== label) {
+      cur = { label, items: [] };
+      groups.push(cur);
+    }
+    cur.items.push(it);
+  }
+  return groups
+    .map(
+      (g) =>
+        `<div class="hist-day">${esc(g.label)}</div>` +
+        g.items
+          .map(
+            (it) => `<div class="hist-row" data-action="history-open" data-url="${esc(it.url)}" title="${esc(it.url)}">
+          ${favWrap({ domain: it.domain, url: it.url })}
+          <span class="hist-title">${esc(it.title || it.domain || it.url)}</span>
+          <span class="hist-domain">${esc(it.domain)}</span>
+          <span class="hist-time">${historyTime(it.visited_at)}</span>
+          <button class="hist-del" data-action="history-del" data-id="${it.id}" title="删除这条记录">${ICONS.x}</button>
+        </div>`
+          )
+          .join('')
+    )
+    .join('');
+}
+
+function bindHistoryScroll(body) {
+  body.onscroll = () => {
+    if (body.scrollTop + body.clientHeight >= body.scrollHeight - 40) {
+      const h = S.history;
+      if (!h.loading && h.items.length < h.total) loadHistory(false);
+    }
+  };
+}
+
+function renderHistory() {
+  const h = S.history;
+  const rowsHtml = h.items.length
+    ? historyRowsHtml(h.items) +
+      (h.items.length < h.total
+        ? `<button class="hist-more" data-action="history-more">加载更多（${h.items.length} / ${h.total}）</button>`
+        : '')
+    : h.loading
+      ? `<div class="modal-empty">正在读取历史…</div>`
+      : `<div class="modal-empty">${h.query ? '没有匹配的历史记录。' : '还没有访问记录。<br/>打开网页后，浏览痕迹会按天归到这里。'}</div>`;
+
+  const body = $('#hist-body');
+  const shell = $('.hist-modal');
+  if (shell && body) {
+    body.innerHTML = rowsHtml;
+    const cnt = $('.hist-count');
+    if (cnt) cnt.textContent = `共 ${h.total} 条`;
+    bindHistoryScroll(body);
+    return;
+  }
+
+  overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+    <div class="modal hist-modal">
+      <div class="modal-head">
+        <span style="color:var(--pine);display:grid;place-items:center">${ICONS.clock}</span>
+        <h2>历史记录</h2>
+        <span class="sub hist-count">共 ${h.total} 条</span>
+        <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
+      </div>
+      <div class="hist-search">
+        ${ICONS.search}
+        <input id="hist-input" type="text" placeholder="搜索标题或网址" value="${esc(h.query)}" spellcheck="false" autocomplete="off" />
+        <button class="btn" data-action="history-clear">清空全部</button>
+      </div>
+      <div class="modal-body hist-body" id="hist-body">${rowsHtml}</div>
+    </div>`;
+  const inp = $('#hist-input');
+  if (inp && document.activeElement !== inp) {
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  }
+  const bd = $('#hist-body');
+  if (bd) bindHistoryScroll(bd);
+}
+
+async function deleteHistory(id) {
+  try {
+    await invoke('history_delete', { ids: [id] });
+  } catch (e) {
+    toast('error', '删除失败', String(e && e.message ? e.message : e));
+    return;
+  }
+  S.history.items = S.history.items.filter((x) => x.id !== id);
+  S.history.total = Math.max(0, S.history.total - 1);
+  renderHistory();
 }
 
 /* --- confirm --- */
@@ -1993,6 +2189,42 @@ async function handleAction(action, el, e) {
     case 'open-downloads':
       openOverlay('downloads');
       break;
+    case 'open-history':
+      openHistory();
+      break;
+    case 'toggle-recent':
+      S.recentOpen = !S.recentOpen;
+      renderSidebar();
+      break;
+    case 'restore-closed':
+      await closeOverlayThen(() => invoke('restore_closed', { id: Number(id) }));
+      break;
+    case 'history-open':
+      await closeOverlayThen(() =>
+        invoke('open_url', { url: el.dataset.url, opts: { forceNew: true } })
+      );
+      break;
+    case 'history-del':
+      e.stopPropagation();
+      deleteHistory(Number(id));
+      break;
+    case 'history-more':
+      loadHistory(false);
+      break;
+    case 'history-clear':
+      confirmAction(
+        '清空历史记录',
+        '全部访问记录将被永久删除，此操作不可撤销。不影响已保留的标签与收藏。',
+        '清空',
+        true,
+        async () => {
+          await invoke('history_clear');
+          S.history.items = [];
+          S.history.total = 0;
+          toast('success', '历史已清空', '');
+        }
+      );
+      break;
     case 'open-palette':
       openPalette();
       break;
@@ -2127,6 +2359,14 @@ document.addEventListener('focusout', (e) => {
 
 document.addEventListener('input', (e) => {
   if (e.target.id === 'wl-input') S.wlDraft = e.target.value;
+  else if (e.target.id === 'hist-input') {
+    const v = e.target.value;
+    clearTimeout(histSearchTimer);
+    histSearchTimer = setTimeout(() => {
+      S.history.query = v;
+      loadHistory(true);
+    }, 160);
+  }
 });
 
 document.addEventListener('change', (e) => {
@@ -2135,6 +2375,7 @@ document.addEventListener('change', (e) => {
   else if (t.id === 'set-cold') updateSettings({ coldMin: +t.value });
   else if (t.id === 'set-cache') updateSettings({ cacheQuotaMb: +t.value });
   else if (t.id === 'set-engine') updateSettings({ searchEngine: t.value });
+  else if (t.id === 'set-history-days') updateSettings({ historyDays: +t.value });
 });
 
 document.addEventListener('keydown', (e) => {
@@ -2233,6 +2474,7 @@ document.addEventListener('keydown', (e) => {
         palette: () => openPalette(),
         find: () => openFind(),
         downloads: () => openOverlay('downloads'),
+        history: () => (S.overlay === 'history' ? closeOverlay() : openHistory()),
         toggle_sidebar: () => toggleSidebar(),
         reload: () => (active ? runCmd('reload', { id: active.id }) : null),
         back: () => (active ? runCmd('go_back', { id: active.id }) : null),
@@ -2365,6 +2607,9 @@ async function handleUiCommand(cmd) {
   } else if (cmd === 'downloads') {
     if (S.overlay === 'downloads') await closeOverlay();
     else openOverlay('downloads');
+  } else if (cmd === 'history') {
+    if (S.overlay === 'history') await closeOverlay();
+    else openHistory();
   }
 }
 

@@ -296,6 +296,24 @@ pub fn spawn_gc(app: AppHandle) {
 }
 
 fn gc_tick(app: &AppHandle) {
+    // 0) history retention sweep (throttled; keeps the table bounded)
+    let prune_days = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let now = now_ms();
+        if now - core.last_history_prune > 6 * 3600 * 1000 {
+            core.last_history_prune = now;
+            Some(load_settings(&core.db).history_days)
+        } else {
+            None
+        }
+    };
+    if let Some(days) = prune_days {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        prune_history(&core.db, days);
+    }
+
     // 1) refresh memory stats
     let mem = memory_stats();
 

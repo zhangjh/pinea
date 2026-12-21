@@ -93,6 +93,7 @@ fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) 
             35 => Some(Menu("print")),
             33 => Some(Menu("back")),
             30 => Some(Menu("forward")),
+            16 => Some(Menu("history")),
             18 => Some(TabIndex(0)),
             19 => Some(TabIndex(1)),
             20 => Some(TabIndex(2)),
@@ -198,6 +199,7 @@ mod tests {
         assert_eq!(map_key(46, true, false, false, true, "m"), Some(Shortcut::Menu("budget")));
         assert_eq!(map_key(11, true, false, false, false, "b"), Some(Shortcut::Menu("toggle_sidebar")));
         assert_eq!(map_key(38, true, false, false, false, "j"), Some(Shortcut::Menu("downloads")));
+        assert_eq!(map_key(16, true, false, false, false, "y"), Some(Shortcut::Menu("history")));
         assert_eq!(map_key(15, true, false, false, false, "r"), Some(Shortcut::Menu("reload")));
         assert_eq!(map_key(15, true, false, false, true, "r"), Some(Shortcut::Menu("hard_reload")));
         assert_eq!(map_key(35, true, false, false, false, "p"), Some(Shortcut::Menu("print")));
