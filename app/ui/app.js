@@ -644,7 +644,7 @@ function renderStartPage() {
     [`缩放`, `${MOD()} + − 0`],
     [`全屏`, `⇧${MOD()} F`],
     [`打印`, `${MOD()} P`],
-    [`开发者工具`, `${ALT()}${MOD()} I`],
+    [`开发者工具`, `${ALT()} ${MOD()} I`],
   ]
     .map(([label, k]) => `<div class="sp-shortcut"><span>${label}</span><kbd>${k}</kbd></div>`)
     .join('');
@@ -685,8 +685,8 @@ const COMMANDS = [
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
   { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
   { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
-  { id: 'devtools', title: '开发者工具', sub: '检查元素、查看控制台与网络请求', kbd: () => `${ALT()}${MOD()}I`, icon: 'code', keywords: 'devtools inspect console jiancha kongzhitai shencha yuansu', run: async () => { await closeOverlay(); invoke('toggle_devtools').catch(() => {}); } },
-  { id: 'console', title: '开发者控制台', sub: '打开 Console 面板查看日志与报错', kbd: () => `${ALT()}${MOD()}J`, icon: 'code', keywords: 'console devtools kongzhitai rizhi', run: async () => { await closeOverlay(); invoke('open_console').catch(() => {}); } },
+  { id: 'devtools', title: '开发者工具', sub: '检查元素、查看控制台与网络请求', kbd: () => `${ALT()} ${MOD()} I`, icon: 'code', keywords: 'devtools inspect console jiancha kongzhitai shencha yuansu', run: async () => { await closeOverlay(); invoke('toggle_devtools').catch(() => {}); } },
+  { id: 'console', title: '开发者控制台', sub: '打开 Console 面板查看日志与报错', kbd: () => `${ALT()} ${MOD()} J`, icon: 'code', keywords: 'console devtools kongzhitai rizhi', run: async () => { await closeOverlay(); invoke('open_console').catch(() => {}); } },
   { id: 'sidebar', title: '收起 / 展开侧栏', sub: '收起后网页满宽，标签收进顶栏', kbd: () => `${MOD()}B`, icon: 'sidebar', keywords: 'sidebar celan shouqi', run: async () => { await closeOverlay(); toggleSidebar(); } },
   { id: 'tabs', title: '切换标签页', sub: '从列表选择要切换的标签', icon: 'doc', keywords: 'tabs qiehuan biaoqianye', run: async () => { await closeOverlay(); openOverlay('tabs'); } },
   { id: 'pin', title: '固定 / 取消固定当前标签', sub: '固定标签永不自动回收', icon: 'pin', keywords: 'pin guding', run: async () => { const a = activeNode(); await closeOverlay(); if (a) runCmd('toggle_pin', { id: a.id }); } },
@@ -726,13 +726,28 @@ async function toggleSidebar() {
 }
 
 async function newTabFromShell() {
+  // A new tab means "back to the start page". Do not auto-focus the address
+  // bar: that opens the omnibox overlay and hides the start page the user
+  // expects to see. The Rust side already returns focus to the shell webview.
   if (S.overlay) {
-    const snap = await closeOverlayThen(() => invoke('new_tab'));
-    if (snap) focusOmni(true);
+    await closeOverlayThen(() => invoke('new_tab'));
     return;
   }
-  const snap = await runCmd('new_tab');
-  if (snap) focusOmni(true);
+  await runCmd('new_tab');
+}
+
+/** Zoom the active tab, or the shell/start page when no tab is open. */
+async function applyZoom(delta) {
+  const a = activeNode();
+  if (a) {
+    await runCmd('zoom_step', { id: a.id, delta });
+    return;
+  }
+  try {
+    await invoke('zoom_shell', { delta });
+  } catch (e) {
+    toast('error', '缩放失败', String(e && e.message ? e.message : e));
+  }
 }
 
 function tabPickerSections(s) {
@@ -1992,11 +2007,9 @@ async function handleAction(action, el, e) {
       if (a) runCmd('toggle_retained', { id: a.id });
       break;
     }
-    case 'zoom-reset': {
-      const a = activeNode();
-      if (a) runCmd('zoom_step', { id: a.id, delta: 0 });
+    case 'zoom-reset':
+      applyZoom(0);
       break;
-    }
     case 'cold-tab':
       runCmd('cold_tab', { id });
       break;
@@ -2226,9 +2239,9 @@ document.addEventListener('keydown', (e) => {
         forward: () => (active ? runCmd('go_forward', { id: active.id }) : null),
         next_tab: () => cycleTab(1),
         prev_tab: () => cycleTab(-1),
-        zoom_in: () => (active ? runCmd('zoom_step', { id: active.id, delta: 0.1 }) : null),
-        zoom_out: () => (active ? runCmd('zoom_step', { id: active.id, delta: -0.1 }) : null),
-        zoom_reset: () => (active ? runCmd('zoom_step', { id: active.id, delta: 0 }) : null),
+        zoom_in: () => applyZoom(0.1),
+        zoom_out: () => applyZoom(-0.1),
+        zoom_reset: () => applyZoom(0),
       };
       if (local[act]) local[act]();
       else invoke('menu_action', { id: act });
@@ -2279,13 +2292,13 @@ document.addEventListener('keydown', (e) => {
     if (active) runCmd('go_forward', { id: active.id });
   } else if (mod && (e.key === '=' || e.key === '+')) {
     e.preventDefault();
-    if (active) runCmd('zoom_step', { id: active.id, delta: 0.1 });
+    applyZoom(0.1);
   } else if (mod && e.key === '-') {
     e.preventDefault();
-    if (active) runCmd('zoom_step', { id: active.id, delta: -0.1 });
+    applyZoom(-0.1);
   } else if (mod && e.key === '0') {
     e.preventDefault();
-    if (active) runCmd('zoom_step', { id: active.id, delta: 0 });
+    applyZoom(0);
   }
 });
 

@@ -6,6 +6,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::webview::{
@@ -35,6 +36,9 @@ pub struct Runtime {
     pub nav_streak: u32,
     pub nav_streak_at: i64,
     pub load_started_at: i64,
+    /// Per-webview bridge key token (also embedded in KEYS_JS). Kept here so
+    /// the debug E2E driver can replay the real `qizhi-bridge://key` path.
+    pub key_token: Option<String>,
 }
 
 /// Sites often sniff for an embedded WebView and serve degraded pages or
@@ -79,6 +83,7 @@ impl Runtime {
             nav_streak: 0,
             nav_streak_at: 0,
             load_started_at: 0,
+            key_token: None,
         }
     }
 }
@@ -541,6 +546,13 @@ fn create_webview(
     window
         .add_child(builder, pos, size)
         .map_err(|e| e.to_string())?;
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        if let Some(rt) = core.tabs.get_mut(id) {
+            rt.key_token = Some(key_token);
+        }
+    }
     if let Some(wv) = window.get_webview(label) {
         let _ = wv.set_zoom(zoom);
     }
@@ -759,7 +771,7 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
 }
 
 fn on_load_finished(app: &AppHandle, id: &str) {
-    {
+    let (label, zoom) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         if let Some(rt) = core.tabs.get_mut(id) {
@@ -769,6 +781,27 @@ fn on_load_finished(app: &AppHandle, id: &str) {
         let _ = core
             .db
             .execute("UPDATE nodes SET accessed_at = ?1 WHERE id = ?2", params![now_ms(), id]);
+        let label = core.tabs.get(id).and_then(|r| r.label.clone());
+        let zoom = get_node(&core.db, id).map(|n| n.zoom).unwrap_or(1.0);
+        (label, zoom)
+    };
+    // Re-apply the persisted zoom whenever a main-frame load completes, so a
+    // committed navigation (reload / new page) always renders at the tab's
+    // stored zoom even if the engine dropped it during the transition. The
+    // tiny nudge covers engines that no-op an identical factor while the
+    // renderer still paints the old zoom (WebView2Feedback#1022). On macOS
+    // this is an idempotent WKWebView pageZoom re-set (macOS 11+; older
+    // systems ignore the error as elsewhere). Note: loads cancelled at
+    // NavigationStarting (the qizhi-bridge key path) do NOT reach this hook
+    // on WebView2 — zoom_internal handles that case with a delayed re-apply.
+    if let Some(label) = label {
+        if let Some(window) = app.get_window("main") {
+            if let Some(wv) = window.get_webview(&label) {
+                let nudge = if zoom >= 2.5 { zoom - 0.001 } else { zoom + 0.001 };
+                let _ = wv.set_zoom(nudge);
+                let _ = wv.set_zoom(zoom);
+            }
+        }
     }
     emit_state(app);
 }
@@ -1480,8 +1513,69 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
             }
         }
     }
+    // WebView2 (Windows page-shortcut path): page-focused zoom keys are
+    // forwarded as `qizhi-bridge://key` navigations that on_navigation cancels.
+    // When the cancellation completes, WebView2 resets the current document's
+    // zoom to 1.0 (WebView2Feedback#2349), swallowing the set_zoom above, and
+    // no NavigationCompleted fires for a load cancelled at NavigationStarting,
+    // so there is no completion event to hook. Re-apply the persisted zoom
+    // after the cancellation has settled. The tiny nudge covers the variant
+    // where the controller already reports the target factor and setting an
+    // identical factor would be a no-op. macOS applies zoom through the NSEvent
+    // monitor without any navigation and does not need this re-application.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let a = app.clone();
+        let tab_id = id.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let a2 = a.clone();
+            let _ = a.run_on_main_thread(move || {
+                let (label, zoom) = {
+                    let st = a2.state::<AppState>();
+                    let core = st.0.lock().unwrap();
+                    let label = core.tabs.get(&tab_id).and_then(|r| r.label.clone());
+                    let zoom = get_node(&core.db, &tab_id).map(|n| n.zoom).unwrap_or(1.0);
+                    (label, zoom)
+                };
+                if let Some(label) = label {
+                    if let Some(window) = a2.get_window("main") {
+                        if let Some(wv) = window.get_webview(&label) {
+                            let nudge = if zoom >= 2.5 { zoom - 0.001 } else { zoom + 0.001 };
+                            let _ = wv.set_zoom(nudge);
+                            let _ = wv.set_zoom(zoom);
+                        }
+                    }
+                }
+            });
+        });
+    }
     emit_state(app);
     Ok(zoom)
+}
+
+/// Shell webview zoom (start page + custom UI), stored in hundredths so the
+/// 0.1-step shortcuts stay stable across repeated presses.
+static SHELL_ZOOM: AtomicU64 = AtomicU64::new(100);
+
+/// Zoom the shell UI when there is no active tab. Without this, the zoom
+/// shortcuts advertised on the start page are a no-op there.
+pub fn zoom_shell_internal(app: &AppHandle, delta: f64) -> Result<f64, String> {
+    let cur = SHELL_ZOOM.load(Ordering::Relaxed) as f64 / 100.0;
+    let raw = if delta == 0.0 { 1.0 } else { cur + delta };
+    let target = ((raw * 100.0).round() / 100.0).clamp(0.5, 2.5);
+    SHELL_ZOOM.store((target * 100.0).round() as u64, Ordering::Relaxed);
+    if let Some(window) = app.get_window("main") {
+        if let Some(wv) = window.get_webview("main") {
+            let _ = wv.set_zoom(target);
+        }
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+pub async fn zoom_shell(app: AppHandle, delta: f64) -> Result<f64, String> {
+    zoom_shell_internal(&app, delta)
 }
 
 fn restore_archived_locked(core: &Core, id: &str) -> Result<(), String> {
@@ -1524,13 +1618,17 @@ pub fn open_archived_internal(app: &AppHandle, id: &str) -> Result<Snapshot, Str
 // ---------------------------------------------------------------------------
 
 pub fn set_overlay_internal(app: &AppHandle, open: bool) {
-    let (label, sidebar_w) = {
+    let (label, zoom, sidebar_w) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         core.overlay = open;
         let id = core.active_id();
-        let label = id.and_then(|i| core.tabs.get(&i).and_then(|r| r.label.clone()));
-        (label, core.sidebar_w)
+        let label = id.as_ref().and_then(|i| core.tabs.get(i).and_then(|r| r.label.clone()));
+        let zoom = id
+            .as_ref()
+            .and_then(|i| get_node(&core.db, i).map(|n| n.zoom))
+            .unwrap_or(1.0);
+        (label, zoom, core.sidebar_w)
     };
     let Some(window) = app.get_window("main") else {
         return;
@@ -1543,6 +1641,9 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
                 let (pos, size) = bounds_for(&window, sidebar_w);
                 let _ = wv.set_position(pos);
                 let _ = wv.set_size(size);
+                // Re-apply zoom when the webview becomes visible again: a zoom
+                // set while hidden may not have been painted.
+                let _ = wv.set_zoom(zoom);
                 let _ = wv.show();
                 let _ = wv.set_focus();
             }
@@ -1551,12 +1652,16 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
 }
 
 pub fn apply_layout(app: &AppHandle) {
-    let (label, overlay, sidebar_w, was_fs) = {
+    let (label, zoom, overlay, sidebar_w, was_fs) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
         let id = core.active_id();
-        let label = id.and_then(|i| core.tabs.get(&i).and_then(|r| r.label.clone()));
-        (label, core.overlay, core.sidebar_w, core.fullscreen)
+        let label = id.as_ref().and_then(|i| core.tabs.get(i).and_then(|r| r.label.clone()));
+        let zoom = id
+            .as_ref()
+            .and_then(|i| get_node(&core.db, i).map(|n| n.zoom))
+            .unwrap_or(1.0);
+        (label, zoom, core.overlay, core.sidebar_w, core.fullscreen)
     };
     let Some(window) = app.get_window("main") else {
         return;
@@ -1575,6 +1680,8 @@ pub fn apply_layout(app: &AppHandle) {
             let (pos, size) = bounds_for(&window, sidebar_w);
             let _ = wv.set_position(pos);
             let _ = wv.set_size(size);
+            // Bounds changes must keep the tab's persisted zoom in sync.
+            let _ = wv.set_zoom(zoom);
             if overlay {
                 let _ = wv.hide();
             }

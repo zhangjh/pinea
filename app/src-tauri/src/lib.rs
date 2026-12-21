@@ -11,7 +11,7 @@ mod shortcuts;
 use browser::{
     activate_tab_internal, close_tab_internal, emit_state, go_back_internal, go_forward_internal,
     new_tab_internal, reload_hard_internal, reload_internal, restore_session, set_sidebar_internal,
-    zoom_internal,
+    zoom_internal, zoom_shell_internal,
     AppState, Core,
 };
 use rusqlite::params;
@@ -360,18 +360,22 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
             }
         }
         "zoom_in" | "zoom_out" | "zoom_reset" => {
+            let delta = match id {
+                "zoom_in" => 0.1,
+                "zoom_out" => -0.1,
+                _ => 0.0,
+            };
             if let Some(a) = active_id(app) {
                 let cur = {
                     let st = app.state::<AppState>();
                     let core = st.0.lock().unwrap();
                     db::get_node(&core.db, &a).map(|n| n.zoom).unwrap_or(1.0)
                 };
-                let target = match id {
-                    "zoom_in" => cur + 0.1,
-                    "zoom_out" => cur - 0.1,
-                    _ => 1.0,
-                };
+                let target = if delta == 0.0 { 1.0 } else { cur + delta };
                 let _ = zoom_internal(app, &a, target);
+            } else {
+                // No tab open: the visible surface is the shell/start page.
+                let _ = zoom_shell_internal(app, delta);
             }
         }
         "next_tab" => cycle_tab(app, 1),
@@ -445,6 +449,7 @@ pub fn run() {
             browser::toggle_devtools,
             browser::open_console,
             browser::zoom_step,
+            browser::zoom_shell,
             browser::toggle_pin,
             browser::toggle_retained,
             browser::create_group,

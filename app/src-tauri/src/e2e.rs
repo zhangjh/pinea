@@ -116,6 +116,36 @@ pub fn maybe_spawn(app: AppHandle) {
                 "menu" => {
                     crate::handle_menu(&app, rest.trim());
                 }
+                "pagekey" => {
+                    // Replay the real page-side shortcut path: navigate the
+                    // active tab to qizhi-bridge://key with its own token, so
+                    // the action goes through on_navigation -> handle_key_bridge
+                    // -> run_on_main_thread(handle_menu) exactly like KEYS_JS.
+                    let active = browser::snapshot_now(&app).active_tab;
+                    if let Some(id) = active {
+                        let (label, token) = {
+                            let st = app.state::<crate::browser::AppState>();
+                            let core = st.0.lock().unwrap();
+                            let rt = core.tabs.get(&id);
+                            (
+                                rt.and_then(|r| r.label.clone()),
+                                rt.and_then(|r| r.key_token.clone()),
+                            )
+                        };
+                        if let (Some(label), Some(token), Some(w)) =
+                            (label, token, app.get_window("main"))
+                        {
+                            if let Some(wv) = w.get_webview(&label) {
+                                let js = format!(
+                                    "window.location.href='qizhi-bridge://key?d='+encodeURIComponent(JSON.stringify({{id:'{}',t:'{}'}}))",
+                                    rest.trim(),
+                                    token
+                                );
+                                let _ = wv.eval(&js);
+                            }
+                        }
+                    }
+                }
                 "ctxdump" => {
                     let st = app.state::<crate::browser::AppState>();
                     let core = st.0.lock().unwrap();

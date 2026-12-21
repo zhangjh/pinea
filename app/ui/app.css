@@ -924,7 +924,9 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .sp-search .ico svg { width: 19px; height: 19px; }
 .sp-search .ph { flex: 1; text-align: left; }
 .sp-search .keys { display: flex; gap: 4px; }
-.sp-cards { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; margin-top: 26px; }
+/* The shortcut card holds two columns of label + kbd pairs; give it the
+   wider share so labels such as "资源与预算" stay on one line. */
+.sp-cards { display: grid; grid-template-columns: 1fr 1.15fr; gap: 14px; margin-top: 26px; }
 .sp-card {
   background: rgba(255, 255, 255, 0.72);
   border: 1px solid var(--line);
@@ -957,8 +959,9 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .sp-row .badge.live { background: var(--pine-soft); color: var(--pine); }
 .sp-row .badge.warm { background: var(--amber-soft); color: var(--amber); }
 .sp-empty { font-size: 12px; color: var(--faint); padding: 6px 6px 10px; line-height: 1.6; }
-.sp-shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; padding: 0 4px 6px; }
-.sp-shortcut { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-2); height: 28px; }
+.sp-shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; padding: 0 4px 6px; }
+.sp-shortcut { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--ink-2); height: 28px; }
+.sp-shortcut > span:first-child { white-space: nowrap; }
 .sp-tips { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 11.5px; color: var(--faint); padding: 0 4px; }
 .sp-tips b { color: var(--muted); font-weight: 600; }
 .sp-art { position: absolute; right: -30px; bottom: -20px; width: 420px; height: 420px; opacity: 0.55; pointer-events: none; z-index: 1; }
