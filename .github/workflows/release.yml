@@ -141,4 +141,4 @@ jobs:
       - name: 取消草稿
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${{ needs.prepare.outputs.tag }}" --draft=false --latest
+        run: gh release edit "${{ needs.prepare.outputs.tag }}" --draft=false --latest --repo "${{ github.repository }}"
