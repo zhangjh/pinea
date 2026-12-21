@@ -84,7 +84,11 @@ pub struct MemStats {
     pub total_mb: f64,
     pub self_mb: f64,
     pub engine_mb: f64,
+    pub app_mb: f64,
+    pub tab_mb: f64,
     pub child_count: usize,
+    pub app_proc_count: usize,
+    pub tab_proc_count: usize,
     pub cpu_percent: f64,
 }
 
@@ -105,7 +109,11 @@ pub struct BudgetView {
     pub total_mb: f64,
     pub self_mb: f64,
     pub engine_mb: f64,
+    pub app_mb: f64,
+    pub tab_mb: f64,
     pub child_count: usize,
+    pub app_proc_count: usize,
+    pub tab_proc_count: usize,
     pub cpu_percent: f64,
     pub memory_budget_mb: f64,
     pub loaded: usize,

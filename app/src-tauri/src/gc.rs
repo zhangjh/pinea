@@ -3,7 +3,7 @@ use crate::db::*;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter, Manager};
 
 const ENGINE_NAMES: [&str; 5] = [
@@ -16,6 +16,18 @@ const ENGINE_NAMES: [&str; 5] = [
 
 fn is_engine_name(name: &str) -> bool {
     ENGINE_NAMES.iter().any(|n| name.contains(n))
+}
+
+/// Renderer processes back individual webviews: one for the shell UI and one
+/// per loaded tab (plus any cross-site subframes).
+fn is_renderer_process(p: &sysinfo::Process) -> bool {
+    let name = p.name().to_string_lossy();
+    if name.contains("WebContent") || name.contains("WebKitWebProcess") {
+        return true;
+    }
+    p.cmd()
+        .iter()
+        .any(|a| a.to_string_lossy() == "--type=renderer")
 }
 
 fn baseline() -> &'static Mutex<HashSet<Pid>> {
@@ -45,7 +57,17 @@ pub fn capture_baseline() {
 
 pub fn memory_stats() -> MemStats {
     let mut sys = sys_mutex().lock().unwrap();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    // `refresh_processes` does not request cmd line; renderer detection needs it.
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .with_memory()
+            .with_cpu()
+            .with_disk_usage()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet),
+    );
     let me = Pid::from_u32(std::process::id());
     let mut picked: HashSet<Pid> = HashSet::new();
     // 1) parent-chain BFS (Windows WebView2, Linux WebKitGTK)
@@ -60,19 +82,27 @@ pub fn memory_stats() -> MemStats {
             }
         }
     }
-    // 2) baseline diff for XPC / detached engine processes
-    let base = baseline().lock().unwrap();
-    for (pid, p) in sys.processes() {
-        if picked.contains(pid) || base.contains(pid) {
-            continue;
-        }
-        if p.thread_kind().is_none() && is_engine_name(&p.name().to_string_lossy()) {
-            picked.insert(*pid);
+    // 2) baseline diff for XPC / detached engine processes (macOS only):
+    //    XPC services are reparented to launchd. On Windows/Linux every engine
+    //    process is a descendant of the app, and a name-based diff would also
+    //    sweep in other apps' WebView2/WebKit processes started after Qizhi.
+    #[cfg(target_os = "macos")]
+    {
+        let base = baseline().lock().unwrap();
+        for (pid, p) in sys.processes() {
+            if picked.contains(pid) || base.contains(pid) {
+                continue;
+            }
+            if p.thread_kind().is_none() && is_engine_name(&p.name().to_string_lossy()) {
+                picked.insert(*pid);
+            }
         }
     }
     let mut total: u64 = 0;
     let mut self_bytes: u64 = 0;
     let mut cpu = 0.0f32;
+    // (pid, start_time_secs, memory)
+    let mut renderers: Vec<(Pid, u64, u64)> = Vec::new();
     for pid in &picked {
         if let Some(p) = sys.process(*pid) {
             total += p.memory();
@@ -80,14 +110,37 @@ pub fn memory_stats() -> MemStats {
             if *pid == me {
                 self_bytes = p.memory();
             }
+            if is_renderer_process(p) {
+                renderers.push((*pid, p.start_time(), p.memory()));
+            }
         }
     }
+    // The oldest renderer backs the shell UI (created at window startup); any
+    // newer renderers belong to user-loaded tabs.
+    let ui_renderer = renderers
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (pid, start, _))| (*start, pid.as_u32()))
+        .map(|(i, _)| i);
+    let mut tab_proc_count = 0usize;
+    let mut tab_bytes = 0u64;
+    for (i, (_, _, mem)) in renderers.iter().enumerate() {
+        if Some(i) != ui_renderer {
+            tab_proc_count += 1;
+            tab_bytes += *mem;
+        }
+    }
+    let app_proc_count = picked.len().saturating_sub(tab_proc_count);
     let mb = |b: u64| b as f64 / 1024.0 / 1024.0;
     MemStats {
         total_mb: mb(total),
         self_mb: mb(self_bytes),
         engine_mb: mb(total.saturating_sub(self_bytes)),
+        app_mb: mb(total.saturating_sub(tab_bytes)),
+        tab_mb: mb(tab_bytes),
         child_count: picked.len().saturating_sub(1),
+        app_proc_count,
+        tab_proc_count,
         cpu_percent: cpu as f64,
     }
 }
@@ -194,7 +247,11 @@ pub fn build_budget(core: &Core) -> BudgetView {
         total_mb: core.mem.total_mb,
         self_mb: core.mem.self_mb,
         engine_mb: core.mem.engine_mb,
+        app_mb: core.mem.app_mb,
+        tab_mb: core.mem.tab_mb,
         child_count: core.mem.child_count,
+        app_proc_count: core.mem.app_proc_count,
+        tab_proc_count: core.mem.tab_proc_count,
         cpu_percent: core.mem.cpu_percent,
         memory_budget_mb,
         loaded: live + warm,

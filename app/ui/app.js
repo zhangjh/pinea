@@ -1370,7 +1370,17 @@ function memCardHtml(b) {
   return `<div class="b-card-title">内存占用 <span class="extra">软预算 ${Math.round(b.memory_budget_mb)} MB</span></div>
     <div class="b-hero"><span class="b-big">${Math.round(b.total_mb)}</span><span class="b-unit">MB</span></div>
     <div class="b-bar ${pct > 90 ? 'warn' : ''}"><i style="width:${pct}%"></i></div>
-    <div class="b-breakdown">外壳 <b>${b.self_mb.toFixed(0)} MB</b> · 引擎 <b>${b.engine_mb.toFixed(0)} MB</b>（${b.child_count} 个进程）· CPU <b>${b.cpu_percent.toFixed(1)}%</b></div>
+    <div class="b-split">
+      <div class="b-split-row" title="应用自身常驻占用：外壳 + 引擎基础进程（主进程、GPU、网络、存储、崩溃上报等）+ 界面渲染">
+        <span class="b-split-label">应用自身</span>
+        <span class="b-split-val"><b>${b.app_mb.toFixed(0)} MB</b> · ${b.app_proc_count} 个进程</span>
+      </div>
+      <div class="b-split-row" title="用户浏览占用：每个已加载标签（及跨站子框架）的渲染进程；当前已加载 ${b.loaded} 个标签">
+        <span class="b-split-label">标签页占用</span>
+        <span class="b-split-val"><b>${b.tab_mb.toFixed(0)} MB</b> · ${b.tab_proc_count} 个渲染进程</span>
+      </div>
+    </div>
+    <div class="b-breakdown">CPU <b>${b.cpu_percent.toFixed(1)}%</b> · 合计 <b>${b.app_proc_count + b.tab_proc_count}</b> 个进程</div>
     <div class="b-note">${ICONS.info}<span>${
       b.reclaim_lag
         ? 'macOS 冷存后引擎进程池回收有滞后，内存不会立刻下降；面板按进程组实际占用呈现。'
