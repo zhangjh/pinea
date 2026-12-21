@@ -351,3 +351,31 @@ pub const BRIDGE_JS: &str = r##"
   }, true);
 })();
 "##;
+
+/// Page-side keyboard shortcut forwarder for Windows / Linux.
+///
+/// macOS intercepts keys in the native NSEvent monitor before any webview sees
+/// them; on Windows the WebView2 input pipeline never lets menu accelerators
+/// fire, so page webviews match the shared table (same file the shell UI loads)
+/// in the capture phase and forward the action id to Rust over the bridge.
+#[cfg(not(target_os = "macos"))]
+pub const KEYS_JS: &str = concat!(
+    include_str!("../../ui/shortcuts.js"),
+    r#"
+(() => {
+  if (window.__qzKeys) return;
+  window.__qzKeys = true;
+  window.addEventListener('keydown', (e) => {
+    try {
+      if (!e.isTrusted) return;
+      const act = window.__qzShortcutAction && window.__qzShortcutAction(e);
+      if (!act) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (act === 'close_tab' && e.repeat) return;
+      window.location.href = 'qizhi-bridge://key?d=' + encodeURIComponent(JSON.stringify({ id: act, t: '__QZ_KEY_TOKEN__' }));
+    } catch (err) {}
+  }, true);
+})();
+"#
+);

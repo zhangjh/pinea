@@ -15,7 +15,9 @@
         "center": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "dragDropEnabled": false
+        "dragDropEnabled": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --test-third-party-cookie-phaseout",
+        "browserAcceleratorKeys": false
       }
     ],
     "withGlobalTauri": true

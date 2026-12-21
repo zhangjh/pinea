@@ -211,18 +211,44 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   - macOS 无 WebKit 定位权限 API：外壳放行后经
     `qizhi-bridge://geo` 调 CoreLocation 取坐标回填页面；系统未
     授权/拒绝、不可用、超时分别映射为 geolocation code 1/2/3。
-  - 第三方 Cookie：WKWebView 默认 ITP 即拦截全部第三方 Cookie
-    （实测第三方 iframe 的 `document.cookie` 为空、同源带凭据
-    fetch 不带 Cookie；一阶 Cookie 正常）。不调用创建后会抛
-    异常的私有 `_setShouldRelaxThirdPartyCookieBlocking:`。
+  - 第三方 Cookie：
+    - macOS：WKWebView 默认 ITP 即拦截全部第三方 Cookie（实测第三方
+      iframe 的 `document.cookie` 为空、同源带凭据 fetch 不带 Cookie；
+      一阶 Cookie 正常），不调用创建后会抛异常的私有
+      `_setShouldRelaxThirdPartyCookieBlocking:`。
+    - Windows：WebView2 的跟踪防护只过滤已知跟踪器，不拦全部第三方
+      Cookie；主窗口与子 webview 统一追加 Chromium 参数
+      `--test-third-party-cookie-phaseout`（同时保留 wry 默认的
+      `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`）。
+      2026-12-21 实机验证：跨站 iframe 内 `document.cookie` 为空、一阶
+      Cookie 正常；若未来 Chromium 移除该测试开关会静默退化，不阻塞浏览。
   - 标签 URL、历史与授权清除只在主框架提交
     （`on_page_load` Started 的 `payload.url()`）更新：
     WKWebView 的导航策略回调会被 iframe 触发，写在
     `on_navigation` 会把 iframe URL 写进标签并误清授权。
   - 系统依赖：`app/src-tauri/Info.plist` 声明摄像头/麦克风/定位
-    三项 UsageDescription（打包后的应用包需带同一份）。Windows
-    侧的原生权限回调/Cookie 策略尚未实机验证，随 Windows 回归。
-- **下载**：固定目录 + 完成通知，不自动打开；危险文件拦截。
+    三项 UsageDescription（打包后的应用包需带同一份）。
+  - Windows：定位在用户同意后直接调用 WebView2 原生
+    `navigator.geolocation`（依赖系统定位服务；权限仍由外壳按 origin
+    询问并记录），2026-12-21 在 Windows 实机验证弹窗与取点通过；
+    摄像头/麦克风走同一条 `PermissionRequested` 授权链路。
+- **下载**：固定目录 + 完成通知，不自动打开。高风险类型只做提示、
+  不拦截（把判断权留给用户）：
+  - 高度提示（toast + 下载面板标记）：最后一级扩展名为可执行/安装包/
+    脚本（exe、msi、bat、cmd、ps1、vbs、js、jar、dmg、pkg、sh 等），
+    双扩展名伪装（如 `invoice.pdf.exe`）合并提示；
+  - 轻提示（仅下载面板标记）：启用宏的 Office 文档（docm/xlsm/pptm）、
+    明文 HTTP 下载。
+  - 判定只依据文件名与 URL，不检查文件内容。
+- **快捷键**：一套 action id 同时供菜单与键盘使用，全部汇入
+  `handle_menu`。macOS 走 `shortcuts.rs` 的 NSEvent 本地监听（在
+  webview 之前截获）；Windows/Linux 下 WebView2 获得焦点时菜单加速键
+  不进消息循环，故主窗口设 `browserAcceleratorKeys=false`，改由共享表
+  `ui/shortcuts.js` 在捕获阶段匹配：外壳 UI 直接执行本地动作，子
+  webview 则经 `qizhi-bridge://key` 转发（每个 webview 注入独立的
+  token，页面脚本无法伪造），只认 `isTrusted` 的真实按键。
+  2026-12-21 Windows 实机验证：F11/Ctrl+Shift+F 全屏、Ctrl+F 查找、
+  Ctrl+B 侧栏、Ctrl+T 新建、Ctrl+D 收藏均触发。
 - **外部衔接**：外部协议链接（mailto、会议软件唤起）逐个确认；
   是否设为系统默认浏览器由用户决定。
 - 开发者工具：WebView 自带，留开关（release 版需开 feature）。

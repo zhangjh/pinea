@@ -77,6 +77,9 @@ pub struct DownloadView {
     pub path: String,
     pub state: String,
     pub created_at: i64,
+    /// "", "caution" or "high" — advisory only, downloads are never blocked.
+    pub risk: String,
+    pub risk_reason: String,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]

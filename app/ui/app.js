@@ -1502,11 +1502,15 @@ function renderDownloads() {
         .map((d) => {
           const ico = d.state === 'done' ? ICONS.check : d.state === 'failed' ? ICONS.alert : ICONS.download;
           const label = d.state === 'done' ? '已完成' : d.state === 'failed' ? '失败' : '下载中';
+          const risk = d.risk
+            ? `<div class="dl-risk ${d.risk}">${ICONS.alert}<span>${esc(d.risk_reason || '打开前请确认来源')}</span></div>`
+            : '';
           return `<div class="dl-row">
             <span class="dl-ico ${d.state}">${ico}</span>
             <div class="dl-main">
               <div class="dl-name">${esc(d.filename)}</div>
               <div class="dl-sub">${esc(d.path)}</div>
+              ${risk}
             </div>
             <span class="dl-state ${d.state}">${label}</span>
           </div>`;
@@ -1860,7 +1864,7 @@ function renderToasts() {
     box.innerHTML = S.toasts
       .map(
         (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
-        <span class="toast-ico">${t.kind === 'success' ? ICONS.check : t.kind === 'error' ? ICONS.alert : ICONS.info}</span>
+        <span class="toast-ico">${t.kind === 'success' ? ICONS.check : t.kind === 'error' || t.kind === 'warn' ? ICONS.alert : ICONS.info}</span>
         <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div></div>
       </div>`
       )
@@ -1871,7 +1875,7 @@ function renderToasts() {
     const last = S.toasts[S.toasts.length - 1];
     if (last) {
       tt.className = `top-toast show ${last.kind}`;
-      tt.innerHTML = `<span class="toast-ico">${last.kind === 'success' ? ICONS.check : last.kind === 'error' ? ICONS.alert : ICONS.info}</span><span class="tt-title">${esc(last.title)}</span><span class="tt-text">${esc(last.text)}</span>`;
+      tt.innerHTML = `<span class="toast-ico">${last.kind === 'success' ? ICONS.check : last.kind === 'error' || last.kind === 'warn' ? ICONS.alert : ICONS.info}</span><span class="tt-title">${esc(last.title)}</span><span class="tt-text">${esc(last.text)}</span>`;
     } else {
       tt.className = 'top-toast';
       tt.innerHTML = '';
@@ -2200,6 +2204,37 @@ document.addEventListener('keydown', (e) => {
     }
   }
 
+  // Windows / Linux: WebView2 does not hand accelerator keys to the native
+  // menu loop while its webview has focus, so shortcuts are matched in JS and
+  // routed through the same action ids as the menu handler (see shortcuts.js).
+  if (!IS_MAC) {
+    const active = activeNode();
+    const act = window.__qzShortcutAction ? window.__qzShortcutAction(e) : null;
+    if (act) {
+      e.preventDefault();
+      if (act === 'close_tab' && e.repeat) return;
+      const local = {
+        new_tab: () => newTabFromShell(),
+        close_tab: () => (active ? closeTab(active.id) : null),
+        focus_address: () => focusOmni(false),
+        palette: () => openPalette(),
+        find: () => openFind(),
+        downloads: () => openOverlay('downloads'),
+        toggle_sidebar: () => toggleSidebar(),
+        reload: () => (active ? runCmd('reload', { id: active.id }) : null),
+        back: () => (active ? runCmd('go_back', { id: active.id }) : null),
+        forward: () => (active ? runCmd('go_forward', { id: active.id }) : null),
+        next_tab: () => cycleTab(1),
+        prev_tab: () => cycleTab(-1),
+        zoom_in: () => (active ? runCmd('zoom_step', { id: active.id, delta: 0.1 }) : null),
+        zoom_out: () => (active ? runCmd('zoom_step', { id: active.id, delta: -0.1 }) : null),
+        zoom_reset: () => (active ? runCmd('zoom_step', { id: active.id, delta: 0 }) : null),
+      };
+      if (local[act]) local[act]();
+      else invoke('menu_action', { id: act });
+      return;
+    }
+  }
   if (S.overlay) return; // overlay inputs handle their own keys
   if (t && t.closest && t.closest('input, textarea, select')) return;
 

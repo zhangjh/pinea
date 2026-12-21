@@ -328,13 +328,18 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             .unwrap();
         let rows = stmt
             .query_map([], |r| {
+                let filename: String = r.get(2)?;
+                let url: String = r.get(1)?;
+                let (risk, risk_reason) = download_risk(&filename, &url);
                 Ok(DownloadView {
                     id: r.get(0)?,
-                    url: r.get(1)?,
-                    filename: r.get(2)?,
+                    url,
+                    filename,
                     path: r.get(3)?,
                     state: r.get(4)?,
                     created_at: r.get(5)?,
+                    risk: risk.to_string(),
+                    risk_reason,
                 })
             })
             .unwrap();
@@ -368,8 +373,9 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
 /// - WKWebView disables `getUserMedia` unless `_mediaCaptureEnabled` is opted
 ///   in (`WebKit` then asks our `on_permission_request` handler, which only
 ///   grants what the user approved in the shell prompt).
-/// - Keep third-party cookies blocked: WKWebView's ITP default blocks them all,
-///   and we pin the private relax switch off before the webview is created.
+/// - Third-party cookies: WKWebView's ITP default already blocks them (the
+///   private relax switch is deliberately never called). Windows blocks them
+///   with `WIN_BROWSER_ARGS` on the webview builder.
 #[cfg(target_os = "macos")]
 fn make_mac_config(
     app: &AppHandle,
@@ -432,6 +438,10 @@ fn create_webview(
     let a_dl2 = app.clone();
     let id_dl2 = id.to_string();
     let a_perm = app.clone();
+    // Per-webview token so a page cannot forge `qizhi-bridge://key` navigations
+    // to drive browser commands; only the injected KEYS_JS closure knows it.
+    let key_token = fresh_key_token();
+    let key_tok = key_token.clone();
 
     let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed))
         .user_agent(default_user_agent())
@@ -439,15 +449,29 @@ fn create_webview(
         .initialization_script(PERM_JS)
         .initialization_script(BRIDGE_JS)
         .zoom_hotkeys_enabled(false)
+        // Windows: hand Ctrl+F/P/R/D and friends to the page's keydown handler
+        // (KEYS_JS -> bridge) instead of letting WebView2 consume them.
+        .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
-        .devtools(true)
+        .devtools(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.initialization_script(
+        crate::inject::KEYS_JS.replace("__QZ_KEY_TOKEN__", &key_token),
+    );
+    #[cfg(target_os = "windows")]
+    let builder = builder.additional_browser_args(WIN_BROWSER_ARGS);
+    let builder = builder
         .on_page_load(move |_wv, payload| match payload.event() {
             PageLoadEvent::Started => on_load_started(&a_pl, &id_pl, payload.url().as_str()),
             PageLoadEvent::Finished => on_load_finished(&a_pl, &id_pl),
         })
         .on_navigation(move |u| {
             if u.scheme() == "qizhi-bridge" {
-                handle_bridge(&a_nav, &id_nav, u);
+                if u.host_str() == Some("key") {
+                    handle_key_bridge(&a_nav, &key_tok, u);
+                } else {
+                    handle_bridge(&a_nav, &id_nav, u);
+                }
                 false
             } else {
                 true
@@ -523,6 +547,14 @@ fn create_webview(
     Ok(())
 }
 
+/// Chromium flags for Windows webviews. `--test-third-party-cookie-phaseout`
+/// blocks third-party cookies (WebView2's tracking prevention only filters
+/// known trackers); the disable-features list mirrors wry's default because
+/// `additional_browser_args` replaces it instead of appending.
+#[cfg(target_os = "windows")]
+const WIN_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --test-third-party-cookie-phaseout";
+
 #[derive(Deserialize, Default)]
 struct BridgeCtxMsg {
     #[serde(default)]
@@ -541,6 +573,36 @@ fn handle_bridge(app: &AppHandle, id: &str, u: &url::Url) {
         Some("geo") => perm::handle_geo_bridge(app, id, u),
         _ => {}
     }
+}
+
+fn fresh_key_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct BridgeKeyMsg {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    t: String,
+}
+
+/// `qizhi-bridge://key?d={"id","t"}` from the injected KEYS_JS listener.
+///
+/// The token is generated per webview and only embedded in the injected
+/// script's closure, so page script cannot forge bridge navigations.
+fn handle_key_bridge(app: &AppHandle, expect_token: &str, u: &url::Url) {
+    let raw = u
+        .query_pairs()
+        .find(|(k, _)| k == "d")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
+    let msg: BridgeKeyMsg = serde_json::from_str(&raw).unwrap_or_default();
+    if msg.t != expect_token || msg.id.is_empty() {
+        return;
+    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || crate::handle_menu(&a, &msg.id));
 }
 
 fn handle_ctx_bridge(app: &AppHandle, id: &str, u: &url::Url) {
@@ -1032,8 +1094,21 @@ pub fn new_tab_internal(app: &AppHandle) -> Result<Snapshot, String> {
             }
         }
     }
+    // The empty start page has no child webview; focus the shell so keyboard
+    // shortcuts (Ctrl+1..9, Ctrl+W, ...) and text input keep working.
+    focus_shell(app);
     emit_state(app);
     Ok(snapshot_now(app))
+}
+
+/// Put keyboard focus on the shell UI webview (used when no page webview is
+/// visible, e.g. the empty start page after Ctrl+T / closing the last tab).
+pub fn focus_shell(app: &AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        if let Some(wv) = window.get_webview("main") {
+            let _ = wv.set_focus();
+        }
+    }
 }
 
 pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<(), String> {
@@ -1121,7 +1196,10 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
     }
     match next_id {
         Some(nid) => activate_tab_internal(app, &nid)?,
-        None => emit_state(app),
+        None => {
+            focus_shell(app);
+            emit_state(app);
+        }
     }
     Ok(())
 }
@@ -1987,6 +2065,53 @@ fn unique_path(dir: &std::path::Path, filename: &str) -> PathBuf {
     dir.join(format!("{stem}-{}", now_ms()))
 }
 
+/// Advisory risk classification for a download. It never blocks: the browser
+/// only surfaces a hint and leaves the decision to the user.
+///
+/// - "high": last suffix is an executable, installer, or script;
+/// - "caution": macro-enabled Office document, disguised double extension,
+///   or an unencrypted plain-HTTP download.
+fn download_risk(filename: &str, url: &str) -> (&'static str, String) {
+    let lower = filename.trim().to_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let high_label = match ext {
+        "exe" | "msi" | "msp" | "com" | "scr" | "pif" | "cpl" | "dll" | "lnk" | "reg" => {
+            Some("可执行文件或安装程序")
+        }
+        "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh"
+        | "hta" => Some("脚本文件"),
+        "jar" => Some("Java 程序包"),
+        "app" | "dmg" | "pkg" | "command" | "sh" => Some("macOS 安装包或脚本"),
+        _ => None,
+    };
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(label) = high_label {
+        notes.push(label.to_string());
+        let parts: Vec<&str> = lower.split('.').collect();
+        if parts.len() >= 3 {
+            let prev = parts[parts.len() - 2];
+            let doc_like = matches!(
+                prev,
+                "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "jpg"
+                    | "jpeg" | "png" | "gif" | "zip" | "rar" | "7z" | "mp4" | "mp3"
+            );
+            if doc_like {
+                notes.push(format!("双扩展名（.{prev}.{ext}）可能伪装文件类型"));
+            }
+        }
+    } else if matches!(ext, "docm" | "xlsm" | "pptm") {
+        notes.push("可能包含宏的 Office 文档".to_string());
+    }
+    if url.starts_with("http://") {
+        notes.push("下载连接未加密（HTTP）".to_string());
+    }
+    if notes.is_empty() {
+        return ("", String::new());
+    }
+    let level = if high_label.is_some() { "high" } else { "caution" };
+    (level, notes.join("；"))
+}
+
 fn prepare_download(
     app: &AppHandle,
     tab_id: &str,
@@ -2024,6 +2149,15 @@ fn prepare_download(
         }
     }
     emit_state(app);
+    let (risk, reason) = download_risk(&filename, url);
+    if risk == "high" {
+        emit_toast(
+            app,
+            "warn",
+            "下载风险提示",
+            &format!("{}：{}，打开前请确认来源", filename, reason),
+        );
+    }
     Some(path)
 }
 
@@ -2218,13 +2352,14 @@ pub async fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> 
     Ok(snapshot_now(&app))
 }
 
-#[tauri::command]
-pub async fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
+/// Toggle the "retained" bookmark flag. Sync so `handle_menu` (menu items and
+/// shortcuts) can call it directly; the async command wrapper is for the UI.
+pub fn toggle_retained_internal(app: &AppHandle, id: &str) -> Result<Snapshot, String> {
     let mut toast: Option<(bool, String)> = None;
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
-        if let Some(n) = get_node(&core.db, &id) {
+        if let Some(n) = get_node(&core.db, id) {
             let next = !n.retained;
             let _ = core.db.execute(
                 "UPDATE nodes SET retained = ?1 WHERE id = ?2",
@@ -2234,15 +2369,20 @@ pub async fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, Str
             toast = Some((next, label));
         }
     }
-    emit_state(&app);
+    emit_state(app);
     if let Some((on, label)) = toast {
         if on {
-            emit_toast(&app, "success", "已收藏", &format!("{} · 关闭后归档保留", label));
+            emit_toast(app, "success", "已收藏", &format!("{} · 关闭后归档保留", label));
         } else {
-            emit_toast(&app, "info", "已取消收藏", &label);
+            emit_toast(app, "info", "已取消收藏", &label);
         }
     }
-    Ok(snapshot_now(&app))
+    Ok(snapshot_now(app))
+}
+
+#[tauri::command]
+pub async fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
+    toggle_retained_internal(&app, &id)
 }
 
 #[tauri::command]
@@ -2573,4 +2713,38 @@ pub async fn clear_find(app: AppHandle, id: String) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::download_risk;
+
+    #[test]
+    fn download_risk_classifies_executables_and_scripts() {
+        assert_eq!(download_risk("setup.exe", "https://a.com/setup.exe").0, "high");
+        assert_eq!(download_risk("run.PS1", "https://a.com/run.ps1").0, "high");
+        assert_eq!(download_risk("Tool.dmg", "https://a.com/Tool.dmg").0, "high");
+        assert_eq!(download_risk("app.jar", "https://a.com/app.jar").0, "high");
+    }
+
+    #[test]
+    fn download_risk_flags_disguise_and_caution_cases() {
+        let (level, reason) = download_risk("invoice.pdf.exe", "https://a.com/x");
+        assert_eq!(level, "high");
+        assert!(reason.contains("双扩展名"), "{reason}");
+
+        let (level, reason) = download_risk("report.docm", "https://a.com/x");
+        assert_eq!(level, "caution");
+        assert!(reason.contains("宏"), "{reason}");
+
+        let (level, reason) = download_risk("manual.pdf", "http://a.com/manual.pdf");
+        assert_eq!(level, "caution");
+        assert!(reason.contains("未加密"), "{reason}");
+    }
+
+    #[test]
+    fn download_risk_is_silent_for_plain_files() {
+        assert_eq!(download_risk("manual.pdf", "https://a.com/manual.pdf"), ("", String::new()));
+        assert_eq!(download_risk("archive.zip", "https://a.com/archive.zip"), ("", String::new()));
+    }
 }

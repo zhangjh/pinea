@@ -39,10 +39,22 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .quit()
         .build()?;
 
+    // Accelerator-backed tab switching so Ctrl/Cmd+1..9 also works on Windows
+    // when focus is inside a page webview (macOS also handles it in shortcuts.rs).
+    let mut tab_switch = SubmenuBuilder::new(app, "切换到标签");
+    for i in 1..=9 {
+        tab_switch = tab_switch.item(&item(
+            &format!("tab_{i}"),
+            &format!("标签 {i}"),
+            Some(&format!("CmdOrCtrl+{i}")),
+        )?);
+    }
+
     let tab_menu = SubmenuBuilder::new(app, "标签")
         .item(&item("new_tab", "新建标签页", Some("CmdOrCtrl+T"))?)
         .item(&item("close_tab", "关闭标签页", Some("CmdOrCtrl+W"))?)
         .item(&item("reopen_closed", "重新打开关闭的标签页", Some("CmdOrCtrl+Shift+T"))?)
+        .item(&tab_switch.build()?)
         .separator()
         .item(&item("bookmark", "收藏当前标签", Some("CmdOrCtrl+D"))?)
         .separator()
@@ -88,7 +100,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .minimize()
         .maximize()
         .separator()
-        .fullscreen()
+        .item(&item("toggle_fullscreen", "切换全屏", Some("F11"))?)
         .build()?;
 
     MenuBuilder::new(app)
@@ -255,6 +267,13 @@ pub(crate) fn toggle_devtools(app: &AppHandle, tab_id: Option<&str>) {
     show_devtools(app, &label, false);
 }
 
+/// Dispatch the same action ids used by native menu items, invoked from the
+/// shell UI / injected page key handler on platforms without a native key monitor.
+#[tauri::command]
+fn menu_action(app: AppHandle, id: String) {
+    handle_menu(&app, &id);
+}
+
 pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
     if let Some(action) = id.strip_prefix("pctx:") {
         let ctx = {
@@ -264,6 +283,12 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
         };
         if let Some(ctx) = ctx {
             ctxmenu::handle_action(app, action, ctx);
+        }
+        return;
+    }
+    if let Some(n) = id.strip_prefix("tab_").and_then(|s| s.parse::<usize>().ok()) {
+        if (1..=9).contains(&n) {
+            activate_tab_index(app, n - 1);
         }
         return;
     }
@@ -281,7 +306,7 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
         }
         "bookmark" => {
             if let Some(a) = active_id(app) {
-                let _ = browser::toggle_retained(app.clone(), a);
+                let _ = browser::toggle_retained_internal(app, &a);
             } else {
                 browser::emit_toast(app, "info", "没有打开的页面", "先打开一个页面再收藏。");
             }
@@ -351,6 +376,7 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
         }
         "next_tab" => cycle_tab(app, 1),
         "prev_tab" => cycle_tab(app, -1),
+        "toggle_fullscreen" => shortcuts::toggle_fullscreen(app),
         "toggle_devtools" => {
             toggle_devtools(app, None);
         }
@@ -443,6 +469,7 @@ pub fn run() {
             browser::find_in_page,
             browser::clear_find,
             perm::answer_permission,
+            menu_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Qizhi");

@@ -568,6 +568,7 @@ body.mac .side-head { padding-left: 82px; }
 .toast-ico svg { width: 12px; height: 12px; }
 .toast.success .toast-ico { background: var(--pine-soft); color: var(--pine); }
 .toast.error .toast-ico { background: var(--danger-soft); color: var(--danger); }
+.toast.warn .toast-ico { background: var(--amber-soft); color: var(--amber); }
 .toast.info .toast-ico { background: var(--slate-soft); color: var(--slate); }
 .toast-body { min-width: 0; flex: 1; }
 .toast-title { font-size: 12.5px; font-weight: 600; color: var(--ink); }
@@ -672,6 +673,7 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .top-toast .toast-ico svg { width: 10px; height: 10px; }
 .top-toast.success .toast-ico { background: var(--pine-soft); color: var(--pine); }
 .top-toast.error .toast-ico { background: var(--danger-soft); color: var(--danger); }
+.top-toast.warn .toast-ico { background: var(--amber-soft); color: var(--amber); }
 .top-toast.info .toast-ico { background: var(--slate-soft); color: var(--slate); }
 .top-toast .tt-title { font-weight: 600; color: var(--ink); flex: none; }
 .top-toast .tt-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -1198,6 +1200,9 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .dl-main { flex: 1; min-width: 0; }
 .dl-name { font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dl-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
+.dl-risk { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--amber); margin-top: 2px; line-height: 1.3; }
+.dl-risk svg { width: 11px; height: 11px; flex: none; }
+.dl-risk.caution { color: var(--muted); }
 .dl-state { font-size: 11px; font-weight: 600; color: var(--muted); flex: none; }
 .dl-state.done { color: var(--pine); }
 .dl-state.failed { color: var(--danger); }

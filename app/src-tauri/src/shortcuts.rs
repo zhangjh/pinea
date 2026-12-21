@@ -34,6 +34,7 @@ pub fn install(app: &tauri::AppHandle) {
 pub fn install(_app: &tauri::AppHandle) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 enum Shortcut {
     Menu(&'static str),
     CycleTab(i32),
@@ -42,6 +43,7 @@ enum Shortcut {
     CloseTab,
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) -> Option<Shortcut> {
     use Shortcut::*;
 
