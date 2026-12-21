@@ -30,11 +30,32 @@ prototype/            隐藏式 webview 方案的验证原型
 cd app
 npm install          # 安装 @tauri-apps/cli
 npm run dev          # debug 运行（嵌入 ../ui，无热更新）
-npm run build        # 生成 release exe 与 MSI / NSIS 安装包
+npm run build        # 生成 release 安装包并收集到仓库根目录 package/
+npm run build:debug  # 生成调试安装包并收集到 package/（文件名带 -debug）
 npm run check        # 仅做 cargo check
 ```
 
+本地构建的安装包（MSI / NSIS exe / DMG）统一移动到仓库根目录的 `package/` 成品目录（已加入 .gitignore）。
+
 注意：直接 `cargo build --release` 会因缺少 `tauri/custom-protocol` 特性而白屏，请使用 `npm run build` 或
 `cargo build --release --features tauri/custom-protocol`。
+
+## 发布
+
+版本号唯一维护在 `app/package.json`：`tauri.conf.json` 直接读取该文件，构建/发布脚本会把版本同步到
+`Cargo.toml`、`Cargo.lock` 与 `package-lock.json`。
+
+1. 修改 `app/package.json` 的 `version` 并提交。
+2. 在 `app/` 下运行 `npm run release`。
+   - 若提示版本同步产生的派生文件未提交，提交后重新运行即可。
+3. 输入多行 release notes，按 `Ctrl+D` 结束（Windows 终端为 `Ctrl+Z` 后回车）。
+4. 脚本创建 annotated tag `v<version>` 并推送，触发 [release 工作流](.github/workflows/release.yml)：
+   - Windows：MSI + NSIS 安装包
+   - macOS：Apple Silicon + Intel 通用 DMG
+   - 自动创建/更新 GitHub Release 并上传产物
+
+需要重新构建已发布的版本时，可在 GitHub Actions 中手动运行 Release 工作流并填入对应 tag。
+
+覆盖已有版本重新发布：`npm run release -- -u`（`-u` 会把本地 tag 移动到当前提交并强制推送；工作流会更新已有 Release 并替换同名安装包）。
 
 状态：Phase-1 MVP 壳开发中（Windows + macOS）。

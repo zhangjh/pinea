@@ -40,5 +40,5 @@
   },
   "identifier": "cn.zhangjh.qizhi",
   "productName": "Qizhi",
-  "version": "0.1.3"
+  "version": "../package.json"
 }

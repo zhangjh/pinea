@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要重新构建的 tag（例如 v0.1.3）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: 准备 Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      release_id: ${{ steps.release.outputs.release_id }}
+      is_draft: ${{ steps.release.outputs.is_draft }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: 校验版本并读取 release notes
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          PKG_VERSION="$(node -p "require('./app/package.json').version")"
+          if [ "${VERSION}" != "${PKG_VERSION}" ]; then
+            echo "::error::tag ${TAG} 与 app/package.json 中的版本 ${PKG_VERSION} 不一致"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::tag ${TAG} 不存在"
+            exit 1
+          fi
+          git tag -l --format='%(contents)' "${TAG}" > release-notes.md
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: 创建或更新 Release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          TITLE="Qizhi v${VERSION}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file release-notes.md
+            REL_ID="$(gh release view "${TAG}" --json databaseId --jq '.databaseId')"
+            IS_DRAFT="$(gh release view "${TAG}" --json isDraft --jq '.isDraft')"
+          else
+            if [ -s release-notes.md ]; then
+              gh release create "${TAG}" --draft --verify-tag --title "${TITLE}" --notes-file release-notes.md
+            else
+              gh release create "${TAG}" --draft --verify-tag --title "${TITLE}" --generate-notes
+            fi
+            REL_ID="$(gh release view "${TAG}" --json databaseId --jq '.databaseId')"
+            IS_DRAFT=true
+          fi
+          echo "release_id=${REL_ID}" >> "${GITHUB_OUTPUT}"
+          echo "is_draft=${IS_DRAFT}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: 构建 ${{ matrix.platform }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ''
+          - platform: macos-latest
+            args: '--target universal-apple-darwin'
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: 缓存 Rust 构建
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+
+      - name: 构建并上传安装包
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseDraft: ${{ needs.prepare.outputs.is_draft == 'true' }}
+          args: ${{ matrix.args }}
+
+  publish:
+    name: 发布 Release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.is_draft == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取消草稿
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ needs.prepare.outputs.tag }}" --draft=false --latest

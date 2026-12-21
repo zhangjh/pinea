@@ -1,11 +1,13 @@
 {
   "name": "qizhi",
   "private": true,
-  "version": "0.1.3",
+  "version": "1.0.0",
   "description": "栖枝 Qizhi — 轻量、AI 原生的桌面浏览器",
   "scripts": {
     "dev": "tauri dev",
-    "build": "tauri build",
+    "build": "node scripts/sync-version.mjs && tauri build && node scripts/collect-installers.mjs release",
+    "build:debug": "node scripts/sync-version.mjs && tauri build --debug && node scripts/collect-installers.mjs debug",
+    "release": "node scripts/release.mjs",
     "check": "cargo check --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol",
     "tauri": "tauri"
   },
