@@ -15,9 +15,15 @@ use browser::{
     AppState, Core,
 };
 use rusqlite::params;
+#[cfg(target_os = "macos")]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
+/// Native menu is macOS-only: there it lives in the system menu bar and carries
+/// the standard app/edit roles. On Windows/Linux it would render as an in-window
+/// menu bar strip above the page, which a browser UI should not have — those
+/// platforms get the same actions through shortcuts.js / the in-app UI instead.
+#[cfg(target_os = "macos")]
 fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let item = |id: &str, text: &str, accel: Option<&str>| {
         let mut b = MenuItemBuilder::with_id(id, text);
@@ -274,6 +280,144 @@ fn menu_action(app: AppHandle, id: String) {
     handle_menu(&app, &id);
 }
 
+/// Window commands driven by the shell's own chrome: on Windows/Linux the
+/// native title bar is hidden (see tauri.windows.conf.json), and on macOS the
+/// content is drawn under the title bar, so dragging from the shell's bars and
+/// the custom min/max/close buttons all route through here.
+#[tauri::command]
+fn window_ctl(app: AppHandle, action: String) {
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    match action.as_str() {
+        "drag" => {
+            #[cfg(target_os = "windows")]
+            {
+                // A maximized window has to be restored before the caption drag
+                // can start, and that has to wait for real pointer movement, so
+                // this runs on its own thread.
+                std::thread::spawn(move || {
+                    if is_zoomed(&window) && !restore_for_drag(&window) {
+                        return;
+                    }
+                    let _ = window.start_dragging();
+                });
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = window.start_dragging();
+            }
+        }
+        "minimize" => {
+            let _ = window.minimize();
+        }
+        "toggle_maximize" => {
+            let zoomed = {
+                #[cfg(target_os = "windows")]
+                {
+                    is_zoomed(&window)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    window.is_maximized().unwrap_or(false)
+                }
+            };
+            if zoomed {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        "close" => {
+            let _ = window.close();
+        }
+        _ => {}
+    }
+}
+
+/// Read the maximized state from Windows itself: a drag can restore the window
+/// behind tao's back, so its cached flag is not trustworthy here.
+#[cfg(target_os = "windows")]
+fn is_zoomed(window: &tauri::Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+    match window.hwnd() {
+        Ok(hwnd) => unsafe { IsZoomed(hwnd.0) != 0 },
+        Err(_) => false,
+    }
+}
+
+/// Restore a maximized window under the cursor so a caption drag can start.
+///
+/// Waits for real pointer movement first: a plain click on the bar must not
+/// unmaximize the window. Returns false when the button was released without a
+/// drag, true once the window is restored and ready to be dragged.
+#[cfg(target_os = "windows")]
+fn restore_for_drag(window: &tauri::Window) -> bool {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowRect, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_RESTORE,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let hwnd = hwnd.0;
+
+    let cursor = || {
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        pt
+    };
+    let button_down = || unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 };
+
+    let start = cursor();
+    let mut pt;
+    loop {
+        std::thread::sleep(Duration::from_millis(16));
+        if !button_down() {
+            return false;
+        }
+        pt = cursor();
+        if (pt.x - start.x).abs() + (pt.y - start.y).abs() > 3 {
+            break;
+        }
+    }
+
+    unsafe {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let _ = GetWindowRect(hwnd, &mut r);
+        let width = (r.right - r.left).max(1);
+        let ratio = ((start.x - r.left) as f64 / width as f64).clamp(0.0, 1.0);
+        let offset_y = start.y - r.top;
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let mut nr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let _ = GetWindowRect(hwnd, &mut nr);
+        let nx = pt.x - (nr.right - nr.left) * ratio as i32;
+        let ny = pt.y - offset_y;
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            nx,
+            ny,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+
+    // Restored behind tao's back; clear its cached maximized flag. Queued ahead
+    // of the drag request below, which goes through the same event loop queue.
+    let _ = window.unmaximize();
+    true
+}
+
 pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
     if let Some(action) = id.strip_prefix("pctx:") {
         let ctx = {
@@ -411,8 +555,11 @@ pub fn run() {
             );
             app.manage(AppState(std::sync::Mutex::new(initial)));
 
-            let menu = build_menu(&handle)?;
-            app.set_menu(menu)?;
+            #[cfg(target_os = "macos")]
+            {
+                let menu = build_menu(&handle)?;
+                app.set_menu(menu)?;
+            }
             app.on_menu_event(|app, event| {
                 handle_menu(app, event.id().as_ref());
             });
@@ -482,6 +629,7 @@ pub fn run() {
             browser::clear_find,
             perm::answer_permission,
             menu_action,
+            window_ctl,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Qizhi");

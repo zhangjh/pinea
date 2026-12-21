@@ -1,0 +1,21 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "栖枝 Qizhi",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1040,
+        "minHeight": 660,
+        "maximized": true,
+        "center": true,
+        "decorations": false,
+        "shadow": true,
+        "dragDropEnabled": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --test-third-party-cookie-phaseout",
+        "browserAcceleratorKeys": false
+      }
+    ]
+  }
+}

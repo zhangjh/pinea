@@ -21,6 +21,8 @@ const ICONS = {
   chevU: svg('<path d="M6 15l6-6 6 6"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   x: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  winMin: svg('<path d="M5 12h14"/>'),
+  winMax: svg('<rect x="5.5" y="5.5" width="13" height="13" rx="1.5"/>'),
   search: svg('<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>'),
   lock: svg('<rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 018 0v3"/>'),
   globe: svg('<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/>'),
@@ -440,6 +442,11 @@ function initTopbar() {
       <button class="mem-pill" id="mem-pill" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)"><span class="pip"></span><span class="mem-text">— MB</span></button>
       <button class="icon-btn" data-action="open-palette" title="命令面板 (${MOD()}K)">${ICONS.command}</button>
     </div>
+    ${IS_MAC ? '' : `<div class="win-ctrls" id="win-ctrls">
+      <button class="win-btn" data-win="minimize" title="最小化">${ICONS.winMin}</button>
+      <button class="win-btn" data-win="toggle_maximize" title="最大化 / 还原">${ICONS.winMax}</button>
+      <button class="win-btn close" data-win="close" title="关闭">${ICONS.x}</button>
+    </div>`}
     <div class="findbar" id="findbar">
       ${ICONS.find}
       <input id="find-input" type="text" placeholder="在页面中查找" spellcheck="false" autocomplete="off" />
@@ -535,6 +542,36 @@ function initTopbar() {
   $('#find-prev').addEventListener('click', () => runFind(false));
   $('#find-next').addEventListener('click', () => runFind(true));
   $('#find-close').addEventListener('click', () => closeFind());
+}
+
+/* ------------------------------------------------------------------ */
+/* Window chrome: drag handle + custom buttons                          */
+/* ------------------------------------------------------------------ */
+// On Windows/Linux the native title bar is hidden, so the shell's own bars
+// double as the drag handle and the topbar carries min / max / close buttons.
+// macOS keeps its title bar and traffic lights, but the content is drawn under
+// it, so dragging from the same bars goes through the same command.
+function initWindowChrome() {
+  const isInteractive = (t) =>
+    !!(t && t.closest && t.closest('button, input, textarea, select, a, .omnibox'));
+
+  const onBarMouseDown = (e) => {
+    if (e.button !== 0 || isInteractive(e.target)) return;
+    // Second press of a double-click toggles maximize, like a native caption.
+    invoke('window_ctl', { action: e.detail === 2 ? 'toggle_maximize' : 'drag' }).catch(() => {});
+  };
+
+  $('#topbar').addEventListener('mousedown', onBarMouseDown);
+  $('#sidebar').addEventListener('mousedown', (e) => {
+    if (e.target.closest && e.target.closest('.side-head')) onBarMouseDown(e);
+  });
+  const ctrls = $('#win-ctrls');
+  if (ctrls) {
+    ctrls.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-win]');
+      if (b) invoke('window_ctl', { action: b.dataset.win }).catch(() => {});
+    });
+  }
 }
 
 function updateTopbar() {
@@ -2619,6 +2656,7 @@ async function handleUiCommand(cmd) {
 async function boot() {
   document.body.classList.toggle('mac', IS_MAC);
   initTopbar();
+  initWindowChrome();
 
   await listen('state-changed', (e) => setSnapshot(e.payload));
   await listen('budget', (e) => {

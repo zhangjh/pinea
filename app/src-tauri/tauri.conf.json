@@ -12,6 +12,7 @@
         "height": 900,
         "minWidth": 1040,
         "minHeight": 660,
+        "maximized": true,
         "center": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
