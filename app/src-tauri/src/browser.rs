@@ -2099,47 +2099,52 @@ pub fn restore_session(app: &AppHandle) {
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
+// Keep every command `async`. On Windows the IPC request is handled on the UI
+// thread inside wry's WebView2 custom-protocol callback; creating a child
+// webview (`Window::add_child`) from there deadlocks (wry#583). Async commands
+// run on Tauri's runtime threads, so webview creation is posted to the event
+// loop and finishes once the IPC response has been released.
 
 #[tauri::command]
-pub fn get_snapshot(app: AppHandle) -> Snapshot {
+pub async fn get_snapshot(app: AppHandle) -> Snapshot {
     snapshot_now(&app)
 }
 
 #[tauri::command]
-pub fn open_url(app: AppHandle, url: String, opts: Option<OpenOpts>) -> Result<Snapshot, String> {
+pub async fn open_url(app: AppHandle, url: String, opts: Option<OpenOpts>) -> Result<Snapshot, String> {
     open_url_internal(&app, &url, opts.unwrap_or_default())
 }
 
 #[tauri::command]
-pub fn navigate(app: AppHandle, input: String) -> Result<Snapshot, String> {
+pub async fn navigate(app: AppHandle, input: String) -> Result<Snapshot, String> {
     navigate_active_internal(&app, &input)
 }
 
 #[tauri::command]
-pub fn new_tab(app: AppHandle) -> Result<Snapshot, String> {
+pub async fn new_tab(app: AppHandle) -> Result<Snapshot, String> {
     new_tab_internal(&app)
 }
 
 #[tauri::command]
-pub fn activate_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn activate_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
     activate_tab_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn close_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn close_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
     close_tab_internal(&app, &id, false)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn delete_node(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn delete_node(app: AppHandle, id: String) -> Result<Snapshot, String> {
     close_tab_internal(&app, &id, true)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn cold_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn cold_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2152,41 +2157,41 @@ pub fn cold_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub fn go_back(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn go_back(app: AppHandle, id: String) -> Result<Snapshot, String> {
     go_back_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn go_forward(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn go_forward(app: AppHandle, id: String) -> Result<Snapshot, String> {
     go_forward_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn toggle_devtools(app: AppHandle) {
+pub async fn toggle_devtools(app: AppHandle) {
     crate::toggle_devtools(&app, None);
 }
 
 #[tauri::command]
-pub fn open_console(app: AppHandle) {
+pub async fn open_console(app: AppHandle) {
     crate::open_console(&app, None);
 }
 
 #[tauri::command]
-pub fn reload_hard(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn reload_hard(app: AppHandle, id: String) -> Result<Snapshot, String> {
     reload_hard_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn reload(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn reload(app: AppHandle, id: String) -> Result<Snapshot, String> {
     reload_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn zoom_step(app: AppHandle, id: String, delta: f64) -> Result<f64, String> {
+pub async fn zoom_step(app: AppHandle, id: String, delta: f64) -> Result<f64, String> {
     let cur = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2197,7 +2202,7 @@ pub fn zoom_step(app: AppHandle, id: String, delta: f64) -> Result<f64, String> 
 }
 
 #[tauri::command]
-pub fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> {
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2214,7 +2219,7 @@ pub fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
     let mut toast: Option<(bool, String)> = None;
     {
         let st = app.state::<AppState>();
@@ -2241,7 +2246,7 @@ pub fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub fn create_group(app: AppHandle, name: String) -> Result<Snapshot, String> {
+pub async fn create_group(app: AppHandle, name: String) -> Result<Snapshot, String> {
     let ws = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2254,7 +2259,7 @@ pub fn create_group(app: AppHandle, name: String) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub fn rename_group(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
+pub async fn rename_group(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2268,13 +2273,13 @@ pub fn rename_group(app: AppHandle, id: String, name: String) -> Result<Snapshot
 }
 
 #[tauri::command]
-pub fn delete_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn delete_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
     delete_group_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn toggle_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn toggle_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2288,19 +2293,19 @@ pub fn toggle_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub fn archive_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn archive_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
     archive_group_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn cold_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn cold_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
     cold_group_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn move_tab(
+pub async fn move_tab(
     app: AppHandle,
     id: String,
     group_id: String,
@@ -2311,18 +2316,18 @@ pub fn move_tab(
 }
 
 #[tauri::command]
-pub fn restore_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn restore_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
     restore_archived_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn open_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn open_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
     open_archived_internal(&app, &id)
 }
 
 #[tauri::command]
-pub fn create_workspace(app: AppHandle, name: String) -> Result<Snapshot, String> {
+pub async fn create_workspace(app: AppHandle, name: String) -> Result<Snapshot, String> {
     let name = name.trim();
     let name = if name.is_empty() { "新工作区" } else { name };
     create_workspace_internal(&app, name)?;
@@ -2330,13 +2335,13 @@ pub fn create_workspace(app: AppHandle, name: String) -> Result<Snapshot, String
 }
 
 #[tauri::command]
-pub fn switch_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn switch_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
     switch_workspace_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
 
 #[tauri::command]
-pub fn rename_workspace(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
+pub async fn rename_workspace(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2350,7 +2355,7 @@ pub fn rename_workspace(app: AppHandle, id: String, name: String) -> Result<Snap
 }
 
 #[tauri::command]
-pub fn delete_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub async fn delete_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
     delete_workspace_internal(&app, &id)?;
     Ok(snapshot_now(&app))
 }
@@ -2366,7 +2371,7 @@ pub struct SettingsPatch {
 }
 
 #[tauri::command]
-pub fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Snapshot, String> {
+pub async fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Snapshot, String> {
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2390,7 +2395,7 @@ pub fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Snapshot,
 }
 
 #[tauri::command]
-pub fn add_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
+pub async fn add_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
     let d = domain
         .trim()
         .trim_start_matches("https://")
@@ -2413,7 +2418,7 @@ pub fn add_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String>
 }
 
 #[tauri::command]
-pub fn remove_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
+pub async fn remove_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2426,17 +2431,17 @@ pub fn remove_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, Stri
 }
 
 #[tauri::command]
-pub fn set_sidebar(app: AppHandle, collapsed: bool) -> Result<(), String> {
+pub async fn set_sidebar(app: AppHandle, collapsed: bool) -> Result<(), String> {
     set_sidebar_internal(&app, collapsed)
 }
 
 #[tauri::command]
-pub fn set_overlay(app: AppHandle, open: bool) {
+pub async fn set_overlay(app: AppHandle, open: bool) {
     set_overlay_internal(&app, open);
 }
 
 #[tauri::command]
-pub fn search(app: AppHandle, query: String) -> SearchResults {
+pub async fn search(app: AppHandle, query: String) -> SearchResults {
     let st = app.state::<AppState>();
     let core = st.0.lock().unwrap();
     let q = query.trim();
@@ -2554,7 +2559,7 @@ pub async fn find_in_page(
 }
 
 #[tauri::command]
-pub fn clear_find(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn clear_find(app: AppHandle, id: String) -> Result<(), String> {
     let label = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();

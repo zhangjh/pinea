@@ -200,7 +200,7 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
 
 /// Shell UI answered a permission prompt; remember the choice and resume the page.
 #[tauri::command]
-pub fn answer_permission(app: AppHandle, token: String, allow: bool) -> Result<(), String> {
+pub async fn answer_permission(app: AppHandle, token: String, allow: bool) -> Result<(), String> {
     let pending = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
