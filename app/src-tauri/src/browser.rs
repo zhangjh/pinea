@@ -15,8 +15,116 @@ use tauri::webview::{
 };
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, Window};
 
+/// Base shell layout in CSS px at shell zoom 1.0. The effective shell zoom
+/// (font-size tier × start-page zoom) is applied to the shell webview, so the
+/// child page webviews must use these values multiplied by `Core::ui_zoom`.
 pub const TOPBAR_H: f64 = 48.0;
 pub const SIDEBAR_W: f64 = 288.0;
+
+/// Base window minimum in logical px (matches tauri.conf.json).
+pub const WINDOW_MIN_W: f64 = 1040.0;
+pub const WINDOW_MIN_H: f64 = 660.0;
+/// Narrowest shell viewport (CSS px) that still fits the sidebar plus the
+/// compact topbar. The shell zoom shrinks the CSS viewport, so the logical
+/// window minimum is raised with the font-size tier to preserve that width.
+const MIN_SHELL_CSS_W: f64 = 700.0;
+
+fn min_window_width(font_tier: &str) -> f64 {
+    WINDOW_MIN_W.max(MIN_SHELL_CSS_W * crate::db::shell_zoom_of(font_tier))
+}
+
+/// Start-page shell zoom stored in hundredths so the 0.1-step shortcuts stay
+/// stable across repeated presses. The effective shell zoom additionally
+/// includes the font-size-tier factor.
+static SHELL_ZOOM: AtomicU64 = AtomicU64::new(100);
+
+/// Effective zoom for the shell webview: font-size tier × start-page zoom.
+fn shell_effective_zoom(font_tier: &str) -> f64 {
+    crate::db::shell_zoom_of(font_tier) * (SHELL_ZOOM.load(Ordering::Relaxed) as f64 / 100.0)
+}
+
+/// Effective zoom for a page webview: per-tab zoom × font-size tier scale.
+/// 16px default pages therefore render at 14/16/18/20px for the four tiers.
+fn effective_page_zoom(tab_zoom: f64, page_scale: f64) -> f64 {
+    (tab_zoom * page_scale).clamp(0.5, 3.0)
+}
+
+/// Tiny offset used before re-applying a zoom so engines that ignore an
+/// identical factor still repaint at the target (see on_load_finished).
+fn zoom_nudge(z: f64) -> f64 {
+    if z >= 3.0 {
+        z - 0.001
+    } else {
+        z + 0.001
+    }
+}
+
+fn page_scale_of(core: &Core) -> f64 {
+    crate::db::page_scale_of(&load_settings(&core.db).font_size)
+}
+
+/// Minimum window width already pushed to the OS window, in hundredths of a
+/// logical pixel. Seeded with the static config minimum so the startup sync is
+/// a no-op unless the tier needs a wider minimum.
+static APPLIED_MIN_W: AtomicU64 = AtomicU64::new((WINDOW_MIN_W * 100.0) as u64);
+
+/// Push `Core::ui_zoom` onto the shell webview and keep the window's minimum
+/// width in step with the tier's zoom. Safe to call repeatedly.
+///
+/// Only touches the window minimum when it actually changes: tao implements
+/// `set_min_inner_size` by re-applying the current inner size via
+/// `SetWindowPos`, which silently drops the maximized state on Windows.
+pub fn apply_shell_zoom(app: &AppHandle) {
+    let (zoom, min_w) = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let min_w = min_window_width(&load_settings(&core.db).font_size);
+        (core.ui_zoom, min_w)
+    };
+    if let Some(window) = app.get_window("main") {
+        let min_key = (min_w * 100.0).round() as u64;
+        if APPLIED_MIN_W.load(Ordering::Relaxed) != min_key {
+            APPLIED_MIN_W.store(min_key, Ordering::Relaxed);
+            let was_maximized = window.is_maximized().unwrap_or(false);
+            let _ = window.set_min_size(Some(LogicalSize::new(min_w, WINDOW_MIN_H)));
+            if was_maximized {
+                // Undo the implicit restore done by set_min_inner_size.
+                let _ = window.maximize();
+            }
+        }
+        if let Some(wv) = window.get_webview("main") {
+            let _ = wv.set_zoom(zoom);
+        }
+    }
+}
+
+/// Re-apply the effective zoom to every loaded page webview, e.g. after the
+/// font-size tier changes, so open pages resize without waiting for a reload.
+fn reapply_all_page_zooms(app: &AppHandle) {
+    let (entries, scale, window) = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        let scale = page_scale_of(&core);
+        let items: Vec<(String, f64)> = core
+            .tabs
+            .iter()
+            .filter_map(|(id, rt)| {
+                rt.label.clone().map(|label| {
+                    let zoom = get_node(&core.db, id).map(|n| n.zoom).unwrap_or(1.0);
+                    (label, zoom)
+                })
+            })
+            .collect();
+        (items, scale, app.get_window("main"))
+    };
+    if let Some(window) = window {
+        for (label, tab_zoom) in entries {
+            if let Some(wv) = window.get_webview(&label) {
+                let _ = wv.set_zoom(effective_page_zoom(tab_zoom, scale));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Runtime {
@@ -108,6 +216,9 @@ pub struct Core {
     pub label_map: HashMap<String, String>,
     pub overlay: bool,
     pub sidebar_w: f64,
+    /// Effective zoom of the shell webview (font-size tier × start-page zoom).
+    /// Multiplies TOPBAR_H / SIDEBAR_W when positioning child page webviews.
+    pub ui_zoom: f64,
     pub mem: MemStats,
     pub mem_budget_mb: f64,
     pub pending_ctx: Option<PageCtx>,
@@ -143,7 +254,12 @@ impl Core {
                 .is_some()
             })
             .unwrap_or(ws);
-        let sidebar_w = if settings.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
+        let ui_zoom = shell_effective_zoom(&settings.font_size);
+        let sidebar_w = if settings.sidebar_collapsed {
+            0.0
+        } else {
+            SIDEBAR_W * ui_zoom
+        };
         Core {
             db,
             tabs: HashMap::new(),
@@ -152,6 +268,7 @@ impl Core {
             label_map: HashMap::new(),
             overlay: false,
             sidebar_w,
+            ui_zoom,
             mem: MemStats::default(),
             mem_budget_mb: 0.0,
             pending_ctx: None,
@@ -171,14 +288,19 @@ impl Core {
     }
 }
 
-pub fn bounds_for(window: &Window, sidebar_w: f64) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+pub fn bounds_for(
+    window: &Window,
+    sidebar_w: f64,
+    ui_zoom: f64,
+) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let scale = window.scale_factor().unwrap_or(1.0);
     let size = window.inner_size().unwrap_or_default();
     let w = size.width as f64 / scale;
     let h = size.height as f64 / scale;
+    let top_h = TOPBAR_H * ui_zoom;
     (
-        LogicalPosition::new(sidebar_w, TOPBAR_H),
-        LogicalSize::new((w - sidebar_w).max(120.0), (h - TOPBAR_H).max(120.0)),
+        LogicalPosition::new(sidebar_w, top_h),
+        LogicalSize::new((w - sidebar_w).max(120.0), (h - top_h).max(120.0)),
     )
 }
 
@@ -445,8 +567,12 @@ fn create_webview(
 ) -> Result<(), String> {
     let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
-    let sidebar_w = { app.state::<AppState>().0.lock().unwrap().sidebar_w };
-    let (pos, size) = bounds_for(&window, sidebar_w);
+    let (sidebar_w, ui_zoom, page_scale) = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        (core.sidebar_w, core.ui_zoom, page_scale_of(&core))
+    };
+    let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
 
     let a_pl = app.clone();
     let id_pl = id.to_string();
@@ -572,7 +698,7 @@ fn create_webview(
         }
     }
     if let Some(wv) = window.get_webview(label) {
-        let _ = wv.set_zoom(zoom);
+        let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
     }
     Ok(())
 }
@@ -780,7 +906,7 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
 }
 
 fn on_load_finished(app: &AppHandle, id: &str) {
-    let (label, zoom) = {
+    let (label, zoom, page_scale) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         if let Some(rt) = core.tabs.get_mut(id) {
@@ -792,7 +918,8 @@ fn on_load_finished(app: &AppHandle, id: &str) {
             .execute("UPDATE nodes SET accessed_at = ?1 WHERE id = ?2", params![now_ms(), id]);
         let label = core.tabs.get(id).and_then(|r| r.label.clone());
         let zoom = get_node(&core.db, id).map(|n| n.zoom).unwrap_or(1.0);
-        (label, zoom)
+        let page_scale = page_scale_of(&core);
+        (label, zoom, page_scale)
     };
     // Re-apply the persisted zoom whenever a main-frame load completes, so a
     // committed navigation (reload / new page) always renders at the tab's
@@ -806,9 +933,9 @@ fn on_load_finished(app: &AppHandle, id: &str) {
     if let Some(label) = label {
         if let Some(window) = app.get_window("main") {
             if let Some(wv) = window.get_webview(&label) {
-                let nudge = if zoom >= 2.5 { zoom - 0.001 } else { zoom + 0.001 };
-                let _ = wv.set_zoom(nudge);
-                let _ = wv.set_zoom(zoom);
+                let eff = effective_page_zoom(zoom, page_scale);
+                let _ = wv.set_zoom(zoom_nudge(eff));
+                let _ = wv.set_zoom(eff);
             }
         }
     }
@@ -1057,7 +1184,7 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         }
     }
 
-    let (others, overlay, sidebar_w) = {
+    let (others, overlay, sidebar_w, ui_zoom, page_scale) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         if let Some(rt) = core.tabs.get_mut(id) {
@@ -1087,7 +1214,13 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
                 }
             }
         }
-        (others, core.overlay, core.sidebar_w)
+        (
+            others,
+            core.overlay,
+            core.sidebar_w,
+            core.ui_zoom,
+            page_scale_of(&core),
+        )
     };
 
     let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
@@ -1100,11 +1233,11 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         }
     }
     if !overlay {
-        let (pos, size) = bounds_for(&window, sidebar_w);
+        let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
         if let Some(wv) = window.get_webview(&label) {
             let _ = wv.set_position(pos);
             let _ = wv.set_size(size);
-            let _ = wv.set_zoom(zoom);
+            let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
             let _ = wv.show();
             let _ = wv.set_focus();
         }
@@ -1562,18 +1695,21 @@ pub fn reload_hard_internal(app: &AppHandle, id: &str) -> Result<(), String> {
 
 pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String> {
     let zoom = ((zoom * 100.0).round() / 100.0).clamp(0.5, 2.5);
-    let label = {
+    let (label, page_scale) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
         let _ = core
             .db
             .execute("UPDATE nodes SET zoom = ?1 WHERE id = ?2", params![zoom, id]);
-        core.tabs.get(id).and_then(|r| r.label.clone())
+        (
+            core.tabs.get(id).and_then(|r| r.label.clone()),
+            page_scale_of(&core),
+        )
     };
     if let Some(label) = label {
         if let Some(window) = app.get_window("main") {
             if let Some(wv) = window.get_webview(&label) {
-                let _ = wv.set_zoom(zoom);
+                let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
             }
         }
     }
@@ -1595,19 +1731,19 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
             std::thread::sleep(Duration::from_millis(150));
             let a2 = a.clone();
             let _ = a.run_on_main_thread(move || {
-                let (label, zoom) = {
+                let (label, zoom, page_scale) = {
                     let st = a2.state::<AppState>();
                     let core = st.0.lock().unwrap();
                     let label = core.tabs.get(&tab_id).and_then(|r| r.label.clone());
                     let zoom = get_node(&core.db, &tab_id).map(|n| n.zoom).unwrap_or(1.0);
-                    (label, zoom)
+                    (label, zoom, page_scale_of(&core))
                 };
                 if let Some(label) = label {
                     if let Some(window) = a2.get_window("main") {
                         if let Some(wv) = window.get_webview(&label) {
-                            let nudge = if zoom >= 2.5 { zoom - 0.001 } else { zoom + 0.001 };
-                            let _ = wv.set_zoom(nudge);
-                            let _ = wv.set_zoom(zoom);
+                            let eff = effective_page_zoom(zoom, page_scale);
+                            let _ = wv.set_zoom(zoom_nudge(eff));
+                            let _ = wv.set_zoom(eff);
                         }
                     }
                 }
@@ -1618,28 +1754,47 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
     Ok(zoom)
 }
 
-/// Shell webview zoom (start page + custom UI), stored in hundredths so the
-/// 0.1-step shortcuts stay stable across repeated presses.
-static SHELL_ZOOM: AtomicU64 = AtomicU64::new(100);
-
 /// Zoom the shell UI when there is no active tab. Without this, the zoom
-/// shortcuts advertised on the start page are a no-op there.
+/// shortcuts advertised on the start page are a no-op there. The user shell
+/// zoom is multiplied by the font-size tier factor so both settings compose.
 pub fn zoom_shell_internal(app: &AppHandle, delta: f64) -> Result<f64, String> {
     let cur = SHELL_ZOOM.load(Ordering::Relaxed) as f64 / 100.0;
     let raw = if delta == 0.0 { 1.0 } else { cur + delta };
     let target = ((raw * 100.0).round() / 100.0).clamp(0.5, 2.5);
     SHELL_ZOOM.store((target * 100.0).round() as u64, Ordering::Relaxed);
+    let zoom = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let font_size = load_settings(&core.db).font_size;
+        let zoom = shell_effective_zoom(&font_size);
+        let collapsed = core.sidebar_w <= 0.5;
+        core.ui_zoom = zoom;
+        if !collapsed {
+            core.sidebar_w = SIDEBAR_W * zoom;
+        }
+        zoom
+    };
     if let Some(window) = app.get_window("main") {
         if let Some(wv) = window.get_webview("main") {
-            let _ = wv.set_zoom(target);
+            let _ = wv.set_zoom(zoom);
         }
     }
+    apply_layout(app);
     Ok(target)
 }
 
 #[tauri::command]
 pub async fn zoom_shell(app: AppHandle, delta: f64) -> Result<f64, String> {
     zoom_shell_internal(&app, delta)
+}
+
+/// Called by the shell UI once its document is ready: applying the font-tier
+/// zoom from the frontend avoids touching the WebView2 controller during the
+/// native setup phase, where set_zoom can block before the controller exists.
+#[tauri::command]
+pub async fn sync_shell_zoom(app: AppHandle) -> Result<(), String> {
+    apply_shell_zoom(&app);
+    Ok(())
 }
 
 fn restore_archived_locked(core: &Core, id: &str) -> Result<(), String> {
@@ -1682,7 +1837,7 @@ pub fn open_archived_internal(app: &AppHandle, id: &str) -> Result<Snapshot, Str
 // ---------------------------------------------------------------------------
 
 pub fn set_overlay_internal(app: &AppHandle, open: bool) {
-    let (label, zoom, sidebar_w) = {
+    let (label, zoom, sidebar_w, ui_zoom, page_scale) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         core.overlay = open;
@@ -1692,7 +1847,13 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
             .as_ref()
             .and_then(|i| get_node(&core.db, i).map(|n| n.zoom))
             .unwrap_or(1.0);
-        (label, zoom, core.sidebar_w)
+        (
+            label,
+            zoom,
+            core.sidebar_w,
+            core.ui_zoom,
+            page_scale_of(&core),
+        )
     };
     let Some(window) = app.get_window("main") else {
         return;
@@ -1702,12 +1863,12 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
             if open {
                 let _ = wv.hide();
             } else {
-                let (pos, size) = bounds_for(&window, sidebar_w);
+                let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
                 let _ = wv.set_position(pos);
                 let _ = wv.set_size(size);
                 // Re-apply zoom when the webview becomes visible again: a zoom
                 // set while hidden may not have been painted.
-                let _ = wv.set_zoom(zoom);
+                let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
                 let _ = wv.show();
                 let _ = wv.set_focus();
             }
@@ -1716,7 +1877,7 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
 }
 
 pub fn apply_layout(app: &AppHandle) {
-    let (label, zoom, overlay, sidebar_w, was_fs) = {
+    let (label, zoom, overlay, sidebar_w, ui_zoom, page_scale, was_fs) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
         let id = core.active_id();
@@ -1725,7 +1886,15 @@ pub fn apply_layout(app: &AppHandle) {
             .as_ref()
             .and_then(|i| get_node(&core.db, i).map(|n| n.zoom))
             .unwrap_or(1.0);
-        (label, zoom, core.overlay, core.sidebar_w, core.fullscreen)
+        (
+            label,
+            zoom,
+            core.overlay,
+            core.sidebar_w,
+            core.ui_zoom,
+            page_scale_of(&core),
+            core.fullscreen,
+        )
     };
     let Some(window) = app.get_window("main") else {
         return;
@@ -1741,11 +1910,11 @@ pub fn apply_layout(app: &AppHandle) {
     }
     if let Some(label) = label {
         if let Some(wv) = window.get_webview(&label) {
-            let (pos, size) = bounds_for(&window, sidebar_w);
+            let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
             let _ = wv.set_position(pos);
             let _ = wv.set_size(size);
             // Bounds changes must keep the tab's persisted zoom in sync.
-            let _ = wv.set_zoom(zoom);
+            let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
             if overlay {
                 let _ = wv.hide();
             }
@@ -1757,7 +1926,8 @@ pub fn set_sidebar_internal(app: &AppHandle, collapsed: bool) -> Result<(), Stri
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
-        core.sidebar_w = if collapsed { 0.0 } else { SIDEBAR_W };
+        let sidebar_w = if collapsed { 0.0 } else { SIDEBAR_W * core.ui_zoom };
+        core.sidebar_w = sidebar_w;
         let _ = set_setting(&core.db, "sidebar_collapsed", if collapsed { "1" } else { "0" });
     }
     apply_layout(app);
@@ -2680,13 +2850,15 @@ pub struct SettingsPatch {
     pub cache_quota_mb: Option<u32>,
     pub search_engine: Option<String>,
     pub history_days: Option<u32>,
+    pub font_size: Option<String>,
 }
 
 #[tauri::command]
 pub async fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Snapshot, String> {
+    let font_changed;
     {
         let st = app.state::<AppState>();
-        let core = st.0.lock().unwrap();
+        let mut core = st.0.lock().unwrap();
         let cur = load_settings(&core.db);
         let loaded_cap = patch.loaded_cap.unwrap_or(cur.loaded_cap).clamp(2, 24);
         let warm_min = patch.warm_min.unwrap_or(cur.warm_min).clamp(1, 120);
@@ -2697,14 +2869,36 @@ pub async fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Sna
         let cache = patch.cache_quota_mb.unwrap_or(cur.cache_quota_mb).clamp(128, 16384);
         let engine = patch.search_engine.unwrap_or(cur.search_engine);
         let history_days = patch.history_days.unwrap_or(cur.history_days).min(3650);
+        let font_size = patch
+            .font_size
+            .as_deref()
+            .map(normalize_font_size)
+            .unwrap_or_else(|| cur.font_size.clone());
+        font_changed = font_size != cur.font_size;
         let _ = set_setting(&core.db, "loaded_cap", &loaded_cap.to_string());
         let _ = set_setting(&core.db, "warm_min", &warm_min.to_string());
         let _ = set_setting(&core.db, "cold_min", &cold_min.to_string());
         let _ = set_setting(&core.db, "cache_quota_mb", &cache.to_string());
         let _ = set_setting(&core.db, "search_engine", &engine);
         let _ = set_setting(&core.db, "history_days", &history_days.to_string());
+        let _ = set_setting(&core.db, "font_size", &font_size);
+        if font_changed {
+            // Shell zoom drives both the UI's typography/spacing and the bounds
+            // of child page webviews, so update the cached layout zoom together.
+            let ui_zoom = shell_effective_zoom(&font_size);
+            let collapsed = core.sidebar_w <= 0.5;
+            core.ui_zoom = ui_zoom;
+            if !collapsed {
+                core.sidebar_w = SIDEBAR_W * ui_zoom;
+            }
+        }
         // Apply retention immediately so shrinking the window is observable.
         prune_history(&core.db, history_days);
+    }
+    if font_changed {
+        apply_shell_zoom(&app);
+        reapply_all_page_zooms(&app);
+        apply_layout(&app);
     }
     emit_state(&app);
     Ok(snapshot_now(&app))

@@ -33,6 +33,7 @@ const ICONS = {
   find: svg('<circle cx="10.5" cy="10.5" r="5.5"/><path d="M15 15l4.5 4.5"/><path d="M8.5 10.5h4"/>'),
   download: svg('<path d="M12 4v10"/><path d="M8 10.5l4 4 4-4"/><path d="M5 19h14"/>'),
   command: svg('<path d="M9 6.5a2.5 2.5 0 10-2.5 2.5H9V6.5zM15 6.5a2.5 2.5 0 112.5 2.5H15V6.5zM9 17.5A2.5 2.5 0 116.5 15H9v2.5zM15 17.5a2.5 2.5 0 102.5-2.5H15v2.5z"/><rect x="9" y="9" width="6" height="6" rx="1"/>'),
+  gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06A1.65 1.65 0 009 4.6h.09A1.65 1.65 0 0010 3.09V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06A1.65 1.65 0 0019.4 9v.09a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/>'),
   pin: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z"/><path d="M12 14v6"/>'),
   pinFill: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z" fill="currentColor"/><path d="M12 14v6"/>'),
   star: svg('<path d="M12 4l2.4 5 5.4.7-4 3.8 1 5.4L12 16.3 7.2 18.9l1-5.4-4-3.8 5.4-.7L12 4z"/>'),
@@ -66,6 +67,16 @@ const esc = (s) =>
 
 const STATE_LABEL = { live: '活跃', warm: '温存', cold: '冷存', archived: '归档' };
 const ENGINE_LABEL = { bing: '必应', google: 'Google', duckduckgo: 'DuckDuckGo', baidu: '百度' };
+// Font-size tiers; must match db::normalize_font_size / font_px_of. The Rust
+// side turns the tier into shell-webview zoom and page-webview zoom scale, so
+// both the app UI and web content render body text at the chosen px size
+// (small 14 / standard 16 / large 18 / larger 20).
+const FONT_TIERS = [
+  ['small', '小', 14],
+  ['standard', '标准', 16],
+  ['large', '大', 18],
+  ['larger', '更大', 20],
+];
 
 function hostOf(url) {
   try {
@@ -136,7 +147,7 @@ document.addEventListener(
 /* ------------------------------------------------------------------ */
 const S = {
   snap: null,
-  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'downloads' | 'history' | 'confirm' | 'tabs' | 'permission'
+  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'settings' | 'downloads' | 'history' | 'confirm' | 'tabs' | 'permission'
   wsMenuOpen: false,
   wsCreating: false,
   renamingGroup: null,
@@ -440,6 +451,7 @@ function initTopbar() {
       <button class="icon-btn" data-action="open-find" title="页内查找 (${MOD()}F)">${ICONS.find}</button>
       <button class="icon-btn" data-action="open-downloads" title="下载内容 (${MOD()}J)">${ICONS.download}</button>
       <button class="mem-pill" id="mem-pill" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)"><span class="pip"></span><span class="mem-text">— MB</span></button>
+      <button class="icon-btn" data-action="open-settings" title="设置">${ICONS.gear}</button>
       <button class="icon-btn" data-action="open-palette" title="命令面板 (${MOD()}K)">${ICONS.command}</button>
     </div>
     ${IS_MAC ? '' : `<div class="win-ctrls" id="win-ctrls">
@@ -751,6 +763,7 @@ function renderStartPage() {
 const COMMANDS = [
   { id: 'new-tab', title: '新建标签页', sub: '回到起始页，开始新的浏览', kbd: () => `${MOD()}T`, icon: 'plus', keywords: 'new tab xinjian xinbiaoqian', run: async () => { await closeOverlayThen(() => invoke('new_tab')); } },
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
+  { id: 'settings', title: '设置', sub: '字号、默认搜索引擎与历史保留', icon: 'gear', keywords: 'settings shezhi zihao ziti font search engine sousuo lishi', run: async () => { await openOverlay('settings'); } },
   { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
   { id: 'history', title: '历史记录', sub: '按天浏览访问历史，可搜索、删除', kbd: () => HIST_KEY(), icon: 'clock', keywords: 'history lishi lishijilu fangwen jilu', run: async () => { await openHistory(); } },
   { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
@@ -1077,6 +1090,7 @@ function renderOverlay() {
   if (S.overlay === 'omnibox') renderOmniPanel();
   else if (S.overlay === 'palette') renderPalette();
   else if (S.overlay === 'budget') renderBudget(true);
+  else if (S.overlay === 'settings') renderSettings();
   else if (S.overlay === 'downloads') renderDownloads();
   else if (S.overlay === 'history') renderHistory();
   else if (S.overlay === 'confirm') renderConfirm();
@@ -1507,14 +1521,31 @@ function loadedCardHtml(b) {
   return `<div class="b-card-title">已加载标签 <span class="extra">按最近使用排序</span></div>${rows}`;
 }
 
+function engineOptionsHtml(cur) {
+  return ['bing', 'google', 'duckduckgo', 'baidu']
+    .map((k) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${ENGINE_LABEL[k]}</option>`)
+    .join('');
+}
+
+function historyOptionsHtml(cur) {
+  return [
+    [30, '30 天'],
+    [90, '90 天'],
+    [180, '180 天'],
+    [365, '1 年'],
+    [0, '永久保留'],
+  ]
+    .map(([v, label]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${label}</option>`)
+    .join('');
+}
+
 function policyCardHtml() {
   const b = S.snap.budget;
   const warmOpts = [...new Set([1, 2, 3, 5, 10, b.warm_min])].sort((a, c) => a - c);
   const coldOpts = [...new Set([5, 10, 15, 30, 60, b.cold_min])].sort((a, c) => a - c);
   const cacheOpts = [256, 512, 1024, 2048, 4096];
-  const eng = S.snap.settings.search_engine || 'bing';
   const sel = (opts, cur, label) => opts.map((v) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${label(v)}</option>`).join('');
-  return `<div class="b-card-title">回收策略与设置</div>
+  return `<div class="b-card-title">回收策略</div>
     <div class="b-set-row">
       <div><div class="sl">已加载标签上限</div><div class="sd">硬上限，超出时按闲置时间冷存</div></div>
       <div class="stepper">
@@ -1534,27 +1565,67 @@ function policyCardHtml() {
     <div class="b-set-row">
       <div><div class="sl">缓存配额</div><div class="sd">站点缓存软上限（后续按站策略联动）</div></div>
       <select class="sel" id="set-cache">${sel(cacheOpts, b.cache_quota_mb, (v) => fmtSize(v))}</select>
-    </div>
+    </div>`;
+}
+
+/* --- settings sheet --- */
+function renderSettings() {
+  overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+    <aside class="sheet" id="settings-sheet">
+      <div class="sheet-head">
+        <h2>设置</h2>
+        <span class="sub">${platformLabel()}</span>
+        <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
+      </div>
+      <div class="sheet-body" id="settings-body">
+        <div class="b-card" id="s-appearance-card"></div>
+        <div class="b-card" id="s-search-card"></div>
+      </div>
+    </aside>`;
+  $('#s-appearance-card').innerHTML = appearanceCardHtml();
+  $('#s-search-card').innerHTML = searchCardHtml();
+}
+
+function appearanceCardHtml() {
+  const cur = S.snap.settings.font_size || 'standard';
+  return `<div class="b-card-title">外观</div>
+    <div class="b-set-row stack">
+      <div><div class="sl">字号</div><div class="sd">同时作用于应用界面与网页内容，标准 16px 对齐浏览器默认字号</div></div>
+      <div class="seg-pick" role="group" aria-label="字号">
+        ${FONT_TIERS.map(
+          ([key, label, px]) =>
+            `<button type="button" class="seg-opt ${key === cur ? 'on' : ''}" data-action="set-font-size" data-value="${key}" aria-pressed="${key === cur}"><b>${label}</b><span>${px}px</span></button>`
+        ).join('')}
+      </div>
+    </div>`;
+}
+
+function searchCardHtml() {
+  const st = S.snap.settings;
+  return `<div class="b-card-title">搜索与历史</div>
     <div class="b-set-row">
       <div><div class="sl">默认搜索引擎</div><div class="sd">地址栏输入非网址内容时使用</div></div>
-      <select class="sel" id="set-engine">
-        ${['bing', 'google', 'duckduckgo', 'baidu'].map((k) => `<option value="${k}" ${k === eng ? 'selected' : ''}>${ENGINE_LABEL[k]}</option>`).join('')}
-      </select>
+      <select class="sel" id="set-engine">${engineOptionsHtml(st.search_engine || 'bing')}</select>
     </div>
     <div class="b-set-row">
       <div><div class="sl">历史保留</div><div class="sd">超期记录由后台自动清理</div></div>
-      <select class="sel" id="set-history-days">
-        ${[
-          [30, '30 天'],
-          [90, '90 天'],
-          [180, '180 天'],
-          [365, '1 年'],
-          [0, '永久保留'],
-        ]
-          .map(([v, label]) => `<option value="${v}" ${S.snap.settings.history_days === v ? 'selected' : ''}>${label}</option>`)
-          .join('')}
-      </select>
+      <select class="sel" id="set-history-days">${historyOptionsHtml(st.history_days)}</select>
     </div>`;
+}
+
+/** Reflect the persisted snapshot without rebuilding the form (keeps focus and
+ *  open select popups stable while changing settings). */
+function syncSettingsUi() {
+  const st = S.snap.settings;
+  for (const btn of $$('#settings-sheet [data-action="set-font-size"]')) {
+    const on = btn.dataset.value === st.font_size;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  const eng = $('#set-engine');
+  if (eng) eng.value = st.search_engine || 'bing';
+  const hd = $('#set-history-days');
+  if (hd) hd.value = String(st.history_days);
 }
 
 function wlCardHtml() {
@@ -1571,7 +1642,9 @@ function wlCardHtml() {
 
 async function updateSettings(patch) {
   const res = await runCmd('update_settings', { patch });
-  if (res && S.overlay === 'budget') renderBudget(true);
+  if (!res) return;
+  if (S.overlay === 'budget') renderBudget(true);
+  else if (S.overlay === 'settings') syncSettingsUi();
 }
 
 async function addWhitelist() {
@@ -2150,6 +2223,7 @@ function setSnapshot(snap) {
   updateTopbar();
   renderStartPage();
   if (S.overlay === 'budget') renderBudget(false);
+  else if (S.overlay === 'settings') syncSettingsUi();
   else if (S.overlay === 'downloads') renderDownloads();
   else if (S.overlay === 'palette') updatePalList(false);
   else if (S.overlay === 'omnibox') updateOmniList(false);
@@ -2222,6 +2296,14 @@ async function handleAction(action, el, e) {
     }
     case 'open-budget':
       openOverlay('budget');
+      break;
+    case 'open-settings':
+      openOverlay('settings');
+      break;
+    case 'set-font-size':
+      if (S.snap && S.snap.settings.font_size !== el.dataset.value) {
+        updateSettings({ fontSize: el.dataset.value });
+      }
       break;
     case 'open-downloads':
       openOverlay('downloads');
@@ -2673,6 +2755,9 @@ async function boot() {
   await listen('permission-request', (e) => enqueuePermission(e.payload));
 
   try {
+    // Apply the persisted font-size tier to the shell before first paint so
+    // page-webview bounds computed by Rust and the scaled UI stay in sync.
+    await invoke('sync_shell_zoom');
     const snap = await invoke('get_snapshot');
     setSnapshot(snap);
   } catch (e) {

@@ -69,6 +69,52 @@ pub struct SettingsView {
     pub sidebar_collapsed: bool,
     /// History retention in days; 0 keeps everything until the row cap.
     pub history_days: u32,
+    /// Global font-size tier: "small" | "standard" | "large" | "larger".
+    /// Drives the shell UI webview zoom and every page webview's base scale.
+    pub font_size: String,
+}
+
+/// Font-size tiers. "standard" is the default and maps to 16px body text,
+/// matching the browser default page font size; the other tiers are 14/18/20px.
+pub const FONT_SIZE_SMALL: &str = "small";
+pub const FONT_SIZE_STANDARD: &str = "standard";
+pub const FONT_SIZE_LARGE: &str = "large";
+pub const FONT_SIZE_LARGER: &str = "larger";
+
+/// The shell stylesheet is authored against a 13px body font, so its zoom
+/// factor for a tier is target_px / 13. Scaling the whole shell webview (not
+/// only font-size declarations) keeps padding, gaps and row heights in
+/// proportion to the text instead of leaving larger glyphs cramped.
+pub const SHELL_BASE_FONT_PX: f64 = 13.0;
+/// Page webviews already have a 16px default body font at zoom 1.0.
+pub const PAGE_BASE_FONT_PX: f64 = 16.0;
+
+pub fn normalize_font_size(value: &str) -> String {
+    match value {
+        FONT_SIZE_SMALL | FONT_SIZE_LARGE | FONT_SIZE_LARGER => value.to_string(),
+        _ => FONT_SIZE_STANDARD.to_string(),
+    }
+}
+
+/// Target base font size in CSS px for a tier (14 / 16 / 18 / 20).
+pub fn font_px_of(tier: &str) -> f64 {
+    match tier {
+        FONT_SIZE_SMALL => 14.0,
+        FONT_SIZE_LARGE => 18.0,
+        FONT_SIZE_LARGER => 20.0,
+        _ => 16.0,
+    }
+}
+
+/// Shell webview zoom for a tier so its 13px body renders at target px.
+pub fn shell_zoom_of(tier: &str) -> f64 {
+    font_px_of(tier) / SHELL_BASE_FONT_PX
+}
+
+/// Multiplier applied on top of each page's own zoom so page body text
+/// renders at target px (pages default to 16px at zoom 1.0).
+pub fn page_scale_of(tier: &str) -> f64 {
+    font_px_of(tier) / PAGE_BASE_FONT_PX
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -442,6 +488,9 @@ pub fn load_settings(conn: &Connection) -> SettingsView {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(180)
             .min(3650),
+        font_size: normalize_font_size(
+            &get_setting(conn, "font_size").unwrap_or_else(|| FONT_SIZE_STANDARD.into()),
+        ),
     }
 }
 

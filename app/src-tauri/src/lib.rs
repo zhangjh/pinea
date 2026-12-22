@@ -600,6 +600,7 @@ pub fn run() {
             browser::open_console,
             browser::zoom_step,
             browser::zoom_shell,
+            browser::sync_shell_zoom,
             browser::toggle_pin,
             browser::toggle_retained,
             browser::create_group,

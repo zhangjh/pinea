@@ -1148,6 +1148,42 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .b-set-row:first-of-type { border-top: none; padding-top: 0; }
 .b-set-row .sl { font-size: 12.5px; color: var(--ink); font-weight: 560; }
 .b-set-row .sd { font-size: 11px; color: var(--muted); margin-top: 1px; }
+.b-set-row.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+.seg-pick {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: rgba(27, 33, 29, 0.045);
+}
+.seg-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  min-height: 42px;
+  padding: 5px 4px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.25;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+.seg-opt b { font-weight: 650; }
+.seg-opt span { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.seg-opt:hover { background: rgba(255, 255, 255, 0.6); color: var(--ink); }
+.seg-opt.on {
+  background: #fff;
+  border-color: rgba(47, 107, 79, 0.32);
+  color: var(--pine);
+  box-shadow: var(--shadow-sm);
+}
+.seg-opt.on span { color: var(--pine); }
 .stepper { display: inline-flex; align-items: center; gap: 2px; background: rgba(27, 33, 29, 0.045); border-radius: 9px; padding: 2px; flex: none; }
 .stepper button { width: 24px; height: 24px; border: none; background: transparent; border-radius: 7px; cursor: pointer; color: var(--ink-2); display: grid; place-items: center; font-size: 14px; line-height: 1; }
 .stepper button:hover { background: #fff; box-shadow: var(--shadow-sm); color: var(--ink); }
@@ -1370,4 +1406,25 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
   .sp-cards { grid-template-columns: 1fr; }
   .sp-greet { font-size: 38px; }
   .mem-pill span.mem-text { display: none; }
+}
+
+/* The shell is scaled as a whole when the font-size tier grows, so a small
+ * window has fewer CSS pixels than at the default tier. Drop secondary
+ * chrome progressively to keep the address bar usable; every hidden control
+ * keeps its keyboard shortcut and/or sidebar entry. */
+@media (max-width: 960px) {
+  .mem-pill { display: none; }
+  .omni-kbd { display: none; }
+}
+@media (max-width: 800px) {
+  .top-actions [data-action="open-find"],
+  .top-actions [data-action="open-downloads"],
+  .top-actions [data-action="open-palette"] { display: none; }
+}
+@media (max-width: 760px) {
+  .topbar { padding: 0 6px; gap: 2px; }
+  .omnibox { margin: 0 2px; padding: 0 6px 0 8px; }
+  .omni-right { display: none; }
+  .nav-btn { width: 26px; }
+  .win-btn { width: 30px; }
 }
