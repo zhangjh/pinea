@@ -4,7 +4,7 @@
 //! geolocation are asked per origin and remembered in `site_permissions`.
 //!
 //! The actual prompt lives in the shell UI. Page scripts reach it through
-//! `qizhi-bridge://` navigations (intercepted in `browser::on_navigation`),
+//! `pinea-bridge://` navigations (intercepted in `browser::on_navigation`),
 //! which gives us an async request/response channel without exposing Tauri
 //! IPC to remote origins. Native WebKit permission callbacks (camera/mic on
 //! macOS, all kinds on Windows) happen *after* the page-level prompt, so they
@@ -134,7 +134,7 @@ struct PermReq {
     origin: String,
 }
 
-/// `qizhi-bridge://perm?d={"id","kind","origin"}` from the injected shim.
+/// `pinea-bridge://perm?d={"id","kind","origin"}` from the injected shim.
 pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
     let Some(raw) = u
         .query_pairs()
@@ -232,7 +232,7 @@ fn eval_geo(app: &AppHandle, tab_id: &str, req_id: &str, payload: serde_json::Va
     browser::eval_in_tab(app, tab_id, &js);
 }
 
-/// `qizhi-bridge://geo?d={"id","origin"}`: position fix via CoreLocation.
+/// `pinea-bridge://geo?d={"id","origin"}`: position fix via CoreLocation.
 pub fn handle_geo_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
     let Some(raw) = u
         .query_pairs()
@@ -353,7 +353,7 @@ mod geo {
     fn delegate_instance() -> *mut AnyObject {
         static CLS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
         let cls = *CLS.get_or_init(|| -> Option<&'static AnyClass> {
-            let mut b = ClassBuilder::new(c"QizhiLocationDelegate", NSObject::class())?;
+            let mut b = ClassBuilder::new(c"PineaLocationDelegate", NSObject::class())?;
             unsafe {
                 b.add_method(
                     objc2::sel!(locationManager:didUpdateLocations:),
@@ -420,7 +420,7 @@ mod geo {
         let status: i64 = unsafe { msg_send![mgr, authorizationStatus] };
         match status {
             0 => {
-                // Not determined yet: macOS shows its location prompt for Qizhi.
+                // Not determined yet: macOS shows its location prompt for Pinea.
                 let _: () = unsafe { msg_send![mgr, requestWhenInUseAuthorization] };
                 None
             }

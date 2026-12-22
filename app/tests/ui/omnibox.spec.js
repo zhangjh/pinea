@@ -40,15 +40,15 @@ test.describe('地址栏与建议列表', () => {
     s.settings.search_engine = 'google';
     await boot(page, s);
     await page.locator('#addr').click();
-    await page.locator('#addr').fill('栖枝 浏览器');
+    await page.locator('#addr').fill('松针 浏览器');
 
     const first = page.locator('#omni-list .list-item').first();
-    await expect(first.locator('.li-title')).toHaveText('搜索 “栖枝 浏览器”');
+    await expect(first.locator('.li-title')).toHaveText('搜索 “松针 浏览器”');
     await expect(first.locator('.li-sub')).toHaveText('使用 Google 搜索');
     await expect(first.locator('.li-ico')).toHaveClass(/search/);
 
     await page.locator('#addr').press('Enter');
-    expect(await lastCall(page, 'navigate')).toEqual({ input: '栖枝 浏览器' });
+    expect(await lastCall(page, 'navigate')).toEqual({ input: '松针 浏览器' });
   });
 
   test('输入后立刻回车执行当前输入，不会执行上一次列表项', async ({ page }) => {

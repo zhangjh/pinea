@@ -2165,7 +2165,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qizhi-prototype"
+name = "pinea-prototype"
 version = "0.1.0"
 dependencies = [
  "serde",

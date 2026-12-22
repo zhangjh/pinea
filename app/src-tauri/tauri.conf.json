@@ -7,7 +7,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "栖枝 Qizhi",
+        "title": "松针 Pinea",
         "width": 1440,
         "height": 900,
         "minWidth": 1040,
@@ -38,7 +38,7 @@
     ],
     "targets": "all"
   },
-  "identifier": "cn.zhangjh.qizhi",
-  "productName": "Qizhi",
+  "identifier": "cn.zhangjh.pinea",
+  "productName": "Pinea",
   "version": "../package.json"
 }

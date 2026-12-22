@@ -7,7 +7,7 @@
  *   - the shell UI (`app.js` keydown handler) invokes the returned action id
  *     locally or forwards it to Rust;
  *   - page webviews (`inject.rs` -> `KEYS_JS`) match combos in a capture-phase
- *     keydown listener and forward ids to Rust via `qizhi-bridge://key`.
+ *     keydown listener and forward ids to Rust via `pinea-bridge://key`.
  * Every id matches a `handle_menu` arm in `lib.rs`.
  */
 (function () {

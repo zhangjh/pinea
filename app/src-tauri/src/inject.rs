@@ -105,7 +105,7 @@ pub const PROBE_JS: &str = r##"
 /// - Notifications are always denied.
 /// - Camera / microphone / geolocation ask the shell first; only after the
 ///   user approves does the wrapped call reach WebKit (or, for geolocation on
-///   macOS, the shell's CoreLocation helper via `qizhi-bridge://geo`).
+///   macOS, the shell's CoreLocation helper via `pinea-bridge://geo`).
 pub const PERM_JS: &str = r##"
 (() => {
   if (window.__qzPerm) return;
@@ -143,7 +143,7 @@ pub const PERM_JS: &str = r##"
     }, 45000);
     pending.set(id, { resolve, timer });
     try {
-      window.location.href = 'qizhi-bridge://perm?d=' + encodeURIComponent(JSON.stringify({ id, kind, origin }));
+      window.location.href = 'pinea-bridge://perm?d=' + encodeURIComponent(JSON.stringify({ id, kind, origin }));
     } catch (e) {
       pending.delete(id);
       clearTimeout(timer);
@@ -244,7 +244,7 @@ pub const PERM_JS: &str = r##"
         }, 15000);
         geoPending.set(id, { success, error, timer, cancelled: false });
         try {
-          window.location.href = 'qizhi-bridge://geo?d=' + encodeURIComponent(JSON.stringify({ id, origin }));
+          window.location.href = 'pinea-bridge://geo?d=' + encodeURIComponent(JSON.stringify({ id, origin }));
         } catch (e) {
           geoPending.delete(id);
           clearTimeout(timer);
@@ -315,7 +315,7 @@ pub const PERM_JS: &str = r##"
 })();
 "##;
 
-/// Page -> shell bridge. Signals are sent as blocked `qizhi-bridge://` iframe navigations,
+/// Page -> shell bridge. Signals are sent as blocked `pinea-bridge://` iframe navigations,
 /// which do not need Tauri IPC access for remote origins.
 pub const BRIDGE_JS: &str = r##"
 (() => {
@@ -325,7 +325,7 @@ pub const BRIDGE_JS: &str = r##"
     try {
       // Top-level navigation is intercepted and cancelled in Rust. Unlike an iframe
       // this is not blocked by page CSP (frame-src), and the page stays in place.
-      window.location.href = 'qizhi-bridge://' + kind + '?d=' + encodeURIComponent(JSON.stringify(data || {}));
+      window.location.href = 'pinea-bridge://' + kind + '?d=' + encodeURIComponent(JSON.stringify(data || {}));
     } catch (e) {}
   };
   document.addEventListener('contextmenu', (e) => {
@@ -373,7 +373,7 @@ pub const KEYS_JS: &str = concat!(
       e.preventDefault();
       e.stopImmediatePropagation();
       if (act === 'close_tab' && e.repeat) return;
-      window.location.href = 'qizhi-bridge://key?d=' + encodeURIComponent(JSON.stringify({ id: act, t: '__QZ_KEY_TOKEN__' }));
+      window.location.href = 'pinea-bridge://key?d=' + encodeURIComponent(JSON.stringify({ id: act, t: '__PINEA_KEY_TOKEN__' }));
     } catch (err) {}
   }, true);
 })();

@@ -261,7 +261,7 @@ fn list_tabs(app: AppHandle) -> Vec<String> {
         .collect()
 }
 
-/// Headless self-test (QIZHI_SELFTEST=1): V1 lifecycle + V2 cold reclaim +
+/// Headless self-test (PINEA_SELFTEST=1): V1 lifecycle + V2 cold reclaim +
 /// V3 timing on data: pages, prints SELFTEST lines and exits.
 /// For CI / sandbox runs under Xvfb; not a substitute for Win/Mac runs.
 fn selftest(window: Window) {
@@ -390,7 +390,7 @@ pub fn run() {
                     }
                 });
             }
-            if std::env::var("QIZHI_SELFTEST").is_ok() {
+            if std::env::var("PINEA_SELFTEST").is_ok() {
                 if let Some(window) = app.get_window("main") {
                     std::thread::spawn(move || selftest(window));
                 }
@@ -407,5 +407,5 @@ pub fn run() {
             list_tabs
         ])
         .run(tauri::generate_context!())
-        .expect("error while running qizhi prototype");
+        .expect("error while running pinea prototype");
 }

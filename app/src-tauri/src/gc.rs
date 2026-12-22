@@ -41,7 +41,7 @@ fn sys_mutex() -> &'static Mutex<System> {
 }
 
 /// Snapshot engine pids before any webview exists so only processes spawned
-/// by Qizhi are attributed to it. macOS XPC services are parented to launchd,
+/// by Pinea are attributed to it. macOS XPC services are parented to launchd,
 /// so a parent-chain walk alone cannot see them.
 pub fn capture_baseline() {
     let mut sys = System::new();
@@ -85,7 +85,7 @@ pub fn memory_stats() -> MemStats {
     // 2) baseline diff for XPC / detached engine processes (macOS only):
     //    XPC services are reparented to launchd. On Windows/Linux every engine
     //    process is a descendant of the app, and a name-based diff would also
-    //    sweep in other apps' WebView2/WebKit processes started after Qizhi.
+    //    sweep in other apps' WebView2/WebKit processes started after Pinea.
     #[cfg(target_os = "macos")]
     {
         let base = baseline().lock().unwrap();

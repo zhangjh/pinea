@@ -1,5 +1,5 @@
 //! Debug-only scripted driver for local UI verification.
-//! Enabled by setting QIZHI_E2E to a script file path; not compiled in release.
+//! Enabled by setting PINEA_E2E to a script file path; not compiled in release.
 #![cfg(debug_assertions)]
 
 use crate::browser;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 pub fn maybe_spawn(app: AppHandle) {
-    let Ok(path) = std::env::var("QIZHI_E2E") else {
+    let Ok(path) = std::env::var("PINEA_E2E") else {
         return;
     };
     let Ok(script) = std::fs::read_to_string(path) else {
@@ -118,7 +118,7 @@ pub fn maybe_spawn(app: AppHandle) {
                 }
                 "pagekey" => {
                     // Replay the real page-side shortcut path: navigate the
-                    // active tab to qizhi-bridge://key with its own token, so
+                    // active tab to pinea-bridge://key with its own token, so
                     // the action goes through on_navigation -> handle_key_bridge
                     // -> run_on_main_thread(handle_menu) exactly like KEYS_JS.
                     let active = browser::snapshot_now(&app).active_tab;
@@ -137,7 +137,7 @@ pub fn maybe_spawn(app: AppHandle) {
                         {
                             if let Some(wv) = w.get_webview(&label) {
                                 let js = format!(
-                                    "window.location.href='qizhi-bridge://key?d='+encodeURIComponent(JSON.stringify({{id:'{}',t:'{}'}}))",
+                                    "window.location.href='pinea-bridge://key?d='+encodeURIComponent(JSON.stringify({{id:'{}',t:'{}'}}))",
                                     rest.trim(),
                                     token
                                 );

@@ -1,10 +1,10 @@
 [package]
-name = "qizhi-prototype"
+name = "pinea-prototype"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "qizhi_prototype_lib"
+name = "pinea_prototype_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

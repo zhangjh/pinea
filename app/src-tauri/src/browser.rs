@@ -145,7 +145,7 @@ pub struct Runtime {
     pub nav_streak_at: i64,
     pub load_started_at: i64,
     /// Per-webview bridge key token (also embedded in KEYS_JS). Kept here so
-    /// the debug E2E driver can replay the real `qizhi-bridge://key` path.
+    /// the debug E2E driver can replay the real `pinea-bridge://key` path.
     pub key_token: Option<String>,
     /// Row id of the history entry for the current document, used to backfill
     /// the title and to collapse reloads into the same visit.
@@ -587,7 +587,7 @@ fn create_webview(
     let a_dl2 = app.clone();
     let id_dl2 = id.to_string();
     let a_perm = app.clone();
-    // Per-webview token so a page cannot forge `qizhi-bridge://key` navigations
+    // Per-webview token so a page cannot forge `pinea-bridge://key` navigations
     // to drive browser commands; only the injected KEYS_JS closure knows it.
     let key_token = fresh_key_token();
     let key_tok = key_token.clone();
@@ -605,7 +605,7 @@ fn create_webview(
         .devtools(true);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.initialization_script(
-        crate::inject::KEYS_JS.replace("__QZ_KEY_TOKEN__", &key_token),
+        crate::inject::KEYS_JS.replace("__PINEA_KEY_TOKEN__", &key_token),
     );
     #[cfg(target_os = "windows")]
     let builder = builder.additional_browser_args(WIN_BROWSER_ARGS);
@@ -615,7 +615,7 @@ fn create_webview(
             PageLoadEvent::Finished => on_load_finished(&a_pl, &id_pl),
         })
         .on_navigation(move |u| {
-            if u.scheme() == "qizhi-bridge" {
+            if u.scheme() == "pinea-bridge" {
                 if u.host_str() == Some("key") {
                     handle_key_bridge(&a_nav, &key_tok, u);
                 } else {
@@ -721,7 +721,7 @@ struct BridgeCtxMsg {
     sel: bool,
 }
 
-/// Page-initiated bridge events arrive as blocked `qizhi-bridge://` navigations.
+/// Page-initiated bridge events arrive as blocked `pinea-bridge://` navigations.
 fn handle_bridge(app: &AppHandle, id: &str, u: &url::Url) {
     match u.host_str() {
         Some("ctx") => handle_ctx_bridge(app, id, u),
@@ -743,7 +743,7 @@ struct BridgeKeyMsg {
     t: String,
 }
 
-/// `qizhi-bridge://key?d={"id","t"}` from the injected KEYS_JS listener.
+/// `pinea-bridge://key?d={"id","t"}` from the injected KEYS_JS listener.
 ///
 /// The token is generated per webview and only embedded in the injected
 /// script's closure, so page script cannot forge bridge navigations.
@@ -928,7 +928,7 @@ fn on_load_finished(app: &AppHandle, id: &str) {
     // renderer still paints the old zoom (WebView2Feedback#1022). On macOS
     // this is an idempotent WKWebView pageZoom re-set (macOS 11+; older
     // systems ignore the error as elsewhere). Note: loads cancelled at
-    // NavigationStarting (the qizhi-bridge key path) do NOT reach this hook
+    // NavigationStarting (the pinea-bridge key path) do NOT reach this hook
     // on WebView2 — zoom_internal handles that case with a delayed re-apply.
     if let Some(label) = label {
         if let Some(window) = app.get_window("main") {
@@ -1715,7 +1715,7 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
         }
     }
     // WebView2 (Windows page-shortcut path): page-focused zoom keys are
-    // forwarded as `qizhi-bridge://key` navigations that on_navigation cancels.
+    // forwarded as `pinea-bridge://key` navigations that on_navigation cancels.
     // When the cancellation completes, WebView2 resets the current document's
     // zoom to 1.0 (WebView2Feedback#2349), swallowing the set_zoom above, and
     // no NavigationCompleted fires for a load cancelled at NavigationStarting,
@@ -2369,7 +2369,7 @@ fn downloads_dir(app: &AppHandle) -> PathBuf {
         .path()
         .download_dir()
         .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("Qizhi")
+    base.join("Pinea")
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -2529,7 +2529,7 @@ fn finish_download(app: &AppHandle, tab_id: &str, url: &str, success: bool) {
         }
     }
     if success {
-        emit_toast(app, "success", "下载完成", &format!("{} 已保存到 下载/Qizhi", filename));
+        emit_toast(app, "success", "下载完成", &format!("{} 已保存到 下载/Pinea", filename));
     } else {
         emit_toast(app, "error", "下载失败", &filename);
     }
@@ -3257,7 +3257,7 @@ mod tests {
 
     #[test]
     fn unique_path_avoids_overwriting_existing_files() {
-        let dir = std::env::temp_dir().join(format!("qizhi-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pinea-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(unique_path(&dir, "a.txt"), dir.join("a.txt"));

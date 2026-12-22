@@ -33,7 +33,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         b.build(app)
     };
 
-    let app_menu = SubmenuBuilder::new(app, "栖枝 Qizhi")
+    let app_menu = SubmenuBuilder::new(app, "松针 Pinea")
         .about(None)
         .separator()
         .services()
@@ -545,7 +545,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
-            let conn = db::open(&data_dir.join("qizhi.db")).map_err(std::io::Error::other)?;
+            let conn = db::open(&data_dir.join("pinea.db")).map_err(std::io::Error::other)?;
             let core = Core::new(conn);
             let initial = core;
             // Session restore: persisted live/warm tabs become cold on launch.
@@ -633,5 +633,5 @@ pub fn run() {
             window_ctl,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Qizhi");
+        .expect("error while running Pinea");
 }

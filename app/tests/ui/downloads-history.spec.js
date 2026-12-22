@@ -26,7 +26,7 @@ test.describe('下载面板', () => {
     await expect(rows).toHaveCount(3);
     await expect(modal.locator('.dl-name')).toHaveText(['setup.exe', 'report.docm', 'manual.pdf']);
     await expect(modal.locator('.dl-state')).toHaveText(['已完成', '已完成', '已完成']);
-    await expect(rows.nth(0).locator('.dl-sub')).toContainText('Downloads\\Qizhi\\setup.exe');
+    await expect(rows.nth(0).locator('.dl-sub')).toContainText('Downloads\\Pinea\\setup.exe');
 
     await expect(modal.locator('.dl-risk.high')).toHaveCount(1);
     await expect(modal.locator('.dl-risk.high')).toContainText('可执行文件或安装包');
@@ -45,9 +45,9 @@ test.describe('下载面板', () => {
 
   test('下载完成与风险提示 toast 同时出现在侧栏和顶栏', async ({ page }) => {
     await boot(page);
-    await emit(page, 'toast', { kind: 'success', title: '下载完成', text: 'setup.exe 已保存到 下载/Qizhi' });
+    await emit(page, 'toast', { kind: 'success', title: '下载完成', text: 'setup.exe 已保存到 下载/Pinea' });
     await expect(page.locator('#toasts .toast.success')).toContainText('下载完成');
-    await expect(page.locator('#toasts .toast.success')).toContainText('setup.exe 已保存到 下载/Qizhi');
+    await expect(page.locator('#toasts .toast.success')).toContainText('setup.exe 已保存到 下载/Pinea');
     await expect(page.locator('#top-toast')).toHaveClass(/show/);
     await expect(page.locator('#top-toast .tt-title')).toHaveText('下载完成');
 

@@ -1,4 +1,4 @@
-/* Qizhi shell UI — vanilla ES module, no build step. */
+/* Pinea shell UI — vanilla ES module, no build step. */
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -15,7 +15,9 @@ const svg = (inner, vb = '0 0 24 24') =>
   `<svg class="ico" viewBox="${vb}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
 
 const ICONS = {
-  logo: svg('<circle cx="10.2" cy="12.6" r="4.5" stroke-width="2.5"/><path d="M 14.7 12.6 V 20.4" stroke-width="2.5" stroke-linecap="round"/><g transform="translate(5.5 1.35) scale(0.088) rotate(-8 50 24)"><path d="M 0 30 C 16 4 58 -6 100 12 C 76 44 30 54 0 30 Z" fill="#a8d6b3" stroke="none"/></g>'),
+  logo: svg('<g transform="translate(512,510) scale(1.41) translate(-512,-494)">' +
+    '<path d="M272.3 547.9 A252.0 252.0 0 1 1 409.5 700.2 A51.0 51.0 0 0 1 451.0 607.0 A150.0 150.0 0 1 0 369.3 516.4 C391.3 604.4 342.0 660.0 298.0 770.0 C282.0 654.0 250.3 459.9 272.3 547.9 Z" fill="currentColor" stroke="none"/>' +
+    '<path d="M450.0 550.0 Q576.2 510.4 646.0 398.0 Q510.0 425.0 450.0 550.0 Z" fill="#a8d6b3" stroke="none"/></g>', '0 0 1024 1024'),
   chevD: svg('<path d="M6 9l6 6 6-6"/>'),
   chevR: svg('<path d="M9 6l6 6-6 6"/>'),
   chevU: svg('<path d="M6 15l6-6 6 6"/>'),
@@ -365,7 +367,7 @@ function renderSidebar() {
       <div class="side-head">
         <div class="brand">
           <span class="brand-mark">${ICONS.logo}</span>
-          <span><div class="brand-name">栖枝</div><div class="brand-sub">Qizhi</div></span>
+          <span><div class="brand-name">松针</div><div class="brand-sub">Pinea</div></span>
         </div>
         <span class="spacer"></span>
         <button class="icon-btn new-tab-btn" data-action="new-tab" title="新建标签页 (${MOD()}T)">${ICONS.plus}</button>
@@ -734,7 +736,7 @@ function renderStartPage() {
     <div class="sp-inner">
       <div class="sp-date">${dateStr}</div>
       <h1 class="sp-greet">${greet}<span class="accent">。</span></h1>
-      <p class="sp-sub">标签有枝可栖。输入网址、搜索，或按 ${MOD()} K 在标签与历史里找东西。</p>
+      <p class="sp-sub">收放有度，针针有数。输入网址、搜索，或按 ${MOD()} K 在标签与历史里找东西。</p>
       <button class="sp-search" data-action="focus-omnibox">
         <span class="ico">${ICONS.search}</span>
         <span class="ph">搜索或输入网址…</span>
@@ -1690,13 +1692,13 @@ function renderDownloads() {
           </div>`;
         })
         .join('')
-    : `<div class="modal-empty">还没有下载记录。<br/>下载会保存到 下载/Qizhi 目录，完成后在这里与侧栏提示。</div>`;
+    : `<div class="modal-empty">还没有下载记录。<br/>下载会保存到 下载/Pinea 目录，完成后在这里与侧栏提示。</div>`;
   overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
     <div class="modal">
       <div class="modal-head">
         <span style="color:var(--pine);display:grid;place-items:center">${ICONS.download}</span>
         <h2>下载内容</h2>
-        <span class="sub" style="font-size:11.5px;color:var(--muted)">保存至 下载/Qizhi</span>
+        <span class="sub" style="font-size:11.5px;color:var(--muted)">保存至 下载/Pinea</span>
         <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
       </div>
       <div class="modal-body">${rows}</div>

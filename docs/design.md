@@ -1,21 +1,21 @@
-# 栖枝 Qizhi 设计方案
+# 松针 Pinea 设计方案
 
 > 版本：v4（2026-12-18，第三轮审阅修订：第一期排期矛盾、MCP Origin 规则、
 > 代理作用域更正、事件边界验证项；核对 tauri 2.13.1 / wry 0.58.2 源码）
-> 口号：标签有枝可栖。
+> 口号：收放有度，针针有数。
 > 本文档记录已拍板的决策；标注「起始建议」的参数待原型实测后调校。
 
 ## 1. 立项背景与定位
 
 Chrome 资源占用过高：每个子系统都按「内存够用」设计，只给模糊档位，
-占用随标签数无界增长且漂移大。栖枝的定位不是又一个 Chromium 换皮，
+占用随标签数无界增长且漂移大。松针的定位不是又一个 Chromium 换皮，
 而是重新实现浏览器**产品层**：外壳 UI、标签管理、资源策略、数据层、
 内置模块与 AI 层。引擎层全部使用现成库与系统 WebView，不自研。
 
 核心差异化三样：
 
 1. **可控预算**：已加载标签数有硬上限，内存占用可见、可归账、尽力回收。
-   不承诺内存确定性——进程管理权在 WebView 运行时，不在栖枝（见 4.3）。
+   不承诺内存确定性——进程管理权在 WebView 运行时，不在松针（见 4.3）。
 2. **模块条件激活**：替代扩展的功能按三档配置加载，不常驻吃资源。
 3. **AI 原生层**：BYOK 助手常驻参与浏览；浏览器能力以工具层形式
    对内置助手与外部 Agent（MCP）开放。
@@ -105,7 +105,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 - 每站点资源档案：记录哪个站最吃内存，GC 策略按站学习。
 - 预期收益须对竞品基线论证（见第 14 节），不对 Chrome 默认值：
   Chrome Memory Saver、Edge Sleeping Tabs、Arc/Zen 已有冻结与
-  回收。栖枝的净增量是标签数硬上限、归账透明度、更短的回收
+  回收。松针的净增量是标签数硬上限、归账透明度、更短的回收
   周期与 AI 层，不是「省 60–75%」这类对默认值的数字。
 - 温存档目标单一化为 CPU/电量：引擎在标签隐藏时本就会节流
   定时器/动画，温存的增量收益须在原型里用隐藏标签 CPU 基线
@@ -192,7 +192,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
     URL 计算真实 origin，与声明不一致直接拒绝（防止跨源伪造授权或
     骗取定位）。
   - 摄像头/麦克风/定位由初始化脚本拦截 `getUserMedia` 与
-    `navigator.geolocation`，经 `qizhi-bridge://perm` 桥接导航请
+    `navigator.geolocation`，经 `pinea-bridge://perm` 桥接导航请
     外壳弹窗；决定写入 `site_permissions(origin, kind, decision,
     updated_at)`，按 origin 记住。授权仅当前文档有效
     （`perm_grants` 按标签 label 记录，主框架提交新文档即清）。
@@ -209,7 +209,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
     `on_permission_request` 仅在当前文档有对应 grant 时 `Allow`，
     其余 `Deny`，系统级摄像头/麦克风授权仍由 macOS TCC 决定。
   - macOS 无 WebKit 定位权限 API：外壳放行后经
-    `qizhi-bridge://geo` 调 CoreLocation 取坐标回填页面；系统未
+    `pinea-bridge://geo` 调 CoreLocation 取坐标回填页面；系统未
     授权/拒绝、不可用、超时分别映射为 geolocation code 1/2/3。
   - 第三方 Cookie：
     - macOS：WKWebView 默认 ITP 即拦截全部第三方 Cookie（实测第三方
@@ -245,7 +245,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   webview 之前截获）；Windows/Linux 下 WebView2 获得焦点时菜单加速键
   不进消息循环，故主窗口设 `browserAcceleratorKeys=false`，改由共享表
   `ui/shortcuts.js` 在捕获阶段匹配：外壳 UI 直接执行本地动作，子
-  webview 则经 `qizhi-bridge://key` 转发（每个 webview 注入独立的
+  webview 则经 `pinea-bridge://key` 转发（每个 webview 注入独立的
   token，页面脚本无法伪造），只认 `isTrusted` 的真实按键。
   2026-12-21 Windows 实机验证：F11/Ctrl+Shift+F 全屏、Ctrl+F 查找、
   Ctrl+B 侧栏、Ctrl+T 新建、Ctrl+D 收藏均触发。
@@ -442,7 +442,7 @@ VPN（系统层的事）、深度下载管理器、需要后台常驻监听的�
 
 - MVP 范围与各期切分（上为建议，未拍板）。
 - GC 与预算起始参数的实测调校。
-- 商标与域名核查（栖枝 Qizhi 初步检索未发现同类占用）。
+- 商标与域名核查（松针 Pinea 初步检索未发现同类占用）。
 - 是否开源、发布与更新渠道。
 
 ## 14. 竞品基线
@@ -450,7 +450,7 @@ VPN（系统层的事）、深度下载管理器、需要后台常驻监听的�
 收益论证的对比对象不是 Chrome 默认值，而是已具备冻结/回收的
 现成方案：Chrome Memory Saver、Edge Sleeping Tabs、Arc、Zen、
 SigmaOS、Vivaldi。它们已有垂直标签、分组、工作区与睡眠回收。
-栖枝相对它们的净增量必须逐项成立：
+松针相对它们的净增量必须逐项成立：
 
 - 标签数硬上限与归账透明度（竞品只给模糊档位）；
 - 两级标签树统一标签/书签/保留页（竞品三者分离）；
@@ -463,7 +463,7 @@ SigmaOS、Vivaldi。它们已有垂直标签、分组、工作区与睡眠回收
 
 放弃扩展兼容意味着用户工具链重建。须提供对照与迁移路径：
 
-| Chrome 扩展类 | 栖枝替代 | 状态 |
+| Chrome 扩展类 | 松针替代 | 状态 |
 |---|---|---|
 | 广告拦截（uBlock 等） | 内置拦截模块 | MVP |
 | 密码管理器（Bitwarden） | 桥接模块 | MVP |

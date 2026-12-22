@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>栖枝验证原型</title>
+<title>松针验证原型</title>
 <style>
   * { box-sizing: border-box; }
   body { margin:0; font-family: system-ui, sans-serif; font-size:13px; display:flex; height:100vh; }
@@ -69,7 +69,7 @@ document.getElementById('hidemode').onchange = async e => {
 document.getElementById('csv').onclick = () => {
   const blob = new Blob([samples.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = 'qizhi-proto-samples.csv'; a.click();
+  a.href = URL.createObjectURL(blob); a.download = 'pinea-proto-samples.csv'; a.click();
 };
 
 function render() {

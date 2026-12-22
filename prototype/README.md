@@ -1,4 +1,4 @@
-# 栖枝验证原型
+# 松针验证原型
 
 目的：在投入正式开发前，验证设计方案中风险最高的几个点。
 原型只做验证，不做产品功能；代码不进正式版。
@@ -94,7 +94,7 @@ macOS 需 Xcode Command Line Tools。
 
 ### 2026-12-19 Linux 沙箱自测（Xvfb + WebKitGTK，debug 构建）
 
-`QIZHI_SELFTEST=1` 无头自测：10 个重型 data: 页（各约 20 万对象 +
+`PINEA_SELFTEST=1` 无头自测：10 个重型 data: 页（各约 20 万对象 +
 2000 节点 DOM）× 5 轮创建/冷存，failures=0。
 
 | 阶段 | total_mb | child_count |

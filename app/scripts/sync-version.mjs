@@ -29,7 +29,7 @@ syncFile('app/src-tauri/Cargo.toml', (content) =>
 
 syncFile('app/src-tauri/Cargo.lock', (content) =>
   content.replace(
-    /(\[\[package\]\]\r?\nname = "qizhi"\r?\nversion = ")[^"]*(")/,
+    /(\[\[package\]\]\r?\nname = "pinea"\r?\nversion = ")[^"]*(")/,
     `$1${version}$2`
   )
 );

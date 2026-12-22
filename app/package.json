@@ -1,8 +1,8 @@
 {
-  "name": "qizhi",
+  "name": "pinea",
   "private": true,
-  "version": "1.0.0",
-  "description": "栖枝 Qizhi — 轻量、AI 原生的桌面浏览器",
+  "version": "1.0.1",
+  "description": "松针 Pinea — 轻量、AI 原生的桌面浏览器",
   "scripts": {
     "dev": "tauri dev",
     "build": "node scripts/sync-version.mjs && tauri build && node scripts/collect-installers.mjs release",

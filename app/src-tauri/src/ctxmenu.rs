@@ -15,7 +15,7 @@ pub fn show_page_menu(app: &AppHandle) {
         return;
     };
     #[cfg(debug_assertions)]
-    if std::env::var("QIZHI_E2E_NO_MENU").is_ok() {
+    if std::env::var("PINEA_E2E_NO_MENU").is_ok() {
         return;
     }
     let (can_back, can_forward) = {
