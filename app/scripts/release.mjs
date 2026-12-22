@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readMultiline } from './multiline-input.mjs';
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(appDir, '..');
@@ -33,19 +34,10 @@ function gitOrFail(args, errorMessage) {
 }
 
 function readReleaseNotes() {
-  const hint =
-    process.platform === 'win32'
-      ? 'Ctrl+Z 后回车（Windows 终端）/ Ctrl+D（macOS、Linux、Git Bash）'
-      : 'Ctrl+D';
-  process.stdout.write(`\n请输入 release notes（支持多行），输入完成后按 ${hint} 结束：\n\n`);
-  return new Promise((resolve, reject) => {
-    let data = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on('end', () => resolve(data));
-    process.stdin.on('error', reject);
+  return readMultiline({
+    prompt: '\n请输入 release notes（支持多行），输入完成后按 Ctrl+D 结束：\n\n',
+  }).catch((error) => {
+    fail(error?.code === 'CANCELLED' ? '已取消输入。' : `读取 release notes 失败：${error.message}`);
   });
 }
 

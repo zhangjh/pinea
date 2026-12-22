@@ -62,7 +62,7 @@ npm test             # test:unit + test:ui
 1. 修改 `app/package.json` 的 `version` 并提交。
 2. 在 `app/` 下运行 `npm run release`。
    - 若提示版本同步产生的派生文件未提交，提交后重新运行即可。
-3. 输入多行 release notes，按 `Ctrl+D` 结束（Windows 终端为 `Ctrl+Z` 后回车）。
+3. 输入多行 release notes，按 `Ctrl+D` 结束（Windows / macOS / Linux 行为一致，Windows 下 `Ctrl+Z` 也兼容）。
 4. 脚本创建 annotated tag `v<version>` 并推送，触发 [release 工作流](.github/workflows/release.yml)：
    - Windows：MSI + NSIS 安装包
    - macOS：Apple Silicon + Intel 通用 DMG
