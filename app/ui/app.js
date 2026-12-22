@@ -730,6 +730,7 @@ function renderStartPage() {
     .join('');
 
   sp.innerHTML = `
+    <div class="sp-scroll">
     <div class="sp-inner">
       <div class="sp-date">${dateStr}</div>
       <h1 class="sp-greet">${greet}<span class="accent">。</span></h1>
@@ -753,6 +754,7 @@ function renderStartPage() {
         <span><b>标签 GC</b> 隐藏 3 分钟温存、15 分钟冷存，内存不随标签数无界增长</span>
         <span><b>两级树</b> 工作区 → 分组 → 标签，默认分组与已归档内置</span>
       </div>
+    </div>
     </div>
     ${branchArt()}`;
 }

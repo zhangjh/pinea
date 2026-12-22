@@ -900,19 +900,28 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 /* ------------------------------------------------------------------ */
 /* Start page                                                          */
 /* ------------------------------------------------------------------ */
+/* The start page itself only clips decorations (.sp-art bleeds past the
+   bottom-right corner); scrolling lives in .sp-scroll so the decoration's
+   bleed never counts as scrollable overflow. */
 .startpage {
   position: absolute;
   inset: 0;
-  overflow-y: auto;
+  overflow: hidden;
   background:
     radial-gradient(900px 520px at 88% -8%, rgba(196, 222, 205, 0.55) 0%, rgba(196, 222, 205, 0) 62%),
     radial-gradient(700px 500px at -5% 105%, rgba(233, 222, 196, 0.45) 0%, rgba(233, 222, 196, 0) 60%),
     var(--paper);
 }
 .startpage.hidden { display: none; }
+.sp-scroll {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
 .sp-inner {
   position: relative;
-  z-index: 2;
   max-width: 760px;
   margin: 0 auto;
   padding: 8.5vh 48px 48px;
