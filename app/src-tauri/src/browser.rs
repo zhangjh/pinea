@@ -1676,8 +1676,9 @@ pub fn reload_hard_internal(app: &AppHandle, id: &str) -> Result<(), String> {
                     let hooked = wv.with_webview(|pw| unsafe {
                         let obj = pw.inner() as *mut objc2::runtime::AnyObject;
                         if !obj.is_null() {
-                            let _: *mut objc2::runtime::AnyObject =
-                                objc2::msg_send![obj, reloadFromOrigin];
+                            // reloadFromOrigin returns void; declaring a pointer
+                            // return type here was undefined behaviour.
+                            let _: () = objc2::msg_send![obj, reloadFromOrigin];
                         }
                     });
                     if hooked.is_ok() {
