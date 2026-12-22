@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// 本地发布入口：读取 app/package.json 版本，创建 annotated tag 并推送，触发 GitHub Actions 构建。
+// 本地发布入口：读取 app/package.json 版本，触发 pinea-site 仓库的 release 工作流，
+// 由该工作流从本仓库拉取当前提交的源码构建安装包并发布到 pinea-site 的 Releases。
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -8,6 +9,8 @@ import { readMultiline } from './multiline-input.mjs';
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(appDir, '..');
+const SITE_REPO = 'zhangjh/pinea-site';
+const WORKFLOW = 'release.yml';
 
 const { version } = JSON.parse(readFileSync(path.join(appDir, 'package.json'), 'utf8'));
 const tag = `v${version}`;
@@ -19,14 +22,17 @@ function fail(message) {
   process.exit(1);
 }
 
-function git(args) {
-  const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
-  if (result.error) fail(`无法执行 git：${result.error.message}`);
+function run(command, commandArgs, options = {}) {
+  const result = spawnSync(command, commandArgs, {
+    encoding: 'utf8',
+    ...options,
+  });
+  if (result.error) fail(`无法执行 ${command}：${result.error.message}`);
   return result;
 }
 
-function gitOrFail(args, errorMessage) {
-  const result = git(args);
+function gitOrFail(gitArgs, errorMessage) {
+  const result = run('git', gitArgs, { cwd: repoRoot });
   if (result.status !== 0) {
     fail(`${errorMessage}\n${(result.stderr || result.stdout || '').trim()}`);
   }
@@ -39,6 +45,14 @@ function readReleaseNotes() {
   }).catch((error) => {
     fail(error?.code === 'CANCELLED' ? '已取消输入。' : `读取 release notes 失败：${error.message}`);
   });
+}
+
+function releaseExists(releaseTag) {
+  const result = run('gh', ['api', `repos/${SITE_REPO}/releases/tags/${releaseTag}`]);
+  if (result.status === 0) return true;
+  const detail = `${result.stderr || ''}${result.stdout || ''}`;
+  if (/HTTP 404|Not Found/i.test(detail)) return false;
+  fail(`无法查询 ${SITE_REPO} 的 Release：\n${detail.trim()}`);
 }
 
 if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
@@ -57,9 +71,8 @@ if (dirty) {
   fail(`工作区有未提交的已跟踪文件改动，请先提交后再发布：\n\n${dirty}`);
 }
 
-const sync = spawnSync(process.execPath, [path.join(appDir, 'scripts', 'sync-version.mjs')], {
+const sync = run(process.execPath, [path.join(appDir, 'scripts', 'sync-version.mjs')], {
   cwd: appDir,
-  encoding: 'utf8',
 });
 if (sync.stdout?.trim()) console.log(sync.stdout.trim());
 if (sync.status !== 0) {
@@ -74,26 +87,24 @@ if (dirtyAfterSync) {
   fail(`版本同步脚本更新了派生文件，请提交后再发布：\n\n${dirtyAfterSync}`);
 }
 
-const localTagExists = git(['rev-parse', '-q', '--verify', `refs/tags/${tag}`]).status === 0;
-const remoteTag = git(['ls-remote', '--exit-code', '--tags', 'origin', `refs/tags/${tag}`]);
-if (remoteTag.status !== 0 && remoteTag.status !== 2) {
-  fail(`无法检查远程 tag：\n${(remoteTag.stderr || remoteTag.stdout || '').trim()}`);
+const auth = run('gh', ['auth', 'status']);
+if (auth.status !== 0) {
+  fail('GitHub CLI 未登录或缺少权限。请先执行 gh auth login（token 需含 repo 与 workflow 权限）。');
 }
-const remoteTagExists = remoteTag.status === 0;
 
+const commit = gitOrFail(['rev-parse', 'HEAD'], '无法读取当前提交');
+const exists = releaseExists(tag);
+if (exists && !update) {
+  fail(
+    `Release ${tag} 已存在于 ${SITE_REPO}。\n如需重新发布，请添加 -u 覆盖：npm run release -- -u`
+  );
+}
 if (!update) {
-  if (localTagExists) {
-    fail(
-      `本地已存在 tag ${tag}。\n如需重新发布，请添加 -u 覆盖：npm run release -- -u\n或手动删除：git tag -d ${tag}`
-    );
-  }
-  if (remoteTagExists) {
-    fail(
-      `远程已存在 tag ${tag}。\n如需重新发布，请添加 -u 覆盖：npm run release -- -u\n或手动删除：git push origin :refs/tags/${tag}`
-    );
-  }
+  console.log(`\n即将把当前提交 ${commit.slice(0, 7)} 发布到 ${SITE_REPO}（${tag}）。`);
+} else if (exists) {
+  console.log(`\n覆盖模式：将重新构建并替换 ${SITE_REPO} 中已有的 Release ${tag}。`);
 } else {
-  console.log(`\n覆盖模式：将把 ${tag} 移动到当前提交并强制推送。`);
+  console.log(`\n覆盖模式：${SITE_REPO} 中尚无 Release ${tag}，将新建。`);
 }
 
 const notes = (await readReleaseNotes()).replace(/\r\n/g, '\n').trim();
@@ -101,46 +112,18 @@ if (!notes) {
   fail('release notes 不能为空，请重新运行并输入内容。');
 }
 
-const tagResult = spawnSync('git', ['tag', ...(update ? ['-f'] : []), '-a', tag, '-F', '-'], {
-  cwd: repoRoot,
-  input: `${notes}\n`,
-  encoding: 'utf8',
-});
-if (tagResult.status !== 0) {
-  fail(`创建 tag ${tag} 失败：\n${(tagResult.stderr || tagResult.stdout || '').trim()}`);
-}
-
-console.log(`\n正在${update ? '强制' : ''}推送 ${tag} 到 origin ...`);
-const push = spawnSync(
-  'git',
-  update
-    ? ['push', '--force', 'origin', `refs/tags/${tag}`]
-    : ['push', 'origin', `refs/tags/${tag}`],
-  {
-    cwd: repoRoot,
-    stdio: 'inherit',
-  }
+console.log(`\n正在触发 ${SITE_REPO} 的 ${WORKFLOW} ...`);
+const dispatch = run(
+  'gh',
+  ['workflow', 'run', WORKFLOW, '--repo', SITE_REPO, '--ref', 'master', '--json'],
+  { input: JSON.stringify({ tag, ref: commit, notes }) }
 );
-if (push.status !== 0) {
-  if (update) {
-    fail(
-      `强制推送 tag 失败。本地 ${tag} 已指向当前提交，远程可能仍为旧版本。\n修复后重新执行：git push --force origin refs/tags/${tag}`
-    );
-  }
-  spawnSync('git', ['tag', '-d', tag], { cwd: repoRoot, stdio: 'ignore' });
-  fail(`推送 tag 失败，已删除本地 tag ${tag}。请检查网络与仓库权限后重试。`);
+if (dispatch.status !== 0) {
+  fail(`触发发布工作流失败：\n${(dispatch.stderr || dispatch.stdout || '').trim()}`);
 }
 
-const remoteUrl = git(['remote', 'get-url', 'origin']);
-const match =
-  remoteUrl.status === 0
-    ? remoteUrl.stdout.trim().match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/)
-    : null;
-
-console.log(`\n已${update ? '覆盖' : '推送'} tag ${tag}，GitHub Actions 开始构建 Windows / macOS 安装包。`);
-if (match) {
-  console.log(`  Actions: https://github.com/${match[1]}/${match[2]}/actions/workflows/release.yml`);
-  console.log(`  Release: https://github.com/${match[1]}/${match[2]}/releases/tag/${tag}`);
-} else {
-  console.log('  请在仓库 Actions 页面查看 release 工作流进度。');
-}
+console.log(`\n已触发 ${SITE_REPO} 的发布工作流，开始构建 Windows / macOS 安装包。`);
+console.log(`  源码提交: https://github.com/zhangjh/pinea/commit/${commit}`);
+if (dispatch.stdout.trim()) console.log(`  本次运行: ${dispatch.stdout.trim()}`);
+console.log(`  Actions: https://github.com/${SITE_REPO}/actions/workflows/${WORKFLOW}`);
+console.log(`  Release: https://github.com/${SITE_REPO}/releases/tag/${tag}`);

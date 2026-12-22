@@ -1,4 +1,4 @@
-// 多行输入：交互终端下由脚本自己识别 Ctrl+D，使 Windows / macOS / Linux 行为一致。
+// 多行输入：交互终端下由脚本自己识别 Ctrl+D，Windows / macOS / Linux 统一。
 // 非交互输入（管道、重定向、CI）没有 TTY，沿用读到 EOF 的旧语义。
 
 // 判定东亚宽字符（占 2 列），用于退格时正确擦除
@@ -16,7 +16,7 @@ function isTerminal(input) {
 }
 
 /**
- * 读取多行文本，遇终止键（默认 Ctrl+D，Windows 同时兼容 Ctrl+Z）返回。
+ * 读取多行文本，遇 Ctrl+D（控制字符 \x04）返回。
  * 终端下切到 raw 模式自行回显与处理退格，不依赖终端对 EOF 的实现；
  * 管道等非交互场景退化为读到流结束。
  *
@@ -35,7 +35,7 @@ export function readMultiline({
 } = {}) {
   if (prompt) output.write(prompt);
 
-  const eof = eofChars ?? (process.platform === 'win32' ? ['\x04', '\x1a'] : ['\x04']);
+  const eof = eofChars ?? ['\x04'];
 
   if (!isTerminal(input)) {
     // 没有 TTY 时无法切 raw 模式：部分终端（如 mintty 里的 Git Bash）会把 Ctrl+D

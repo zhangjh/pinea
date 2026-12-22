@@ -52,11 +52,11 @@ test('Ctrl+D 后同一帧的其余内容不再写入', async () => {
   assert.equal(result, 'abc');
 });
 
-test('Windows 兼容 Ctrl+Z 结束', async () => {
+test('Ctrl+Z（\x1a）不作为终止符，按普通输入忽略', async () => {
   const input = new FakeTty();
   const output = fakeOutput();
-  const pending = readMultiline({ prompt: '', input, output, eofChars: ['\x04', '\x1a'] });
-  setImmediate(() => input.emit('data', 'note\r\x1a'));
+  const pending = readMultiline({ prompt: '', input, output });
+  setImmediate(() => input.emit('data', 'note\x1a\r\x04'));
   const result = await pending;
   assert.equal(result, 'note\n');
   assert.deepEqual(input.rawModes, [true, false]);
