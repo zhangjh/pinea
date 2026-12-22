@@ -52,11 +52,23 @@ pub fn show_page_menu(app: &AppHandle) {
         b = b.item(&it);
     }
 
+    let tab_incognito = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.is_incognito_tab(&ctx.tab_id)
+    };
     let is_web = |u: &str| u.starts_with("http://") || u.starts_with("https://");
     if !ctx.link.is_empty() {
         b = b.separator();
         if is_web(&ctx.link) {
             if let Ok(it) = make("pctx:openlink", "在新标签页中打开链接", true, None) {
+                b = b.item(&it);
+            }
+            if tab_incognito {
+                if let Ok(it) = make("pctx:openlink_normal", "在普通工作区打开链接", true, None) {
+                    b = b.item(&it);
+                }
+            } else if let Ok(it) = make("pctx:openlink_incognito", "在无痕工作区打开链接", true, None) {
                 b = b.item(&it);
             }
         }
@@ -148,7 +160,43 @@ pub fn handle_action(app: &AppHandle, action: &str, ctx: PageCtx) {
                     force_new: true,
                     group_id: None,
                     workspace_id: None,
+                    incognito: false,
+                    force_normal: false,
                 },
+            );
+        }
+        "openlink_incognito" => {
+            let _ = browser::open_url_internal(
+                app,
+                &ctx.link,
+                browser::OpenOpts {
+                    parent_id: None,
+                    force_new: true,
+                    group_id: None,
+                    workspace_id: None,
+                    incognito: true,
+                    force_normal: false,
+                },
+            );
+        }
+        "openlink_normal" => {
+            let _ = browser::open_url_internal(
+                app,
+                &ctx.link,
+                browser::OpenOpts {
+                    parent_id: None,
+                    force_new: true,
+                    group_id: None,
+                    workspace_id: None,
+                    incognito: false,
+                    force_normal: true,
+                },
+            );
+            browser::emit_toast(
+                app,
+                "info",
+                "已在普通工作区打开",
+                "此后该标签会正常记录历史。",
             );
         }
         "copylink" => copy_text(app, &ctx.link, &ctx.link),
@@ -161,6 +209,8 @@ pub fn handle_action(app: &AppHandle, action: &str, ctx: PageCtx) {
                     force_new: true,
                     group_id: None,
                     workspace_id: None,
+                    incognito: false,
+                    force_normal: false,
                 },
             );
         }

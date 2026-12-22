@@ -1,6 +1,6 @@
 /* Shared Playwright helpers: mock __TAURI__ bridge + boot utilities. */
 const { expect } = require('@playwright/test');
-const { makeSnapshot, emptySnapshot, node, NOW } = require('./fixtures');
+const { makeSnapshot, emptySnapshot, incognitoSnapshot, node, NOW } = require('./fixtures');
 
 /** Inject a stateful fake Tauri bridge before app.js executes. */
 function installMock(page, snapshot, opts = {}) {
@@ -15,6 +15,7 @@ function installMock(page, snapshot, opts = {}) {
         search: clone(opts.search || { tabs: [], history: [] }),
         find: clone(opts.find || { count: 0, index: -1 }),
         seq: 0,
+        normalSnapshot: null,
       };
       const allNodes = () => {
         const s = state.snapshot;
@@ -93,7 +94,7 @@ function installMock(page, snapshot, opts = {}) {
             const removed = s.pinned.splice(pi, 1)[0];
             if (!closed) closed = removed;
           }
-          if (closed) {
+          if (closed && !closed.incognito) {
             s.closed_tabs.unshift({
               id: 100 + s.closed_tabs.length,
               url: closed.url,
@@ -239,6 +240,61 @@ function installMock(page, snapshot, opts = {}) {
           if (n) n.state = 'cold';
           recalcCounts();
           return clone(state.snapshot);
+        },
+        open_incognito: () => {
+          const s = state.snapshot;
+          if (s.active_workspace !== '__incognito__') {
+            state.normalSnapshot = clone(s);
+          }
+          if (!s.workspaces.some((w) => w.incognito)) {
+            s.workspaces.push({ id: '__incognito__', name: '无痕', color: 'slate', isolated: true, sort: 999, incognito: true });
+          }
+          s.incognito_active = true;
+          s.active_workspace = '__incognito__';
+          s.groups = [
+            { id: '__incognito_group__', workspace_id: '__incognito__', name: '无痕标签', kind: 'incognito', collapsed: false, nodes: [] },
+          ];
+          s.pinned = [];
+          s.active_tab = null;
+          s.closed_tabs = [];
+          s.downloads = [];
+          recalcCounts();
+          return clone(s);
+        },
+        close_incognito: () => {
+          const s = state.snapshot;
+          s.workspaces = s.workspaces.filter((w) => !w.incognito);
+          s.incognito_active = false;
+          const back = state.normalSnapshot;
+          if (back) {
+            s.active_workspace = back.active_workspace;
+            s.groups = clone(back.groups);
+            s.pinned = clone(back.pinned);
+            s.active_tab = back.active_tab;
+            s.closed_tabs = clone(back.closed_tabs);
+            s.downloads = clone(back.downloads);
+            s.budget = clone(back.budget);
+          } else {
+            const first = s.workspaces[0];
+            s.active_workspace = first ? first.id : s.active_workspace;
+            s.groups = [
+              { id: 'g-inbox', workspace_id: s.active_workspace, name: '默认分组', kind: 'inbox', collapsed: false, nodes: [] },
+              { id: 'g-archive', workspace_id: s.active_workspace, name: '已归档', kind: 'archive', collapsed: true, nodes: [] },
+            ];
+            s.pinned = [];
+            s.active_tab = null;
+            s.closed_tabs = [];
+            s.downloads = [];
+            if (s.budget) {
+              s.budget.loaded_tabs = (s.budget.loaded_tabs || []).filter((t) => !t.incognito);
+              s.budget.loaded = s.budget.loaded_tabs.length;
+              s.budget.live = s.budget.loaded_tabs.filter((t) => t.state === 'live').length;
+              s.budget.warm = s.budget.loaded_tabs.filter((t) => t.state === 'warm').length;
+            }
+          }
+          state.normalSnapshot = null;
+          recalcCounts();
+          return clone(s);
         },
         switch_workspace: ({ id }) => {
           state.snapshot.active_workspace = id;
@@ -452,6 +508,7 @@ module.exports = {
   settle,
   makeSnapshot,
   emptySnapshot,
+  incognitoSnapshot,
   node,
   NOW,
   expect,

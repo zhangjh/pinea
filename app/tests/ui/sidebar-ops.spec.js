@@ -9,6 +9,7 @@ test.describe('侧栏操作', () => {
     await expect(page.locator('.ws-menu')).toBeVisible();
     await expect(page.locator('.ws-row')).toHaveCount(2);
     await expect(page.locator('.ws-row.current .ws-name')).toHaveText('工作');
+    await expect(page.locator('[data-action="open-incognito"]')).toBeVisible();
 
     await page.locator('.ws-row[data-id="ws2"]').click();
     expect(await lastCall(page, 'switch_workspace')).toEqual({ id: 'ws2' });
@@ -16,7 +17,7 @@ test.describe('侧栏操作', () => {
     await expect(page.locator('.ws-pill .ws-name')).toHaveText('生活');
 
     await page.locator('.ws-pill').click();
-    await page.locator('.ws-new').click();
+    await page.locator('.ws-new[data-action="new-ws"]').click();
     const input = page.locator('[data-new-ws]');
     await expect(input).toBeFocused();
     await input.fill('学习');

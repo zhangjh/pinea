@@ -22,6 +22,8 @@ pub struct Workspace {
     pub color: String,
     pub isolated: bool,
     pub sort: i64,
+    /// True only for the synthetic incognito workspace (never persisted).
+    pub incognito: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -56,6 +58,8 @@ pub struct NodeView {
     pub can_back: bool,
     pub can_forward: bool,
     pub path: String,
+    /// True for runtime-only incognito tabs (no row in `nodes`).
+    pub incognito: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -153,6 +157,7 @@ pub struct LoadedTabView {
     pub root: bool,
     pub root_reason: Option<String>,
     pub is_active: bool,
+    pub incognito: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -201,6 +206,8 @@ pub struct Snapshot {
     pub closed_tabs: Vec<ClosedTabView>,
     pub platform: String,
     pub counts: Counts,
+    /// An incognito session exists (its workspace may not be the active one).
+    pub incognito_active: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
