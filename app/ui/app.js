@@ -2579,6 +2579,10 @@ document.addEventListener('keydown', (e) => {
     }
   }
 
+  // IME composition owns the keyboard (candidate window); do not resolve
+  // shortcuts from composing key events on either platform.
+  if (e.isComposing || e.keyCode === 229) return;
+
   // Windows / Linux: WebView2 does not hand accelerator keys to the native
   // menu loop while its webview has focus, so shortcuts are matched in JS and
   // routed through the same action ids as the menu handler (see shortcuts.js).
