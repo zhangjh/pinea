@@ -59,21 +59,21 @@ npm test             # test:unit + test:ui
 版本号唯一维护在 `app/package.json`：`tauri.conf.json` 直接读取该文件，构建/发布脚本会把版本同步到
 `Cargo.toml`、`Cargo.lock` 与 `package-lock.json`。
 
-发布产物统一输出到官网仓库 [`zhangjh/pinea-site`](https://github.com/zhangjh/pinea-site) 的 Releases，
-本仓库只保留源码与 CI；发布工作流位于 pinea-site 的 `.github/workflows/release.yml`，需要该仓库配置
-Secret `PINEA_SOURCE_TOKEN`（对本仓库有读权限）以及本机已登录 `gh`（token 需含 `repo`、`workflow` 权限）。
+发布工作流位于本仓库 `.github/workflows/release.yml`：在源码仓库内构建，最后把 Release 与安装包发布到
+公开的官网仓库 [`zhangjh/pinea-site`](https://github.com/zhangjh/pinea-site) 的 Releases。需要在本仓库配置
+Secret `PINEA_SITE_TOKEN`（对 `zhangjh/pinea-site` 有写权限的 GitHub token）。
 
 1. 修改 `app/package.json` 的 `version` 并提交。
 2. 在 `app/` 下运行 `npm run release`。
    - 若提示版本同步产生的派生文件未提交，提交后重新运行即可。
 3. 输入多行 release notes，按 `Ctrl+D` 结束（Windows / macOS / Linux 统一）。
-4. 脚本以当前提交 SHA 触发 pinea-site 的 Release 工作流，由该工作流拉取本仓库源码构建：
+4. 脚本创建 annotated tag `v<version>` 并推送，触发本仓库的 Release 工作流：
    - Windows：MSI + NSIS 安装包
    - macOS：Apple Silicon + Intel 通用 DMG
-   - 自动在 pinea-site 创建/更新 GitHub Release 并上传产物（tag 为 `v<version>`）
+   - 在工作流中构建完成后，于 pinea-site 创建/更新 GitHub Release（tag 为 `v<version>`）并上传安装包
 
-也可在 pinea-site 的 Actions 中手动运行 Release 工作流并填入 `tag`、`ref`（本仓库提交 SHA）与 `notes`。
+需要重新构建已发布的版本时，可在 GitHub Actions 中手动运行本仓库的 Release 工作流并填入对应 tag。
 
-覆盖已有版本重新发布：`npm run release -- -u`（工作流会更新已有 Release 并替换同名安装包）。
+覆盖已有版本重新发布：`npm run release -- -u`（`-u` 会把本地 tag 移动到当前提交并强制推送；工作流会更新 pinea-site 中已有的 Release 并替换同名安装包）。
 
 状态：Phase-1 MVP 壳开发中（Windows + macOS）。
