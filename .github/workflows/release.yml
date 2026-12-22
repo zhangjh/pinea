@@ -136,7 +136,6 @@ jobs:
           shopt -s nullglob
           files=()
           if [ "${PLATFORM}" = "windows-latest" ]; then
-            files+=(app/src-tauri/target/release/bundle/msi/*.msi)
             files+=(app/src-tauri/target/release/bundle/nsis/*-setup.exe)
           else
             files+=(app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)

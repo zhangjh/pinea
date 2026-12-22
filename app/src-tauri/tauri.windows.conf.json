@@ -17,5 +17,10 @@
         "browserAcceleratorKeys": false
       }
     ]
+  },
+  "bundle": {
+    "targets": [
+      "nsis"
+    ]
   }
 }

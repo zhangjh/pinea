@@ -49,7 +49,7 @@ npm test             # test:unit + test:ui
 - 浏览器使用系统安装的 Google Chrome（Playwright `channel: 'chrome'`），不下载 Playwright 自带浏览器；本机与 GitHub Actions 的 `ubuntu-latest` 均已预装。
 - CI（`.github/workflows/ci.yml`）在 push 到 `master` 与 PR 时运行：Rust 单测在 ubuntu / windows / macos 三平台执行，前端单测与 UI 功能测试在 ubuntu 执行。
 
-本地构建的安装包（MSI / NSIS exe / DMG）统一移动到仓库根目录的 `package/` 成品目录（已加入 .gitignore）。
+本地构建的安装包（NSIS exe / DMG）统一移动到仓库根目录的 `package/` 成品目录（已加入 .gitignore）。
 
 注意：直接 `cargo build --release` 会因缺少 `tauri/custom-protocol` 特性而白屏，请使用 `npm run build` 或
 `cargo build --release --features tauri/custom-protocol`。
@@ -68,7 +68,7 @@ Secret `PINEA_SITE_TOKEN`（对 `zhangjh/pinea-site` 有写权限的 GitHub toke
    - 若提示版本同步产生的派生文件未提交，提交后重新运行即可。
 3. 输入多行 release notes，按 `Ctrl+D` 结束（Windows / macOS / Linux 统一）。
 4. 脚本创建 annotated tag `v<version>` 并推送，触发本仓库的 Release 工作流：
-   - Windows：MSI + NSIS 安装包
+   - Windows：NSIS 安装包（`-setup.exe`）
    - macOS：Apple Silicon + Intel 通用 DMG
    - 在工作流中构建完成后，于 pinea-site 创建/更新 GitHub Release（tag 为 `v<version>`）并上传安装包
 
