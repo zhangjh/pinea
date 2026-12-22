@@ -511,3 +511,141 @@ fn gc_tick(app: &AppHandle) {
     };
     let _ = app.emit("budget", budget);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn seeded_core() -> (Core, String) {
+        let conn = open(std::path::Path::new(":memory:")).unwrap();
+        let core = Core::new(conn);
+        let ws = core.workspace.clone();
+        let gid = inbox_group_id(&core.db, &ws).unwrap();
+        for (id, url, state) in [
+            ("t1", "https://example.com/a", "live"),
+            ("t2", "https://sub.example.com/b", "warm"),
+            ("t3", "https://cold.example.com/c", "cold"),
+            ("t4", "https://old.example.com/d", "archived"),
+        ] {
+            core.db
+                .execute(
+                    "INSERT INTO nodes (id, workspace_id, group_id, url, norm_url, title, state, created_at, accessed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?6, 1, 1)",
+                    params![id, ws, gid, url, normalize_url(url), state],
+                )
+                .unwrap();
+        }
+        (core, ws)
+    }
+
+    fn rt_for(core: &Core, id: &str, state: &str, label: Option<&str>) -> Runtime {
+        let mut rt = Runtime::from_node(&get_node(&core.db, id).unwrap());
+        rt.label = label.map(str::to_string);
+        rt.state = state.to_string();
+        rt
+    }
+
+    #[test]
+    fn whitelist_match_matches_host_and_subdomains_only() {
+        let wl = vec!["github.com".to_string()];
+        assert!(whitelist_match("https://github.com/a", &wl));
+        assert!(whitelist_match("https://gist.github.com/a", &wl));
+        assert!(!whitelist_match("https://notgithub.com/a", &wl));
+        assert!(!whitelist_match("https://github.com.evil.example/a", &wl));
+        assert!(!whitelist_match("about:blank", &wl));
+        assert!(!whitelist_match("https://github.com/", &[]));
+
+        let docs = vec!["docs.example.com".to_string()];
+        assert!(whitelist_match("https://docs.example.com/", &docs));
+        assert!(!whitelist_match("https://example.com/", &docs));
+    }
+
+    #[test]
+    fn root_reason_flags_active_pinned_whitelist_and_activity() {
+        let (core, _ws) = seeded_core();
+        let mut rt = rt_for(&core, "t1", "live", Some("w1"));
+
+        assert_eq!(
+            root_reason(&core, "t1", &rt, Some("t1"), &[]).as_deref(),
+            Some("当前标签")
+        );
+        assert!(root_reason(&core, "t1", &rt, None, &[]).is_none());
+
+        let wl = vec!["example.com".to_string()];
+        assert_eq!(
+            root_reason(&core, "t1", &rt, None, &wl).as_deref(),
+            Some("白名单站点")
+        );
+        assert_eq!(
+            root_reason(&core, "t2", &rt, None, &wl).as_deref(),
+            Some("白名单站点")
+        );
+
+        // Pinned wins over whitelist and live media.
+        core.db
+            .execute("UPDATE nodes SET pinned = 1 WHERE id = 't1'", [])
+            .unwrap();
+        rt.media = true;
+        assert_eq!(
+            root_reason(&core, "t1", &rt, None, &wl).as_deref(),
+            Some("固定标签")
+        );
+
+        let mut rt2 = rt_for(&core, "t2", "warm", Some("w2"));
+        rt2.media = true;
+        assert_eq!(
+            root_reason(&core, "t2", &rt2, None, &[]).as_deref(),
+            Some("播放音视频")
+        );
+        rt2.dirty = true;
+        assert_eq!(
+            root_reason(&core, "t2", &rt2, None, &[]).as_deref(),
+            Some("播放音视频")
+        );
+        rt2.media = false;
+        assert_eq!(
+            root_reason(&core, "t2", &rt2, None, &[]).as_deref(),
+            Some("有未提交输入")
+        );
+        rt2.dirty = false;
+        rt2.downloading = true;
+        assert_eq!(
+            root_reason(&core, "t2", &rt2, None, &[]).as_deref(),
+            Some("下载中")
+        );
+        rt2.downloading = false;
+        assert!(root_reason(&core, "t2", &rt2, None, &[]).is_none());
+    }
+
+    #[test]
+    fn build_budget_counts_states_and_loaded_tabs() {
+        let (mut core, ws) = seeded_core();
+        let r1 = rt_for(&core, "t1", "live", Some("w1"));
+        let r2 = rt_for(&core, "t2", "warm", Some("w2"));
+        let r3 = rt_for(&core, "t3", "cold", None);
+        core.tabs.insert("t1".into(), r1);
+        core.tabs.insert("t2".into(), r2);
+        core.tabs.insert("t3".into(), r3);
+        core.active.insert(ws.clone(), Some("t1".into()));
+        core.mem_budget_mb = 3072.0;
+        core.mem.total_mb = 512.0;
+
+        let b = build_budget(&core);
+        assert_eq!(b.loaded, 2);
+        assert_eq!(b.live, 1);
+        assert_eq!(b.warm, 1);
+        assert_eq!(b.cold, 1);
+        assert_eq!(b.archived, 1);
+        assert_eq!(b.cap, 7);
+        assert_eq!(b.memory_budget_mb, 3072.0);
+        assert_eq!(b.loaded_tabs.len(), 2);
+        assert_eq!(b.loaded_tabs[0].id, "t1");
+        assert!(b.loaded_tabs[0].is_active);
+        assert_eq!(b.loaded_tabs[0].root_reason.as_deref(), Some("当前标签"));
+        assert_eq!(b.loaded_tabs[1].id, "t2");
+        assert_eq!(b.loaded_tabs[1].state, "warm");
+        assert!(!b.loaded_tabs[1].is_active);
+        assert!(b.loaded_tabs[1].root_reason.is_none());
+    }
+}

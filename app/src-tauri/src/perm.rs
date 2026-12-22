@@ -531,3 +531,70 @@ mod geo {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE site_permissions (
+                origin TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (origin, kind)
+            );",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn normalize_origin_reduces_to_scheme_host_port() {
+        assert_eq!(
+            normalize_origin("https://Example.COM/path?q=1#f").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            normalize_origin("http://localhost:3000/x").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            normalize_origin("https://example.com:443/").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            normalize_origin("http://example.com:80/").as_deref(),
+            Some("http://example.com")
+        );
+        for bad in [
+            "file:///tmp/a.html",
+            "data:text/html,hi",
+            "about:blank",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(normalize_origin(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn decisions_default_to_none_and_persist_per_origin_kind() {
+        let c = conn();
+        assert_eq!(decision(&c, "https://a.example", "camera"), None);
+
+        set_decision(&c, "https://a.example", "camera", true);
+        assert_eq!(decision(&c, "https://a.example", "camera").as_deref(), Some("allow"));
+        assert_eq!(decision(&c, "https://a.example", "microphone"), None);
+        assert_eq!(decision(&c, "https://b.example", "camera"), None);
+
+        set_decision(&c, "https://a.example", "camera", false);
+        assert_eq!(decision(&c, "https://a.example", "camera").as_deref(), Some("deny"));
+
+        set_decision(&c, "https://a.example", "microphone", true);
+        assert_eq!(decision(&c, "https://a.example", "camera").as_deref(), Some("deny"));
+        assert_eq!(decision(&c, "https://a.example", "microphone").as_deref(), Some("allow"));
+    }
+}

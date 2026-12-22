@@ -3172,7 +3172,10 @@ pub async fn clear_find(app: AppHandle, id: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::download_risk;
+    use super::{
+        download_risk, effective_page_zoom, min_window_width, sanitize_filename, shell_effective_zoom,
+        unique_path, zoom_nudge, WINDOW_MIN_W,
+    };
 
     #[test]
     fn download_risk_classifies_executables_and_scripts() {
@@ -3201,5 +3204,70 @@ mod tests {
     fn download_risk_is_silent_for_plain_files() {
         assert_eq!(download_risk("manual.pdf", "https://a.com/manual.pdf"), ("", String::new()));
         assert_eq!(download_risk("archive.zip", "https://a.com/archive.zip"), ("", String::new()));
+    }
+
+    #[test]
+    fn download_risk_covers_more_extensions_and_http() {
+        for name in ["a.msi", "a.bat", "a.cmd", "a.ps1", "a.vbs", "a.sh", "a.dmg", "a.pkg", "a.jar", "a.js"] {
+            assert_eq!(download_risk(name, "https://a.com/x").0, "high", "{name}");
+        }
+        let (level, reason) = download_risk("archive.zip", "http://a.com/archive.zip");
+        assert_eq!(level, "caution");
+        assert!(reason.contains("HTTP"), "{reason}");
+
+        let (level, reason) = download_risk("slides.pptm", "https://a.com/slides.pptm");
+        assert_eq!(level, "caution");
+        assert!(reason.contains("宏"), "{reason}");
+
+        let (level, reason) = download_risk("setup.EXE", "http://a.com/setup.exe");
+        assert_eq!(level, "high");
+        assert!(reason.contains("未加密"), "{reason}");
+
+        assert_eq!(download_risk("readme", "https://a.com/readme"), ("", String::new()));
+        assert_eq!(download_risk("", "https://a.com/"), ("", String::new()));
+    }
+
+    #[test]
+    fn zoom_helpers_apply_font_tier_scale() {
+        assert!((effective_page_zoom(1.0, 1.0) - 1.0).abs() < 1e-9);
+        assert!((effective_page_zoom(1.25, 1.125) - 1.40625).abs() < 1e-9);
+        assert_eq!(effective_page_zoom(10.0, 1.0), 3.0);
+        assert_eq!(effective_page_zoom(0.1, 1.0), 0.5);
+        assert!((zoom_nudge(1.0) - 1.001).abs() < 1e-9);
+        assert!((zoom_nudge(3.0) - 2.999).abs() < 1e-9);
+        assert!((shell_effective_zoom("standard") - 16.0 / 13.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn min_window_width_rises_only_for_larger_tier() {
+        assert_eq!(min_window_width("small"), WINDOW_MIN_W);
+        assert_eq!(min_window_width("standard"), WINDOW_MIN_W);
+        assert_eq!(min_window_width("large"), WINDOW_MIN_W);
+        assert!((min_window_width("larger") - 700.0 * 20.0 / 13.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_filename_strips_unsafe_characters() {
+        assert_eq!(sanitize_filename("report.pdf"), "report.pdf");
+        assert_eq!(sanitize_filename("a/b\\c:d*e?f\"g<h>i|j"), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(sanitize_filename("  ...  "), "download");
+        assert_eq!(sanitize_filename(""), "download");
+        assert_eq!(sanitize_filename(&"x".repeat(200)).len(), 120);
+    }
+
+    #[test]
+    fn unique_path_avoids_overwriting_existing_files() {
+        let dir = std::env::temp_dir().join(format!("qizhi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a.txt"));
+        std::fs::write(dir.join("a.txt"), b"1").unwrap();
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a (1).txt"));
+        std::fs::write(dir.join("a (1).txt"), b"1").unwrap();
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a (2).txt"));
+        assert_eq!(unique_path(&dir, "noext"), dir.join("noext"));
+        std::fs::write(dir.join("noext"), b"1").unwrap();
+        assert_eq!(unique_path(&dir, "noext"), dir.join("noext (1)"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

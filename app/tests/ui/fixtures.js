@@ -1,0 +1,200 @@
+/* Snapshot fixtures shaped like the Rust `Snapshot` serialization. */
+
+const NOW = 1_800_000_000_000;
+
+function node(over = {}) {
+  const url = over.url || 'https://example.com/';
+  let domain = over.domain;
+  if (!domain) {
+    try {
+      domain = new URL(url).hostname;
+    } catch (e) {
+      domain = '';
+    }
+  }
+  return {
+    id: 'n1',
+    workspace_id: 'ws1',
+    group_id: 'g-inbox',
+    parent_id: null,
+    url,
+    title: 'Example Domain',
+    domain,
+    favicon: '',
+    state: 'live',
+    pinned: false,
+    retained: false,
+    zoom: 1.0,
+    created_at: NOW - 600_000,
+    accessed_at: NOW - 60_000,
+    archived_at: null,
+    visit_count: 1,
+    loading: false,
+    can_back: false,
+    can_forward: false,
+    path: '工作 / 默认分组',
+    ...over,
+  };
+}
+
+function makeSnapshot(over = {}) {
+  const n1 = node({
+    id: 'n1',
+    title: 'Example Domain',
+    url: 'https://example.com/',
+    state: 'live',
+    can_back: true,
+    accessed_at: NOW - 10_000,
+  });
+  const n2 = node({
+    id: 'n2',
+    title: 'Mozilla 开发者网络',
+    url: 'https://developer.mozilla.org/',
+    state: 'warm',
+    accessed_at: NOW - 120_000,
+  });
+  const n3 = node({
+    id: 'n3',
+    title: '维基百科',
+    url: 'https://zh.wikipedia.org/wiki/浏览器',
+    state: 'cold',
+    accessed_at: NOW - 900_000,
+  });
+  const n4 = node({
+    id: 'n4',
+    group_id: 'g-research',
+    title: 'Rust 程序设计语言',
+    url: 'https://www.rust-lang.org/',
+    state: 'live',
+    path: '工作 / 研究',
+    accessed_at: NOW - 300_000,
+  });
+  const n5 = node({
+    id: 'n5',
+    group_id: 'g-archive',
+    title: '已收藏文章',
+    url: 'https://blog.example.org/post',
+    state: 'archived',
+    retained: true,
+    archived_at: NOW - 86_400_000,
+    path: '工作 / 已归档',
+    accessed_at: NOW - 86_400_000,
+  });
+  const p1 = node({
+    id: 'p1',
+    title: 'GitHub',
+    url: 'https://github.com/',
+    state: 'live',
+    pinned: true,
+    accessed_at: NOW - 200_000,
+  });
+
+  const base = {
+    workspaces: [
+      { id: 'ws1', name: '工作', color: 'pine', isolated: false, sort: 0 },
+      { id: 'ws2', name: '生活', color: 'moss', isolated: false, sort: 1 },
+    ],
+    active_workspace: 'ws1',
+    groups: [
+      { id: 'g-inbox', workspace_id: 'ws1', name: '默认分组', kind: 'inbox', collapsed: false, nodes: [n1, n2, n3] },
+      { id: 'g-research', workspace_id: 'ws1', name: '研究', kind: 'custom', collapsed: false, nodes: [n4] },
+      { id: 'g-archive', workspace_id: 'ws1', name: '已归档', kind: 'archive', collapsed: true, nodes: [n5] },
+    ],
+    pinned: [p1],
+    active_tab: 'n1',
+    settings: {
+      loaded_cap: 7,
+      warm_min: 3,
+      cold_min: 15,
+      cache_quota_mb: 1024,
+      whitelist: ['github.com'],
+      search_engine: 'bing',
+      sidebar_collapsed: false,
+      history_days: 180,
+      font_size: 'standard',
+    },
+    budget: {
+      total_mb: 512,
+      self_mb: 200,
+      engine_mb: 100,
+      app_mb: 120,
+      tab_mb: 392,
+      child_count: 6,
+      app_proc_count: 5,
+      tab_proc_count: 2,
+      cpu_percent: 3.2,
+      memory_budget_mb: 3072,
+      loaded: 4,
+      live: 3,
+      warm: 1,
+      cold: 1,
+      archived: 1,
+      cap: 7,
+      warm_min: 3,
+      cold_min: 15,
+      cache_quota_mb: 1024,
+      reclaim_lag: false,
+      loaded_tabs: [
+        { id: 'n1', title: 'Example Domain', domain: 'example.com', state: 'live', idle_secs: 0, root: true, root_reason: '当前标签', is_active: true },
+        { id: 'n2', title: 'Mozilla 开发者网络', domain: 'developer.mozilla.org', state: 'warm', idle_secs: 145, root: false, root_reason: null, is_active: false },
+        { id: 'p1', title: 'GitHub', domain: 'github.com', state: 'live', idle_secs: 30, root: true, root_reason: '固定标签', is_active: false },
+        { id: 'n4', title: 'Rust 程序设计语言', domain: 'www.rust-lang.org', state: 'live', idle_secs: 12, root: false, root_reason: null, is_active: false },
+      ],
+    },
+    downloads: [
+      {
+        id: 1,
+        url: 'https://example.com/setup.exe',
+        filename: 'setup.exe',
+        path: 'C:\\Users\\me\\Downloads\\Qizhi\\setup.exe',
+        state: 'done',
+        created_at: NOW - 3_600_000,
+        risk: 'high',
+        risk_reason: '可执行文件或安装包，打开前请确认来源',
+      },
+      {
+        id: 2,
+        url: 'https://example.com/report.docm',
+        filename: 'report.docm',
+        path: 'C:\\Users\\me\\Downloads\\Qizhi\\report.docm',
+        state: 'done',
+        created_at: NOW - 7_200_000,
+        risk: 'caution',
+        risk_reason: '启用宏的 Office 文档，打开前请确认来源',
+      },
+      {
+        id: 3,
+        url: 'https://example.com/manual.pdf',
+        filename: 'manual.pdf',
+        path: 'C:\\Users\\me\\Downloads\\Qizhi\\manual.pdf',
+        state: 'done',
+        created_at: NOW - 9_000_000,
+        risk: '',
+        risk_reason: '',
+      },
+    ],
+    closed_tabs: [
+      { id: 11, url: 'https://news.example.com/a', title: '旧闻', domain: 'news.example.com', closed_at: NOW - 600_000 },
+    ],
+    platform: 'windows',
+    counts: { live: 3, warm: 1, cold: 1, archived: 1 },
+  };
+  return { ...base, ...over };
+}
+
+/** Snapshot with no open tabs (start page). */
+function emptySnapshot(over = {}) {
+  const s = makeSnapshot();
+  return {
+    ...s,
+    groups: s.groups.map((g) => ({ ...g, nodes: [] })),
+    pinned: [],
+    active_tab: null,
+    closed_tabs: [],
+    budget: { ...s.budget, loaded: 0, live: 0, warm: 0, cold: 0, archived: 0, loaded_tabs: [] },
+    counts: { live: 0, warm: 0, cold: 0, archived: 0 },
+    ...over,
+  };
+}
+
+module.exports = { NOW, node, makeSnapshot, emptySnapshot };

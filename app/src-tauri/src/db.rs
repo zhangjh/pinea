@@ -674,6 +674,149 @@ mod tests {
         prune_history(&conn, 0);
         assert_eq!(count(&conn), 1);
     }
+
+    #[test]
+    fn resolve_input_handles_urls_hosts_and_search() {
+        assert_eq!(
+            resolve_input("  https://example.com/a?b=1  ", "bing").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(resolve_input("about:blank", "bing").as_deref(), Some("about:blank"));
+        assert_eq!(resolve_input("example.com", "bing").as_deref(), Some("https://example.com"));
+        assert_eq!(
+            resolve_input("example.com/path", "bing").as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_eq!(
+            resolve_input("localhost:3000", "bing").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            resolve_input("127.0.0.1:8080/x", "bing").as_deref(),
+            Some("http://127.0.0.1:8080/x")
+        );
+        assert_eq!(resolve_input("10.0.0.8", "bing").as_deref(), Some("https://10.0.0.8"));
+        assert_eq!(
+            resolve_input("rust", "bing").as_deref(),
+            Some("https://www.bing.com/search?q=rust")
+        );
+        assert_eq!(
+            resolve_input("rust", "google").as_deref(),
+            Some("https://www.google.com/search?q=rust")
+        );
+        assert_eq!(
+            resolve_input("rust", "duckduckgo").as_deref(),
+            Some("https://duckduckgo.com/?q=rust")
+        );
+        assert_eq!(
+            resolve_input("rust", "baidu").as_deref(),
+            Some("https://www.baidu.com/s?wd=rust")
+        );
+        assert_eq!(
+            resolve_input("rust", "unknown").as_deref(),
+            Some("https://www.bing.com/search?q=rust")
+        );
+        assert_eq!(
+            resolve_input("hello world", "bing").as_deref(),
+            Some("https://www.bing.com/search?q=hello+world")
+        );
+        assert_eq!(resolve_input("   ", "bing"), None);
+        assert_eq!(resolve_input("", "bing"), None);
+    }
+
+    #[test]
+    fn normalize_url_and_host_helpers() {
+        assert_eq!(
+            normalize_url("https://example.com/"),
+            normalize_url("https://example.com")
+        );
+        assert_eq!(normalize_url("https://example.com/a/#frag"), "https://example.com/a");
+        assert_eq!(normalize_url("  not a url  "), "not a url");
+        assert_eq!(
+            domain_of("https://sub.example.com:8443/path?q=1#f"),
+            "sub.example.com"
+        );
+        assert_eq!(domain_of("about:blank"), "");
+        assert_eq!(
+            favicon_of("https://example.com/x"),
+            "https://example.com/favicon.ico"
+        );
+        assert_eq!(favicon_of("not a url"), "");
+    }
+
+    #[test]
+    fn font_tier_helpers_match_ui_tiers() {
+        assert_eq!(normalize_font_size("small"), "small");
+        assert_eq!(normalize_font_size("standard"), "standard");
+        assert_eq!(normalize_font_size("large"), "large");
+        assert_eq!(normalize_font_size("larger"), "larger");
+        assert_eq!(normalize_font_size("huge"), "standard");
+        assert_eq!(font_px_of("small"), 14.0);
+        assert_eq!(font_px_of("standard"), 16.0);
+        assert_eq!(font_px_of("large"), 18.0);
+        assert_eq!(font_px_of("larger"), 20.0);
+        assert_eq!(font_px_of("unknown"), 16.0);
+        assert!((shell_zoom_of("standard") - 16.0 / 13.0).abs() < 1e-9);
+        assert!((shell_zoom_of("larger") - 20.0 / 13.0).abs() < 1e-9);
+        assert_eq!(page_scale_of("small"), 0.875);
+        assert_eq!(page_scale_of("standard"), 1.0);
+        assert_eq!(page_scale_of("large"), 1.125);
+        assert_eq!(page_scale_of("larger"), 1.25);
+    }
+
+    #[test]
+    fn settings_defaults_and_clamping() {
+        let conn = mem();
+        let s = load_settings(&conn);
+        assert_eq!(s.loaded_cap, 7);
+        assert_eq!(s.warm_min, 3);
+        assert_eq!(s.cold_min, 15);
+        assert_eq!(s.cache_quota_mb, 1024);
+        assert!(s.whitelist.is_empty());
+        assert_eq!(s.search_engine, "bing");
+        assert!(!s.sidebar_collapsed);
+        assert_eq!(s.history_days, 180);
+        assert_eq!(s.font_size, "standard");
+
+        set_setting(&conn, "loaded_cap", "999").unwrap();
+        set_setting(&conn, "warm_min", "0").unwrap();
+        set_setting(&conn, "cold_min", "1").unwrap();
+        set_setting(&conn, "cache_quota_mb", "999999").unwrap();
+        set_setting(&conn, "font_size", "bogus").unwrap();
+        set_setting(&conn, "sidebar_collapsed", "1").unwrap();
+        set_setting(&conn, "whitelist", r#"["github.com","example.com"]"#).unwrap();
+        let s = load_settings(&conn);
+        assert_eq!(s.loaded_cap, 24);
+        assert_eq!(s.warm_min, 1);
+        assert_eq!(s.cold_min, 2);
+        assert_eq!(s.cache_quota_mb, 16384);
+        assert_eq!(s.font_size, "standard");
+        assert!(s.sidebar_collapsed);
+        assert_eq!(
+            s.whitelist,
+            vec!["github.com".to_string(), "example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn default_workspace_has_builtin_groups() {
+        let conn = mem();
+        let (ws, name): (String, String) = conn
+            .query_row(
+                "SELECT id, name FROM workspaces ORDER BY sort ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "默认工作区");
+        let inbox = inbox_group_id(&conn, &ws).expect("inbox group");
+        let archive = archive_group_id(&conn, &ws).expect("archive group");
+        assert_ne!(inbox, archive);
+        let inbox_name: String = conn
+            .query_row("SELECT name FROM groups WHERE id = ?1", params![inbox], |r| r.get(0))
+            .unwrap();
+        assert_eq!(inbox_name, "默认分组");
+    }
 }
 
 /// Turn whatever the user typed in the address bar into a navigable URL.

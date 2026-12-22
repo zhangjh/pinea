@@ -35,6 +35,20 @@ npm run build:debug  # 生成调试安装包并收集到 package/（文件名带
 npm run check        # 仅做 cargo check
 ```
 
+## 测试
+
+```bash
+cd app
+npm run test:rust    # Rust 单测（cargo test --lib）
+npm run test:unit    # 共享快捷键映射表、字号档位一致性（Node 内置测试）
+npm run test:ui      # Playwright 驱动真实 app/ui（mock __TAURI__ 桥）
+npm test             # test:unit + test:ui
+```
+
+- UI 功能测试直接加载 `app/ui` 的真实 `index.html`/`app.js`/`app.css`，在页面里注入模拟的 `window.__TAURI__` 记录 `invoke` 调用与事件推送，覆盖地址栏、命令面板、标签切换、设置页、资源与预算、历史、下载、页内查找、站点权限、起始页与快捷键。
+- 浏览器使用系统安装的 Google Chrome（Playwright `channel: 'chrome'`），不下载 Playwright 自带浏览器；本机与 GitHub Actions 的 `ubuntu-latest` 均已预装。
+- CI（`.github/workflows/ci.yml`）在 push 到 `master` 与 PR 时运行：Rust 单测在 ubuntu / windows / macos 三平台执行，前端单测与 UI 功能测试在 ubuntu 执行。
+
 本地构建的安装包（MSI / NSIS exe / DMG）统一移动到仓库根目录的 `package/` 成品目录（已加入 .gitignore）。
 
 注意：直接 `cargo build --release` 会因缺少 `tauri/custom-protocol` 特性而白屏，请使用 `npm run build` 或

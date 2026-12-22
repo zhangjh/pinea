@@ -1,0 +1,458 @@
+/* Shared Playwright helpers: mock __TAURI__ bridge + boot utilities. */
+const { expect } = require('@playwright/test');
+const { makeSnapshot, emptySnapshot, node, NOW } = require('./fixtures');
+
+/** Inject a stateful fake Tauri bridge before app.js executes. */
+function installMock(page, snapshot, opts = {}) {
+  return page.addInitScript(
+    ({ snapshot, opts }) => {
+      const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+      const state = {
+        snapshot: clone(snapshot),
+        calls: [],
+        listeners: {},
+        history: clone(opts.history || []),
+        search: clone(opts.search || { tabs: [], history: [] }),
+        find: clone(opts.find || { count: 0, index: -1 }),
+        seq: 0,
+      };
+      const allNodes = () => {
+        const s = state.snapshot;
+        return [...s.groups.flatMap((g) => g.nodes), ...s.pinned];
+      };
+      const findNode = (id) => allNodes().find((n) => n.id === id) || null;
+      const activeNode = () => (state.snapshot.active_tab ? findNode(state.snapshot.active_tab) : null);
+      const recalcCounts = () => {
+        const s = state.snapshot;
+        const counts = { live: 0, warm: 0, cold: 0, archived: 0 };
+        for (const n of allNodes()) counts[n.state] = (counts[n.state] || 0) + 1;
+        s.counts = counts;
+      };
+      const hostOf = (url) => {
+        try {
+          return new URL(url).hostname;
+        } catch (e) {
+          return '';
+        }
+      };
+      // Mirror Rust's emit_state(): used by commands that only return a scalar.
+      const pushState = () => {
+        for (const cb of state.listeners['state-changed'] || []) cb({ payload: clone(state.snapshot) });
+      };
+
+      const handlers = {
+        get_snapshot: () => clone(state.snapshot),
+        sync_shell_zoom: () => null,
+        set_overlay: () => null,
+        new_tab: () => {
+          state.snapshot.active_tab = null;
+          return clone(state.snapshot);
+        },
+        activate_tab: ({ id }) => {
+          state.snapshot.active_tab = id;
+          const n = findNode(id);
+          if (n) n.loading = false;
+          return clone(state.snapshot);
+        },
+        open_archived: ({ id }) => {
+          const n = findNode(id);
+          if (n) {
+            n.state = 'cold';
+            if (n.group_id === 'g-archive') n.group_id = 'g-inbox';
+          }
+          state.snapshot.active_tab = id;
+          recalcCounts();
+          return clone(state.snapshot);
+        },
+        restore_archived: ({ id }) => {
+          const n = findNode(id);
+          if (n) {
+            n.state = 'cold';
+            if (n.group_id === 'g-archive') n.group_id = 'g-inbox';
+          }
+          recalcCounts();
+          return clone(state.snapshot);
+        },
+        delete_node: ({ id }) => {
+          const s = state.snapshot;
+          s.pinned = s.pinned.filter((n) => n.id !== id);
+          for (const g of s.groups) g.nodes = g.nodes.filter((n) => n.id !== id);
+          if (s.active_tab === id) s.active_tab = null;
+          recalcCounts();
+          return clone(s);
+        },
+        close_tab: ({ id }) => {
+          const s = state.snapshot;
+          let closed = null;
+          for (const g of s.groups) {
+            const i = g.nodes.findIndex((n) => n.id === id);
+            if (i >= 0) closed = g.nodes.splice(i, 1)[0];
+          }
+          const pi = s.pinned.findIndex((n) => n.id === id);
+          if (pi >= 0) {
+            const removed = s.pinned.splice(pi, 1)[0];
+            if (!closed) closed = removed;
+          }
+          if (closed) {
+            s.closed_tabs.unshift({
+              id: 100 + s.closed_tabs.length,
+              url: closed.url,
+              title: closed.title,
+              domain: closed.domain,
+              closed_at: Date.now(),
+            });
+          }
+          recalcCounts();
+          if (s.active_tab === id) {
+            const next = allNodes()
+              .filter((n) => n.state !== 'archived')
+              .sort((a, b) => b.accessed_at - a.accessed_at)[0];
+            s.active_tab = next ? next.id : null;
+          }
+          return clone(s);
+        },
+        navigate: ({ input }) => {
+          const n = activeNode();
+          if (n && input) {
+            n.url = /^https?:\/\//.test(input) ? input : `https://${input}`;
+            n.title = n.url;
+            n.domain = hostOf(n.url);
+          }
+          return clone(state.snapshot);
+        },
+        open_url: ({ url }) => {
+          const s = state.snapshot;
+          let n = allNodes().find((x) => x.url === url);
+          if (!n) {
+            const id = `new-${++state.seq}`;
+            n = {
+              id,
+              workspace_id: s.active_workspace,
+              group_id: 'g-inbox',
+              parent_id: null,
+              url,
+              title: url,
+              domain: hostOf(url),
+              favicon: '',
+              state: 'live',
+              pinned: false,
+              retained: false,
+              zoom: 1,
+              created_at: Date.now(),
+              accessed_at: Date.now(),
+              archived_at: null,
+              visit_count: 1,
+              loading: false,
+              can_back: false,
+              can_forward: false,
+              path: '工作 / 默认分组',
+            };
+            const inbox = s.groups.find((g) => g.kind === 'inbox') || s.groups[0];
+            inbox.nodes.push(n);
+          }
+          n.state = 'live';
+          s.active_tab = n.id;
+          recalcCounts();
+          return clone(s);
+        },
+        set_sidebar: ({ collapsed }) => {
+          state.snapshot.settings.sidebar_collapsed = !!collapsed;
+          return clone(state.snapshot);
+        },
+        toggle_group: ({ id }) => {
+          const g = state.snapshot.groups.find((x) => x.id === id);
+          if (g) g.collapsed = !g.collapsed;
+          return clone(state.snapshot);
+        },
+        create_group: ({ name }) => {
+          const s = state.snapshot;
+          const id = `g-${++state.seq}`;
+          s.groups.push({ id, workspace_id: s.active_workspace, name, kind: 'custom', collapsed: false, nodes: [] });
+          return clone(s);
+        },
+        rename_group: ({ id, name }) => {
+          const g = state.snapshot.groups.find((x) => x.id === id);
+          if (g) g.name = name;
+          return clone(state.snapshot);
+        },
+        delete_group: ({ id }) => {
+          const s = state.snapshot;
+          const g = s.groups.find((x) => x.id === id);
+          if (g) {
+            const inbox = s.groups.find((x) => x.kind === 'inbox');
+            for (const n of g.nodes) {
+              if (inbox) {
+                n.group_id = inbox.id;
+                inbox.nodes.push(n);
+              }
+            }
+            s.groups = s.groups.filter((x) => x.id !== id);
+          }
+          return clone(s);
+        },
+        archive_group: ({ id }) => {
+          const s = state.snapshot;
+          const g = s.groups.find((x) => x.id === id);
+          const arch = s.groups.find((x) => x.kind === 'archive');
+          if (g && arch) {
+            for (const n of g.nodes) {
+              n.state = 'archived';
+              n.group_id = arch.id;
+              arch.nodes.push(n);
+            }
+            g.nodes = [];
+          }
+          recalcCounts();
+          return clone(s);
+        },
+        cold_group: ({ id }) => {
+          const g = state.snapshot.groups.find((x) => x.id === id);
+          if (g) for (const n of g.nodes) n.state = 'cold';
+          recalcCounts();
+          return clone(state.snapshot);
+        },
+        move_tab: ({ id, groupId, parentId }) => {
+          const s = state.snapshot;
+          const n = findNode(id);
+          if (n) {
+            for (const g of s.groups) g.nodes = g.nodes.filter((x) => x.id !== id);
+            s.pinned = s.pinned.filter((x) => x.id !== id);
+            const ng = s.groups.find((g) => g.id === groupId);
+            if (ng) ng.nodes.push(n);
+            n.group_id = groupId;
+            n.parent_id = parentId || null;
+          }
+          return clone(s);
+        },
+        toggle_pin: ({ id }) => {
+          const n = findNode(id);
+          if (n) n.pinned = !n.pinned;
+          return clone(state.snapshot);
+        },
+        toggle_retained: ({ id }) => {
+          const n = findNode(id);
+          if (n) n.retained = !n.retained;
+          return clone(state.snapshot);
+        },
+        cold_tab: ({ id }) => {
+          const n = findNode(id);
+          if (n) n.state = 'cold';
+          recalcCounts();
+          return clone(state.snapshot);
+        },
+        switch_workspace: ({ id }) => {
+          state.snapshot.active_workspace = id;
+          return clone(state.snapshot);
+        },
+        create_workspace: ({ name }) => {
+          const s = state.snapshot;
+          const id = `ws-${++state.seq}`;
+          s.workspaces.push({ id, name, color: 'pine', isolated: false, sort: s.workspaces.length });
+          s.active_workspace = id;
+          recalcCounts();
+          return clone(s);
+        },
+        delete_workspace: ({ id }) => {
+          const s = state.snapshot;
+          s.workspaces = s.workspaces.filter((w) => w.id !== id);
+          if (s.active_workspace === id) s.active_workspace = s.workspaces[0] ? s.workspaces[0].id : '';
+          return clone(s);
+        },
+        update_settings: ({ patch = {} }) => {
+          const st = state.snapshot.settings;
+          const b = state.snapshot.budget;
+          if (patch.loadedCap != null) {
+            const cap = Math.max(2, Math.min(24, patch.loadedCap));
+            st.loaded_cap = cap;
+            b.cap = cap;
+          }
+          if (patch.warmMin != null) {
+            const v = Math.max(1, Math.min(120, patch.warmMin));
+            st.warm_min = v;
+            b.warm_min = v;
+          }
+          if (patch.coldMin != null) {
+            const v = Math.max(2, Math.min(480, patch.coldMin));
+            st.cold_min = v;
+            b.cold_min = v;
+          }
+          if (patch.cacheQuotaMb != null) {
+            st.cache_quota_mb = patch.cacheQuotaMb;
+            b.cache_quota_mb = patch.cacheQuotaMb;
+          }
+          if (patch.searchEngine != null) st.search_engine = patch.searchEngine;
+          if (patch.historyDays != null) st.history_days = patch.historyDays;
+          if (patch.fontSize != null) st.font_size = patch.fontSize;
+          return clone(state.snapshot);
+        },
+        add_whitelist: ({ domain }) => {
+          const wl = state.snapshot.settings.whitelist;
+          const d = String(domain || '').trim().toLowerCase();
+          if (d && !wl.includes(d)) wl.push(d);
+          return clone(state.snapshot);
+        },
+        remove_whitelist: ({ domain }) => {
+          state.snapshot.settings.whitelist = state.snapshot.settings.whitelist.filter((d) => d !== domain);
+          return clone(state.snapshot);
+        },
+        restore_closed: () => clone(state.snapshot),
+        search: () => clone(state.search),
+        history_list: ({ query = '', offset = 0, limit = 100 }) => {
+          const q = String(query).trim().toLowerCase();
+          const filtered = state.history.filter(
+            (h) =>
+              !q ||
+              (h.title || '').toLowerCase().includes(q) ||
+              (h.url || '').toLowerCase().includes(q) ||
+              (h.domain || '').toLowerCase().includes(q)
+          );
+          return { items: clone(filtered.slice(offset, offset + limit)), total: filtered.length };
+        },
+        history_delete: ({ ids = [] }) => {
+          state.history = state.history.filter((h) => !ids.includes(h.id));
+          return null;
+        },
+        history_clear: () => {
+          state.history = [];
+          return null;
+        },
+        find_in_page: () => clone(state.find),
+        clear_find: () => null,
+        answer_permission: () => null,
+        zoom_step: ({ id, delta = 0 }) => {
+          const n = findNode(id);
+          if (!n) return 1;
+          n.zoom = delta === 0 ? 1 : Math.max(0.25, Math.min(5, Math.round((n.zoom + delta) * 100) / 100));
+          pushState();
+          return n.zoom;
+        },
+        zoom_shell: () => 1,
+        toggle_devtools: () => null,
+        open_console: () => null,
+        menu_action: () => null,
+        window_ctl: () => null,
+        reload: () => clone(state.snapshot),
+        reload_hard: () => clone(state.snapshot),
+        go_back: () => clone(state.snapshot),
+        go_forward: () => clone(state.snapshot),
+      };
+
+      window.__mock = {
+        state,
+        calls: state.calls,
+        emit(name, payload) {
+          for (const cb of state.listeners[name] || []) cb({ payload });
+        },
+        callsOf(cmd) {
+          return state.calls.filter((c) => c.cmd === cmd);
+        },
+      };
+
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args = {}) => {
+            state.calls.push({ cmd, args: clone(args) });
+            const h = handlers[cmd];
+            return h ? h(args) : null;
+          },
+          transformCallback: () => 0,
+          convertFileSrc: (p) => p,
+        },
+        event: {
+          listen: async (name, cb) => {
+            (state.listeners[name] = state.listeners[name] || []).push(cb);
+            return () => {};
+          },
+          emit: async () => {},
+        },
+      };
+    },
+    { snapshot, opts }
+  );
+}
+
+async function waitBoot(page) {
+  await page.waitForFunction(() => {
+    const m = window.__mock;
+    return !!(m && m.state.calls.some((c) => c.cmd === 'get_snapshot'));
+  });
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+  );
+}
+
+/** Install mock, open the real UI, wait until the first snapshot is rendered. */
+async function boot(page, snapshot = makeSnapshot(), opts = {}) {
+  if (opts.mac) {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
+      Object.defineProperty(navigator, 'userAgent', {
+        get: () =>
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15',
+      });
+    });
+  }
+  await installMock(page, snapshot, opts);
+  await page.goto('/index.html');
+  await waitBoot(page);
+  return page;
+}
+
+async function callsOf(page, cmd) {
+  return page.evaluate((c) => window.__mock.callsOf(c), cmd);
+}
+
+async function lastCall(page, cmd) {
+  const list = await callsOf(page, cmd);
+  return list.length ? list[list.length - 1].args : null;
+}
+
+async function invocationCount(page, cmd) {
+  return (await callsOf(page, cmd)).length;
+}
+
+/** Fire a backend event (state-changed / toast / permission-request / ...) and let the UI settle. */
+async function emit(page, name, payload) {
+  await page.evaluate(([n, p]) => window.__mock.emit(n, p), [name, payload]);
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+  );
+}
+
+/** Mutate the mock snapshot in place, then push it like Rust's emit_state. */
+async function pushSnapshot(page, mutate) {
+  const snap = await page.evaluate((src) => {
+    const fn = new Function('snap', src);
+    fn(window.__mock.state.snapshot);
+    window.__mock.emit('state-changed', window.__mock.state.snapshot);
+    return window.__mock.state.snapshot;
+  }, mutate);
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+  );
+  return snap;
+}
+
+/** Wait for the next animation frame pair (sidebar renders in rAF). */
+async function settle(page) {
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+  );
+}
+
+module.exports = {
+  boot,
+  installMock,
+  waitBoot,
+  callsOf,
+  lastCall,
+  invocationCount,
+  emit,
+  pushSnapshot,
+  settle,
+  makeSnapshot,
+  emptySnapshot,
+  node,
+  NOW,
+  expect,
+};
