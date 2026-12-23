@@ -572,7 +572,7 @@ body.mac .side-head { padding-left: 82px; }
 .toast.info .toast-ico { background: var(--slate-soft); color: var(--slate); }
 .toast-body { min-width: 0; flex: 1; }
 .toast-title { font-size: 12.5px; font-weight: 600; color: var(--ink); }
-.toast-text { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast-text { font-size: 11.5px; color: var(--muted); white-space: pre-line; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 
 .budget-chip {
   flex: none;
@@ -656,7 +656,7 @@ body.collapsed .side-tools { display: flex; }
   z-index: 30;
   align-items: center;
   gap: 6px;
-  max-width: min(440px, 48vw);
+  max-width: min(520px, 60vw);
   height: 28px;
   padding: 0 10px;
   border-radius: 9px;
@@ -1441,39 +1441,42 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 /* ------------------------------------------------------------------ */
 /* Incognito workspace                                                 */
 /* ------------------------------------------------------------------ */
-/* The whole shell shifts to a slate/dark register so the mode is obvious
- * at a glance, not only from the badge in the address bar. */
+/* Dark slate shell marks private mode at a glance, while the pine brand and
+ * functional accent colors stay intact (never wash --pine to grey). Violet
+ * marks incognito-specific chrome so it reads apart from green live-state
+ * affordances on both the dark shell and the light menus/overlays. */
 body.incognito {
-  --pine: #5b6b7a;
-  --pine-strong: #43525f;
-  --pine-soft: #dde4ea;
-  --pine-tint: #e8edf1;
+  --incognito: #6f5ce6;
+  --incognito-bright: #b5a9ff;
+  --incognito-soft: rgba(111, 92, 230, 0.18);
+  --incognito-line: rgba(145, 130, 245, 0.45);
 }
 body.incognito .sidebar {
-  background: linear-gradient(180deg, #2c343b 0%, #242b31 60%, #20262c 100%);
+  background: linear-gradient(180deg, #2a313b 0%, #232a33 60%, #1e242c 100%);
   color: #e8edf1;
   border-right-color: rgba(255, 255, 255, 0.08);
 }
 body.incognito .brand-name { color: #f2f5f7; }
 body.incognito .brand-sub { color: #9fb0bd; }
+/* Keep the brand mark green; only deepen its shadow for the dark sidebar. */
 body.incognito .brand-mark {
-  background: linear-gradient(145deg, #4a5864 0%, #323d46 100%);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 body.incognito .icon-btn { color: #c3d0da; }
 body.incognito .icon-btn:hover { background: rgba(255, 255, 255, 0.09); color: #fff; }
 body.incognito .ws-pill {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--incognito-soft);
   color: #f2f5f7;
-  border-color: rgba(255, 255, 255, 0.14);
+  border-color: var(--incognito-line);
 }
-body.incognito .ws-pill:hover { background: rgba(255, 255, 255, 0.13); }
-body.incognito .ws-count, body.incognito .ws-pill .chev { color: #9fb0bd; }
+body.incognito .ws-pill:hover { background: rgba(111, 92, 230, 0.28); border-color: var(--incognito-bright); }
+body.incognito .ws-count, body.incognito .ws-pill .chev { color: #b9c6d2; }
 body.incognito .group-name { color: #dbe4ea; }
 body.incognito .group-count { color: #8fa1af; }
 body.incognito .tab-row { color: #c9d5de; }
 body.incognito .tab-row:hover { background: rgba(255, 255, 255, 0.07); color: #fff; }
-body.incognito .tab-row.active { background: rgba(255, 255, 255, 0.14); color: #fff; }
+body.incognito .tab-row.active { background: rgba(111, 92, 230, 0.2); color: #fff; }
+body.incognito .tab-row.active::before { background: var(--incognito-bright); }
 body.incognito .group-empty { color: #8fa1af; }
 body.incognito .budget-chip {
   background: rgba(255, 255, 255, 0.07);
@@ -1481,7 +1484,7 @@ body.incognito .budget-chip {
   color: #dbe4ea;
 }
 body.incognito .chip-sub { color: #8fa1af; }
-body.incognito .topbar { background: #2c343b; border-bottom-color: rgba(255, 255, 255, 0.08); }
+body.incognito .topbar { background: #2a313b; border-bottom-color: rgba(255, 255, 255, 0.08); }
 body.incognito .nav-btn, body.incognito .topbar .icon-btn { color: #c3d0da; }
 body.incognito .nav-btn:hover:not(:disabled), body.incognito .topbar .icon-btn:hover {
   background: rgba(255, 255, 255, 0.09);
@@ -1491,19 +1494,22 @@ body.incognito .omnibox { background: rgba(255, 255, 255, 0.1); border-color: rg
 body.incognito .omnibox input { color: #f2f5f7; }
 body.incognito .omnibox input::placeholder { color: #8fa1af; }
 body.incognito .omni-lead { color: #9fb0bd; }
+body.incognito .omni-lead.secure { color: #7fd3a8; }
 body.incognito .omni-btn { color: #c3d0da; }
+body.incognito .zoom-pill { background: rgba(75, 143, 111, 0.24); color: #8fd3b0; }
 body.incognito .mem-pill { background: rgba(255, 255, 255, 0.08); color: #dbe4ea; border-color: rgba(255, 255, 255, 0.1); }
 body.incognito .content { background: #f4f6f8; }
 body.incognito .win-btn { color: #c3d0da; }
 body.incognito .win-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
 
-.ws-eye { display: grid; place-items: center; color: var(--slate); flex: none; }
+.ws-eye { display: grid; place-items: center; color: var(--incognito); flex: none; }
 .ws-eye svg { width: 15px; height: 15px; }
-body.incognito .ws-eye { color: #c3d0da; }
+body.incognito .ws-pill .ws-eye { color: var(--incognito-bright); }
 .ws-sub { margin-left: 6px; font-size: 10.5px; font-weight: 500; color: var(--muted); }
-body.incognito .ws-sub { color: #8fa1af; }
+body.incognito .ws-pill .ws-sub { color: var(--incognito-bright); }
+body.incognito .ws-menu .ws-sub { color: var(--incognito); }
 .ws-row.incognito .ws-name { font-weight: 600; }
-.ws-new.incognito { color: var(--slate); }
+.ws-new.incognito { color: var(--incognito); }
 .ws-kbd { margin-left: auto; font-size: 10.5px; color: var(--faint); }
 
 .incognito-note {
@@ -1514,13 +1520,13 @@ body.incognito .ws-sub { color: #8fa1af; }
   margin: 2px 10px 8px;
   padding: 8px 10px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--incognito-soft);
+  border: 1px solid var(--incognito-line);
   font-size: 11.5px;
   line-height: 1.5;
-  color: #c9d5de;
+  color: #dce3ee;
 }
-.incognito-note svg { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+.incognito-note svg { width: 14px; height: 14px; flex: none; margin-top: 1px; color: var(--incognito-bright); }
 .close-incognito-btn {
   flex: none;
   display: flex;
@@ -1530,15 +1536,15 @@ body.incognito .ws-sub { color: #8fa1af; }
   margin: 0 10px 8px;
   height: 32px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--incognito-line);
+  background: var(--incognito-soft);
   color: #f2f5f7;
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
 }
-.close-incognito-btn:hover { background: rgba(255, 255, 255, 0.17); }
-.close-incognito-btn svg { width: 13px; height: 13px; }
+.close-incognito-btn:hover { background: rgba(111, 92, 230, 0.3); border-color: var(--incognito-bright); }
+.close-incognito-btn svg { width: 13px; height: 13px; color: var(--incognito-bright); }
 
 .incognito-badge {
   display: inline-flex;
@@ -1546,23 +1552,23 @@ body.incognito .ws-sub { color: #8fa1af; }
   gap: 4px;
   padding: 2px 8px;
   border-radius: 99px;
-  background: #39434c;
-  color: #eef3f6;
+  background: var(--incognito);
+  color: #fff;
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
 }
 .incognito-badge svg { width: 12px; height: 12px; }
 .incognito-badge.sm { padding: 0 6px; font-size: 10px; vertical-align: 1px; }
-.flag-incognito { display: grid; place-items: center; color: var(--slate); }
-body.incognito .flag-incognito { color: #9fb0bd; }
+.flag-incognito { display: grid; place-items: center; color: var(--incognito); }
+body.incognito .flag-incognito { color: var(--incognito-bright); }
 .flag-incognito svg { width: 12px; height: 12px; }
 .dl-note {
   margin: 4px 8px 8px;
   padding: 8px 10px;
   border-radius: 10px;
-  background: var(--slate-soft);
-  color: var(--ink-2);
+  background: #eeebff;
+  color: #463a75;
   font-size: 11.5px;
   line-height: 1.5;
 }
@@ -1576,9 +1582,9 @@ body.incognito .flag-incognito { color: #9fb0bd; }
   body.incognito .omni-right .zoom-pill { display: none; }
 }
 body.incognito .tab-capsule {
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.16);
+  background: var(--incognito-soft);
+  border-color: var(--incognito-line);
   color: #eef3f6;
 }
-body.incognito .cap-count { background: rgba(255, 255, 255, 0.14); color: #dbe4ea; }
-body.incognito .cap-chev { color: #9fb0bd; }
+body.incognito .cap-count { background: rgba(111, 92, 230, 0.3); color: #e6e1ff; }
+body.incognito .cap-chev { color: var(--incognito-bright); }

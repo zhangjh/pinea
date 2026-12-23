@@ -1630,7 +1630,7 @@ pub fn enter_incognito_internal(app: &AppHandle, url: Option<&str>) -> Result<Sn
             app,
             "info",
             "已进入无痕工作区",
-            "关闭后不留本机记录；网站与网络运营方仍可见，下载的文件会保留。",
+            "不记历史、不留登录态；\n网站与网络仍可见。",
         );
     }
     Ok(snapshot_now(app))
