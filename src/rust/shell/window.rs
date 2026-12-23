@@ -22,6 +22,7 @@ pub fn build_main_window(elwt: &EventLoopWindowTarget<UserEvent>) -> Result<Wind
     // macOS: titleBarStyle Overlay + hiddenTitle.
     #[cfg(target_os = "macos")]
     {
+        use tao::platform::macos::WindowBuilderExtMacOS;
         builder = builder
             .with_titlebar_transparent(true)
             .with_title_hidden(true)

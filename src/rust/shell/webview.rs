@@ -496,7 +496,7 @@ mod popups {
         };
         #[cfg(target_os = "macos")]
         let inner_webview = {
-            use wry::WebViewExtMacos;
+            use wry::WebViewExtMacOS;
             let wk: objc2::rc::Retained<objc2_web_kit::WKWebView> =
                 objc2::rc::Retained::into_super(wv.webview());
             wk
