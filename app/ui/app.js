@@ -281,8 +281,8 @@ function groupHtml(g, activeId, runningIds) {
     : `<span class="group-name">${esc(g.name)}</span>`;
 
   let empty = '';
-  if (!nodes.length && g.kind === 'incognito') empty = `<div class="group-empty">还没有无痕标签。在上方输入网址，或按 ${MOD()}T 新建。关闭无痕工作区后，这里的一切都会销毁。</div>`;
-  else if (!nodes.length && g.kind === 'inbox') empty = `<div class="group-empty">还没有标签。按 ${MOD()}T 新建，或在上方输入网址。</div>`;
+  if (!nodes.length && g.kind === 'incognito') empty = `<div class="group-empty">还没有无痕标签，在上方输入网址新建。<br/>关闭无痕工作区后，这里的一切都会销毁。</div>`;
+  else if (!nodes.length && g.kind === 'inbox') empty = `<div class="group-empty">还没有标签，在上方输入网址新建。</div>`;
   else if (!nodes.length && g.kind === 'archive') empty = `<div class="group-empty">关闭「已收藏」或固定的标签、或把标签拖到这里，都会归档保留。</div>`;
   else if (!nodes.length && g.kind === 'custom') empty = `<div class="group-empty">把标签拖到这个分组里。</div>`;
 
