@@ -15,6 +15,8 @@
   --pine-tint: #eef5f0;
   --amber: #b0771c;
   --amber-soft: #fbf1dd;
+  --art-pine: #2f6b4f;
+  --art-amber: #b0771c;
   --slate: #5b6b7a;
   --slate-soft: #e8edf1;
   --danger: #b4453a;
@@ -38,7 +40,7 @@ html, body {
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: 16px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -572,7 +574,7 @@ body.mac .side-head { padding-left: 82px; }
 .toast.info .toast-ico { background: var(--slate-soft); color: var(--slate); }
 .toast-body { min-width: 0; flex: 1; }
 .toast-title { font-size: 12.5px; font-weight: 600; color: var(--ink); }
-.toast-text { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast-text { font-size: 11.5px; color: var(--muted); white-space: pre-line; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 
 .budget-chip {
   flex: none;
@@ -656,7 +658,7 @@ body.collapsed .side-tools { display: flex; }
   z-index: 30;
   align-items: center;
   gap: 6px;
-  max-width: min(440px, 48vw);
+  max-width: min(520px, 60vw);
   height: 28px;
   padding: 0 10px;
   border-radius: 9px;
@@ -993,6 +995,10 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .sp-tips { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 11.5px; color: var(--faint); padding: 0 4px; }
 .sp-tips b { color: var(--muted); font-weight: 600; }
 .sp-art { position: absolute; right: -30px; bottom: -20px; width: 420px; height: 420px; opacity: 0.55; pointer-events: none; z-index: 1; }
+.sp-art .branch { stroke: var(--art-pine); }
+.sp-art .leaf,
+.sp-art .dot { fill: var(--art-pine); }
+.sp-art .amber { fill: var(--art-amber); }
 
 /* ------------------------------------------------------------------ */
 /* Overlay root                                                        */
@@ -1437,3 +1443,247 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
   .nav-btn { width: 26px; }
   .win-btn { width: 30px; }
 }
+
+/* ------------------------------------------------------------------ */
+/* Incognito workspace                                                 */
+/* ------------------------------------------------------------------ */
+/* Dark slate shell AND dark app pages mark private mode at a glance, while the
+ * pine brand and functional accent colors stay intact (never wash --pine to
+ * grey). Steel blue marks incognito-specific chrome so it reads apart from
+ * green live-state affordances. All surfaces inherit the semantic variables
+ * below; only hardcoded light colors need explicit dark overrides. */
+body.incognito {
+  --bg: #1b222a;
+  --sidebar: #202832;
+  --surface: #27313c;
+  --paper: #212934;
+  --ink: #f0f4f8;
+  --ink-2: #cfdae4;
+  --muted: #9aabba;
+  --faint: #768a9b;
+  --line: rgba(255, 255, 255, 0.1);
+  --line-strong: rgba(255, 255, 255, 0.18);
+  --pine: #5aa880;
+  --pine-strong: #2b6148;
+  --pine-soft: rgba(90, 168, 128, 0.2);
+  --pine-tint: rgba(90, 168, 128, 0.13);
+  --slate: #9fd0f0;
+  --slate-soft: rgba(91, 139, 178, 0.2);
+  --amber: #d8a13e;
+  --amber-soft: rgba(176, 119, 28, 0.22);
+  --danger: #e0786c;
+  --danger-soft: rgba(180, 69, 58, 0.24);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.5);
+  --incognito: #3b6d96;
+  --incognito-bright: #9fd0f0;
+  --incognito-soft: rgba(91, 139, 178, 0.22);
+  --incognito-line: rgba(130, 186, 226, 0.42);
+  /* Start-page ornament: light strokes/fills so the branch art stays legible
+   * on the dark incognito paper (the light theme uses dark pine/amber). */
+  --art-pine: #7cc8a3;
+  --art-amber: #dfb163;
+}
+
+/* --- Shell: sidebar & topbar --- */
+body.incognito .sidebar {
+  background: linear-gradient(180deg, #2a313b 0%, #232a33 60%, #1e242c 100%);
+}
+/* Keep the brand mark green; only deepen its shadow for the dark sidebar. */
+body.incognito .brand-mark {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+body.incognito .ws-pill {
+  background: var(--incognito-soft);
+  border-color: var(--incognito-line);
+}
+body.incognito .ws-pill:hover { background: rgba(91, 139, 178, 0.34); border-color: var(--incognito-bright); }
+body.incognito .tab-row.active { background: var(--incognito-soft); }
+body.incognito .tab-row.active::before { background: var(--incognito-bright); }
+body.incognito .budget-chip { background: rgba(255, 255, 255, 0.07); }
+body.incognito .budget-chip:hover { background: rgba(255, 255, 255, 0.12); }
+body.incognito .chip-meter { background: rgba(255, 255, 255, 0.1); }
+body.incognito .topbar { background: #2a313b; }
+body.incognito .omnibox { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.14); }
+body.incognito .omnibox:hover { border-color: rgba(255, 255, 255, 0.22); }
+body.incognito .omni-lead.secure { color: #7fd3a8; }
+body.incognito .zoom-pill { background: rgba(90, 168, 128, 0.22); color: #8fd3b0; }
+body.incognito .mem-pill { background: rgba(255, 255, 255, 0.08); }
+/* WebView content frame stays light; only the app shell is dark. */
+body.incognito .content { background: #f4f6f8; }
+
+/* --- Hardcoded light surfaces -> dark --- */
+body.incognito .ws-menu,
+body.incognito .toast,
+body.incognito .top-toast,
+body.incognito .tabs-panel,
+body.incognito .omni-panel,
+body.incognito .palette,
+body.incognito .modal,
+body.incognito .confirm,
+body.incognito .ctx-menu,
+body.incognito .hover-card,
+body.incognito .findbar,
+body.incognito .rename-input,
+body.incognito .sel,
+body.incognito .wl-add input,
+body.incognito .cold-mini,
+body.incognito .hist-more,
+body.incognito .b-card {
+  background: var(--surface);
+}
+body.incognito .palette { border-color: var(--line); }
+body.incognito .sheet-head { background: var(--paper); }
+body.incognito .panel-foot,
+body.incognito .hist-search { background: rgba(255, 255, 255, 0.03); }
+body.incognito .startpage {
+  background:
+    radial-gradient(900px 520px at 88% -8%, rgba(74, 130, 102, 0.16) 0%, rgba(74, 130, 102, 0) 62%),
+    radial-gradient(700px 500px at -5% 105%, rgba(91, 139, 178, 0.14) 0%, rgba(91, 139, 178, 0) 60%),
+    var(--paper);
+}
+body.incognito .sp-art { opacity: 0.85; }
+body.incognito .sp-search { background: rgba(255, 255, 255, 0.07); }
+body.incognito .sp-card { background: rgba(255, 255, 255, 0.05); }
+body.incognito .pin-tile { background: rgba(255, 255, 255, 0.07); }
+body.incognito .pin-tile:hover { background: rgba(255, 255, 255, 0.13); }
+body.incognito .pin-tile.active {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: var(--incognito-bright);
+  box-shadow: 0 0 0 3px var(--incognito-soft), var(--shadow-sm);
+}
+body.incognito .pin-tile .pin-dot { border-color: var(--surface); }
+body.incognito .btn:not(.primary):not(.danger),
+body.incognito .btn:not(.primary):not(.danger):hover { background: #2f3a47; }
+body.incognito .btn.primary { background: var(--pine-strong); border-color: var(--pine-strong); }
+body.incognito .btn.primary:hover { background: var(--pine); border-color: var(--pine); }
+body.incognito .btn.danger { background: #a84439; border-color: #a84439; }
+body.incognito .li-ico.go { background: var(--pine-strong); }
+body.incognito .seg-opt:hover { background: rgba(255, 255, 255, 0.08); }
+body.incognito .seg-opt.on { background: #323e4b; }
+body.incognito .stepper button:hover { background: #323e4b; }
+body.incognito .b-bar,
+body.incognito .b-stat,
+body.incognito .b-seg,
+body.incognito .b-seg .s-free,
+body.incognito .seg-pick,
+body.incognito .stepper { background: rgba(255, 255, 255, 0.08); }
+body.incognito .li-ico,
+body.incognito .badge-state.archived { background: rgba(255, 255, 255, 0.07); }
+body.incognito .wl-chip { color: var(--pine); }
+
+/* --- Subtle dark hover states (replace near-invisible dark-ink washes) --- */
+body.incognito .icon-btn:hover,
+body.incognito .nav-btn:hover:not(:disabled),
+body.incognito .topbar .icon-btn:hover,
+body.incognito .win-btn:hover,
+body.incognito .tab-row:hover,
+body.incognito .group-head:hover,
+body.incognito .group-head .g-act:hover,
+body.incognito .new-group-btn:hover,
+body.incognito .rc-all:hover,
+body.incognito .rc-row:hover,
+body.incognito .ws-row .mini-act:hover,
+body.incognito .omni-btn:hover,
+body.incognito .find-btn:hover,
+body.incognito .list-item:hover,
+body.incognito .dl-row:hover,
+body.incognito .hist-row:hover { background: rgba(255, 255, 255, 0.07); }
+
+/* --- Incognito-specific chrome --- */
+.ws-eye { display: grid; place-items: center; color: var(--incognito); flex: none; }
+.ws-eye svg { width: 15px; height: 15px; }
+body.incognito .ws-pill .ws-eye,
+body.incognito .ws-menu .ws-eye { color: var(--incognito-bright); }
+.ws-sub { margin-left: 6px; font-size: 10.5px; font-weight: 500; color: var(--muted); }
+body.incognito .ws-pill .ws-sub,
+body.incognito .ws-menu .ws-sub { color: var(--incognito-bright); }
+.ws-row.incognito .ws-name { font-weight: 600; }
+.ws-new.incognito { color: var(--incognito); }
+body.incognito .ws-new.incognito { color: var(--incognito-bright); }
+.ws-kbd { margin-left: auto; font-size: 10.5px; color: var(--faint); }
+
+.incognito-note {
+  flex: none;
+  display: flex;
+  gap: 7px;
+  align-items: flex-start;
+  margin: 2px 10px 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--incognito-soft);
+  border: 1px solid var(--incognito-line);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #dce3ee;
+}
+.incognito-note svg { width: 14px; height: 14px; flex: none; margin-top: 1px; color: var(--incognito-bright); }
+.close-incognito-btn {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 10px 8px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid var(--incognito-line);
+  background: var(--incognito-soft);
+  color: #f2f5f7;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.close-incognito-btn:hover { background: rgba(91, 139, 178, 0.34); border-color: var(--incognito-bright); }
+.close-incognito-btn svg { width: 13px; height: 13px; color: var(--incognito-bright); }
+
+.incognito-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--incognito);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.incognito-badge svg { width: 12px; height: 12px; }
+.incognito-badge.sm { padding: 0 6px; font-size: 10px; vertical-align: 1px; }
+.flag-incognito { display: grid; place-items: center; color: var(--incognito); }
+body.incognito .flag-incognito { color: var(--incognito-bright); }
+.flag-incognito svg { width: 12px; height: 12px; }
+.dl-note {
+  margin: 4px 8px 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--incognito-soft);
+  border: 1px solid var(--incognito-line);
+  color: #dceaf5;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* Keep the private badge visible even when narrow-window rules hide the
+ * rest of the omnibox's right side. */
+@media (max-width: 760px) {
+  body.incognito .omni-right { display: flex; }
+  body.incognito .omni-right .omni-btn,
+  body.incognito .omni-right .omni-kbd,
+  body.incognito .omni-right .zoom-pill { display: none; }
+}
+body.incognito .tab-capsule {
+  background: var(--incognito-soft);
+  border-color: var(--incognito-line);
+  color: #f2f6fa;
+}
+body.incognito .tab-capsule:hover {
+  background: rgba(91, 139, 178, 0.34);
+  border-color: var(--incognito-bright);
+}
+body.incognito .cap-fav svg { color: #a9c3d6; }
+body.incognito .cap-title { color: #f2f6fa; }
+body.incognito .cap-count { background: rgba(124, 181, 221, 0.24); color: #dcecf8; }
+body.incognito .cap-chev { color: var(--incognito-bright); }

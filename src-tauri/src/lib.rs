@@ -58,6 +58,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
 
     let tab_menu = SubmenuBuilder::new(app, "标签")
         .item(&item("new_tab", "新建标签页", Some("CmdOrCtrl+T"))?)
+        .item(&item("new_incognito", "打开无痕工作区", Some("CmdOrCtrl+Shift+N"))?)
         .item(&item("close_tab", "关闭标签页", Some("CmdOrCtrl+W"))?)
         .item(&item("reopen_closed", "重新打开关闭的标签页", Some("CmdOrCtrl+Shift+T"))?)
         .item(&tab_switch.build()?)
@@ -120,21 +121,26 @@ fn active_id(app: &AppHandle) -> Option<String> {
     core.active_id()
 }
 
+fn workspace_tab_ids(core: &Core) -> Vec<String> {
+    if core.in_incognito() {
+        return core.incognito_tab_ids();
+    }
+    let ws = core.workspace.clone();
+    let mut stmt = core
+        .db
+        .prepare("SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' ORDER BY created_at ASC")
+        .unwrap();
+    stmt.query_map(params![ws], |r| r.get(0))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect()
+}
+
 pub(crate) fn cycle_tab(app: &AppHandle, dir: i32) {
     let (ids, active): (Vec<String>, Option<String>) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
-        let ws = core.workspace.clone();
-        let mut stmt = core
-            .db
-            .prepare("SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' ORDER BY created_at ASC")
-            .unwrap();
-        let ids: Vec<String> = stmt
-            .query_map(params![ws], |r| r.get(0))
-            .unwrap()
-            .filter_map(|r| r.ok())
-            .collect();
-        (ids, core.active_id())
+        (workspace_tab_ids(&core), core.active_id())
     };
     if ids.is_empty() {
         return;
@@ -151,13 +157,7 @@ pub(crate) fn activate_tab_index(app: &AppHandle, idx: usize) {
     let ids: Vec<String> = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
-        let ws = core.workspace.clone();
-        let mut stmt = core
-            .db
-            .prepare("SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' ORDER BY created_at ASC")
-            .unwrap();
-        let rows = stmt.query_map(params![ws], |r| r.get::<_, String>(0)).unwrap();
-        rows.filter_map(|r| r.ok()).collect()
+        workspace_tab_ids(&core)
     };
     if let Some(id) = ids.get(idx) {
         let _ = activate_tab_internal(app, id);
@@ -440,6 +440,9 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
         "new_tab" => {
             let _ = new_tab_internal(app);
         }
+        "new_incognito" => {
+            let _ = browser::enter_incognito_internal(app, None);
+        }
         "close_tab" => {
             if let Some(a) = active_id(app) {
                 let _ = close_tab_internal(app, &a, false);
@@ -516,7 +519,7 @@ pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
                 let cur = {
                     let st = app.state::<AppState>();
                     let core = st.0.lock().unwrap();
-                    db::get_node(&core.db, &a).map(|n| n.zoom).unwrap_or(1.0)
+                    core.tab_zoom(&a)
                 };
                 let target = if delta == 0.0 { 1.0 } else { cur + delta };
                 let _ = zoom_internal(app, &a, target);
@@ -613,6 +616,8 @@ pub fn run() {
             browser::restore_archived,
             browser::open_archived,
             browser::create_workspace,
+            browser::open_incognito,
+            browser::close_incognito,
             browser::switch_workspace,
             browser::rename_workspace,
             browser::delete_workspace,

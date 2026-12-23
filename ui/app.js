@@ -57,6 +57,7 @@ const ICONS = {
   camera: svg('<rect x="3.5" y="7" width="12" height="10" rx="2.2"/><path d="M15.5 10.5l5-3v9l-5-3z"/>'),
   mic: svg('<rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0013 0"/><path d="M12 18v2.5"/>'),
   location: svg('<path d="M12 21s6.5-5.4 6.5-11a6.5 6.5 0 10-13 0c0 5.6 6.5 11 6.5 11z"/><circle cx="12" cy="10" r="2.4"/>'),
+  eyeOff: svg('<path d="M3 3l18 18"/><path d="M10.6 5.2A9.8 9.8 0 0112 5c5 0 8.5 4.5 9.7 7a12.6 12.6 0 01-2.9 3.4M6.6 6.9A12.4 12.4 0 002.3 12c1.2 2.5 4.7 7 9.7 7 1.5 0 2.9-.4 4.1-1"/><path d="M9.9 9.9a3 3 0 104.2 4.2"/>'),
 };
 
 /* ------------------------------------------------------------------ */
@@ -72,7 +73,7 @@ const ENGINE_LABEL = { bing: '必应', google: 'Google', duckduckgo: 'DuckDuckGo
 // Font-size tiers; must match db::normalize_font_size / font_px_of. The Rust
 // side turns the tier into shell-webview zoom and page-webview zoom scale, so
 // both the app UI and web content render body text at the chosen px size
-// (small 14 / standard 16 / large 18 / larger 20).
+// (small 14 / standard 16 / large 18 / larger 20); "standard" is the default.
 const FONT_TIERS = [
   ['small', '小', 14],
   ['standard', '标准', 16],
@@ -128,7 +129,9 @@ function favWrap(node, cls = '') {
   const clean = host.replace(/^www\./, '');
   const letter = (clean[0] || '?').toUpperCase();
   const hue = [...host].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
-  const favicon = node.favicon || (host ? `https://${host}/favicon.ico` : '');
+  // Incognito favicons are never fetched by the shell (normal profile):
+  // that request would leak the host and could leave cache traces.
+  const favicon = node.incognito ? '' : node.favicon || (host ? `https://${host}/favicon.ico` : '');
   const img = favicon ? `<img src="${esc(favicon)}" alt="" draggable="false">` : '';
   return `<span class="fav-wrap ${cls}">${img}<span class="fav-fallback" style="--h:${hue}">${esc(letter)}</span></span>`;
 }
@@ -161,6 +164,8 @@ const S = {
   omniSel: 0,
   palQuery: '',
   palItems: [],
+  palItemsFor: null, // trimmed query S.palItems was built for; null = stale
+  palPendingDelta: 0, // arrow keys pressed while the list is stale
   palSel: 0,
   tabSections: [],
   tabItems: [],
@@ -196,6 +201,11 @@ function activeNode() {
   return S.snap && S.snap.active_tab ? findNode(S.snap.active_tab) : null;
 }
 
+const INCOGNITO_WS = '__incognito__';
+function inIncognito() {
+  return !!S.snap && S.snap.active_workspace === INCOGNITO_WS;
+}
+
 function sidebarPx() {
   return S.snap && S.snap.settings.sidebar_collapsed ? 0 : 288;
 }
@@ -225,11 +235,12 @@ function pinTileHtml(n, activeId) {
 
 function tabRowHtml(n, depth, activeId) {
   const flags = [];
+  if (n.incognito) flags.push(`<span class="flag-incognito" title="无痕标签：关闭后不留记录">${ICONS.eyeOff}</span>`);
   if (n.pinned) flags.push(`<span class="flag-pin" title="固定">${ICONS.pinFill}</span>`);
   if (n.retained) flags.push(`<span class="flag-keep" title="已收藏：关闭后归档保留">${ICONS.starFill}</span>`);
   const status = n.loading ? '<span class="spinner"></span>' : '<span class="state-dot"></span>';
   return `<div class="tab-row state-${n.state} ${n.id === activeId ? 'active' : ''} ${depth ? 'child' : ''}"
-      draggable="true" data-action="activate" data-id="${n.id}" data-ctx="tab" data-group="${n.group_id}">
+      draggable="${n.incognito ? 'false' : 'true'}" data-action="activate" data-id="${n.id}" data-ctx="tab" data-group="${n.group_id}">
     ${favWrap(n)}
     <span class="tab-title">${esc(n.title || n.domain || n.url)}</span>
     <span class="tab-flags">${flags.join('')}</span>
@@ -270,7 +281,8 @@ function groupHtml(g, activeId, runningIds) {
     : `<span class="group-name">${esc(g.name)}</span>`;
 
   let empty = '';
-  if (!nodes.length && g.kind === 'inbox') empty = `<div class="group-empty">还没有标签。按 ${MOD()}T 新建，或在上方输入网址。</div>`;
+  if (!nodes.length && g.kind === 'incognito') empty = `<div class="group-empty">还没有无痕标签，在上方输入网址新建。<br/>关闭无痕工作区后，这里的一切都会销毁。</div>`;
+  else if (!nodes.length && g.kind === 'inbox') empty = `<div class="group-empty">还没有标签，在上方输入网址新建。</div>`;
   else if (!nodes.length && g.kind === 'archive') empty = `<div class="group-empty">关闭「已收藏」或固定的标签、或把标签拖到这里，都会归档保留。</div>`;
   else if (!nodes.length && g.kind === 'custom') empty = `<div class="group-empty">把标签拖到这个分组里。</div>`;
 
@@ -281,7 +293,7 @@ function groupHtml(g, activeId, runningIds) {
       <span class="group-count" title="共 ${nodes.length} 个标签">${nodes.length}</span>
       ${liveCount && liveCount < nodes.length ? `<span class="group-live" title="${liveCount} 个活跃中"><i></i>${liveCount}</span>` : ''}
       <span class="spacer"></span>
-      <button class="g-act" data-action="group-menu" data-id="${g.id}" title="分组操作">${ICONS.dot}</button>
+      ${g.kind === 'incognito' ? '' : `<button class="g-act" data-action="group-menu" data-id="${g.id}" title="分组操作">${ICONS.dot}</button>`}
     </div>
     <div class="group-body" data-group-id="${g.id}">${rows.join('')}${empty}</div>
   </section>`;
@@ -315,14 +327,17 @@ function recentClosedHtml() {
 function wsMenuHtml(s) {
   const rows = s.workspaces
     .map(
-      (w) => `<div class="ws-row ${w.id === s.active_workspace ? 'current' : ''}" data-action="switch-ws" data-id="${w.id}">
-        <span class="ws-dot" style="opacity:${w.id === s.active_workspace ? 1 : 0.35}"></span>
-        <span class="ws-name">${esc(w.name)}</span>
+      (w) => `<div class="ws-row ${w.id === s.active_workspace ? 'current' : ''} ${w.incognito ? 'incognito' : ''}" data-action="switch-ws" data-id="${w.id}">
+        ${w.incognito ? `<span class="ws-eye">${ICONS.eyeOff}</span>` : `<span class="ws-dot" style="opacity:${w.id === s.active_workspace ? 1 : 0.35}"></span>`}
+        <span class="ws-name">${esc(w.name)}${w.incognito ? '<span class="ws-sub">关闭后不留记录</span>' : ''}</span>
         ${w.id === s.active_workspace ? `<span style="color:var(--pine);display:grid;place-items:center">${ICONS.check}</span>` : ''}
-        ${s.workspaces.length > 1 && w.id !== s.active_workspace ? `<button class="mini-act" data-action="delete-ws" data-id="${w.id}" title="删除工作区">${ICONS.trash}</button>` : ''}
+        ${w.incognito ? `<button class="mini-act" data-action="close-incognito" title="关闭无痕工作区并销毁会话">${ICONS.x}</button>` : s.workspaces.filter((x) => !x.incognito).length > 1 && w.id !== s.active_workspace ? `<button class="mini-act" data-action="delete-ws" data-id="${w.id}" title="删除工作区">${ICONS.trash}</button>` : ''}
       </div>`
     )
     .join('');
+  const incognitoEntry = s.incognito_active
+    ? ''
+    : `<button class="ws-new incognito" data-action="open-incognito">${ICONS.eyeOff}打开无痕工作区<span class="ws-kbd">${MOD()}⇧N</span></button>`;
   const create = S.wsCreating
     ? `<input class="ws-input" data-new-ws placeholder="工作区名称，回车创建" maxlength="24" spellcheck="false" />`
     : `<button class="ws-new" data-action="new-ws">${ICONS.plus}新建工作区</button>`;
@@ -330,6 +345,7 @@ function wsMenuHtml(s) {
     <div class="ws-menu-label">工作区</div>
     ${rows}
     <div class="ws-sep"></div>
+    ${incognitoEntry}
     ${create}
   </div>`;
 }
@@ -351,6 +367,7 @@ function renderSidebar() {
 
   document.body.classList.toggle('collapsed', collapsed);
   document.body.classList.toggle('mac', IS_MAC);
+  document.body.classList.toggle('incognito', inIncognito());
   document.documentElement.style.setProperty('--sidebar-w', collapsed ? '0px' : '288px');
 
   if (collapsed) {
@@ -374,20 +391,22 @@ function renderSidebar() {
         <button class="icon-btn collapse-btn" data-action="collapse-sidebar" title="收起侧栏 (${MOD()}B)">${ICONS.sidebar}</button>
       </div>
       <div class="ws-switch">
-        <button class="ws-pill" data-action="toggle-ws-menu">
-          <span class="ws-dot"></span>
-          <span class="ws-name">${esc(ws.name)}</span>
+        <button class="ws-pill ${inIncognito() ? 'incognito' : ''}" data-action="toggle-ws-menu">
+          ${inIncognito() ? `<span class="ws-eye">${ICONS.eyeOff}</span>` : '<span class="ws-dot"></span>'}
+          <span class="ws-name">${esc(ws.name)}${inIncognito() ? '<span class="ws-sub">Private</span>' : ''}</span>
           <span class="ws-count">${allNodes().filter((n) => n.state !== 'archived').length}</span>
           <span class="chev">${ICONS.chevD}</span>
         </button>
         ${S.wsMenuOpen ? wsMenuHtml(s) : ''}
       </div>
+      ${inIncognito() ? `<div class="incognito-note">${ICONS.eyeOff}<span>无痕会话进行中：不记历史、不留登录态，关闭后销毁。网站与网络仍可见。</span></div>
+      <button class="close-incognito-btn" data-action="close-incognito">${ICONS.x}关闭无痕工作区</button>` : ''}
       <div class="side-scroll">
         ${s.pinned.length ? `<div class="side-label">固定 <span class="count">${s.pinned.length}</span></div>
           <div class="pinned-grid">${s.pinned.map((n) => pinTileHtml(n, activeId)).join('')}</div>` : ''}
         ${s.groups.map((g) => groupHtml(g, activeId, runningIds)).join('')}
-        <button class="new-group-btn" data-action="new-group">${ICONS.plus}新建分组</button>
-        ${recentClosedHtml()}
+        ${inIncognito() ? '' : `<button class="new-group-btn" data-action="new-group">${ICONS.plus}新建分组</button>
+        ${recentClosedHtml()}`}
       </div>
       <div class="toasts" id="toasts"></div>
       ${budgetChipHtml(s)}`;
@@ -617,10 +636,13 @@ function updateTopbar() {
   $('#progress').classList.toggle('on', !!(active && active.loading));
 
   let right = '';
+  if (inIncognito()) {
+    right += `<span class="incognito-badge" title="无痕工作区：关闭后不留本机记录">${ICONS.eyeOff}无痕</span>`;
+  }
   if (active) {
     right += active.retained
       ? `<button class="omni-btn on" data-action="toggle-retain" title="已收藏（${MOD()}D）：关闭后归档保留">${ICONS.starFill}</button>`
-      : `<button class="omni-btn" data-action="toggle-retain" title="收藏标签（${MOD()}D，关闭后归档）">${ICONS.star}</button>`;
+      : `<button class="omni-btn" data-action="toggle-retain" title="${active.incognito ? `收藏到普通工作区（${MOD()}D，显式保存会持久保留）` : `收藏标签（${MOD()}D，关闭后归档）`}">${ICONS.star}</button>`;
     if (Math.abs((active.zoom || 1) - 1) > 0.001) {
       right += `<button class="zoom-pill" data-action="zoom-reset" title="恢复 100%">${Math.round(active.zoom * 100)}%</button>`;
     }
@@ -660,19 +682,19 @@ function updateTopbar() {
 /* ------------------------------------------------------------------ */
 function branchArt() {
   return `<svg class="sp-art" viewBox="0 0 420 420" fill="none" aria-hidden="true">
-    <path d="M360 410C320 340 296 280 250 200C228 160 204 122 170 66" stroke="#2f6b4f" stroke-width="2.4" stroke-linecap="round" opacity=".45"/>
-    <path d="M292 300C258 286 226 288 196 308" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
-    <path d="M232 172C202 164 172 168 146 186" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
-    <path d="M188 92C212 78 240 74 268 82" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
-    <ellipse cx="250" cy="200" rx="34" ry="13" transform="rotate(-38 250 200)" fill="#2f6b4f" opacity=".16"/>
-    <ellipse cx="204" cy="126" rx="30" ry="11" transform="rotate(24 204 126)" fill="#2f6b4f" opacity=".13"/>
-    <ellipse cx="300" cy="262" rx="30" ry="11" transform="rotate(-22 300 262)" fill="#2f6b4f" opacity=".14"/>
-    <ellipse cx="170" cy="182" rx="26" ry="10" transform="rotate(-34 170 182)" fill="#2f6b4f" opacity=".12"/>
-    <ellipse cx="150" cy="64" rx="24" ry="9" transform="rotate(30 150 64)" fill="#2f6b4f" opacity=".13"/>
-    <ellipse cx="292" cy="118" rx="22" ry="8.5" transform="rotate(-14 292 118)" fill="#b0771c" opacity=".14"/>
-    <ellipse cx="118" cy="242" rx="24" ry="9" transform="rotate(18 118 242)" fill="#b0771c" opacity=".12"/>
-    <circle cx="334" cy="168" r="4" fill="#b0771c" opacity=".3"/>
-    <circle cx="128" cy="140" r="3" fill="#2f6b4f" opacity=".3"/>
+    <path class="branch" d="M360 410C320 340 296 280 250 200C228 160 204 122 170 66" stroke-width="2.4" stroke-linecap="round" opacity=".45"/>
+    <path class="branch" d="M292 300C258 286 226 288 196 308" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <path class="branch" d="M232 172C202 164 172 168 146 186" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <path class="branch" d="M188 92C212 78 240 74 268 82" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <ellipse class="leaf" cx="250" cy="200" rx="34" ry="13" transform="rotate(-38 250 200)" opacity=".16"/>
+    <ellipse class="leaf" cx="204" cy="126" rx="30" ry="11" transform="rotate(24 204 126)" opacity=".13"/>
+    <ellipse class="leaf" cx="300" cy="262" rx="30" ry="11" transform="rotate(-22 300 262)" opacity=".14"/>
+    <ellipse class="leaf" cx="170" cy="182" rx="26" ry="10" transform="rotate(-34 170 182)" opacity=".12"/>
+    <ellipse class="leaf" cx="150" cy="64" rx="24" ry="9" transform="rotate(30 150 64)" opacity=".13"/>
+    <ellipse class="leaf amber" cx="292" cy="118" rx="22" ry="8.5" transform="rotate(-14 292 118)" opacity=".14"/>
+    <ellipse class="leaf amber" cx="118" cy="242" rx="24" ry="9" transform="rotate(18 118 242)" opacity=".12"/>
+    <circle class="dot amber" cx="334" cy="168" r="4" opacity=".3"/>
+    <circle class="dot" cx="128" cy="140" r="3" opacity=".3"/>
   </svg>`;
 }
 
@@ -707,10 +729,13 @@ function renderStartPage() {
           </button>`
         )
         .join('')
-    : `<div class="sp-empty">还没有标签。在上方输入网址或搜索，新标签会落进「${esc(ws ? ws.name : '')} / 默认分组」。</div>`;
+    : inIncognito()
+      ? `<div class="sp-empty">还没有无痕标签。在上方输入网址或搜索开始；关闭无痕工作区后，浏览记录与登录态都会销毁。</div>`
+      : `<div class="sp-empty">还没有标签。在上方输入网址或搜索，新标签会落进「${esc(ws ? ws.name : '')} / 默认分组」。</div>`;
 
   const shortcuts = [
     [`新建标签页`, `${MOD()} T`],
+    [`无痕工作区`, `${MOD()} ⇧ N`],
     [`收藏当前标签`, `${MOD()} D`],
     [`命令面板`, `${MOD()} K`],
     [`聚焦地址栏`, `${MOD()} L`],
@@ -735,8 +760,11 @@ function renderStartPage() {
     <div class="sp-scroll">
     <div class="sp-inner">
       <div class="sp-date">${dateStr}</div>
-      <h1 class="sp-greet">${greet}<span class="accent">。</span></h1>
-      <p class="sp-sub">收放有度，针针有数。输入网址、搜索，或按 ${MOD()} K 在标签与历史里找东西。</p>
+      ${inIncognito()
+        ? `<h1 class="sp-greet">无痕工作区<span class="accent">。</span></h1>
+      <p class="sp-sub">这里的浏览不记历史、不留登录态，关闭工作区后全部销毁。但它不隐藏你的 IP：网站、网络运营方仍能看到访问，登录账号后网站也知道你是谁。下载的文件会保留在磁盘上。</p>`
+        : `<h1 class="sp-greet">${greet}<span class="accent">。</span></h1>
+      <p class="sp-sub">收放有度，针针有数。输入网址、搜索，或按 ${MOD()} K 在标签与历史里找东西。</p>`}
       <button class="sp-search" data-action="focus-omnibox">
         <span class="ico">${ICONS.search}</span>
         <span class="ph">搜索或输入网址…</span>
@@ -765,6 +793,8 @@ function renderStartPage() {
 /* Commands & items                                                    */
 /* ------------------------------------------------------------------ */
 const COMMANDS = [
+  { id: 'incognito', title: '打开无痕工作区', sub: '不记历史、不留登录态，关闭后销毁', kbd: () => `${MOD()}⇧N`, icon: 'eyeOff', keywords: 'incognito private wuhen yinsi 无痕 隐私', run: async () => { await closeOverlayThen(() => invoke('open_incognito', {})); } },
+  { id: 'close-incognito', title: '关闭无痕工作区', sub: '销毁无痕会话的全部标签与登录态', icon: 'eyeOff', keywords: 'incognito close wuhen guanbi 无痕 关闭', run: async () => { await closeOverlay(); confirmCloseIncognito(); } },
   { id: 'new-tab', title: '新建标签页', sub: '回到起始页，开始新的浏览', kbd: () => `${MOD()}T`, icon: 'plus', keywords: 'new tab xinjian xinbiaoqian', run: async () => { await closeOverlayThen(() => invoke('new_tab')); } },
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
   { id: 'settings', title: '设置', sub: '字号、默认搜索引擎与历史保留', icon: 'gear', keywords: 'settings shezhi zihao ziti font search engine sousuo lishi', run: async () => { await openOverlay('settings'); } },
@@ -866,6 +896,19 @@ async function openForceNew(url) {
   else setSnapshot(await invoke('open_url', { url, opts: { forceNew: true } }));
 }
 
+async function openInIncognito(url) {
+  const opts = { forceNew: true, incognito: true };
+  if (S.overlay) await closeOverlayThen(() => invoke('open_url', { url, opts }));
+  else setSnapshot(await invoke('open_url', { url, opts }));
+}
+
+async function openInNormal(url) {
+  const opts = { forceNew: true, forceNormal: true };
+  if (S.overlay) await closeOverlayThen(() => invoke('open_url', { url, opts }));
+  else setSnapshot(await invoke('open_url', { url, opts }));
+  toast('info', '已在普通工作区打开', '此后该标签会正常记录历史。');
+}
+
 function tabItem(n, q) {
   return {
     type: 'tab',
@@ -876,6 +919,7 @@ function tabItem(n, q) {
     state: n.state,
     sub: n.path ? `${n.path} · ${n.url}` : n.url,
     group: q ? '标签' : '最近标签',
+    incognito: !!n.incognito,
   };
 }
 
@@ -923,8 +967,9 @@ async function buildItems(q) {
   const localPick = (query ? local : local.filter((n) => n.state !== 'archived')).slice(0, query ? 5 : 6);
   for (const n of localPick) items.push(tabItem(n, query));
 
-  // backend search (all workspaces + history)
-  if (query) {
+  // backend search (all workspaces + history); never inside incognito, so
+  // normal history and tabs do not surface as suggestions there.
+  if (query && !inIncognito()) {
     try {
       const res = await invoke('search', { query });
       const have = new Set(items.filter((i) => i.type === 'tab').map((i) => i.id));
@@ -956,12 +1001,15 @@ async function buildItems(q) {
   }
 
   for (const c of COMMANDS) {
+    if (inIncognito() && (c.id === 'history' || c.id === 'pin' || c.id === 'incognito')) continue;
+    if (!inIncognito() && c.id === 'close-incognito' && !(S.snap && S.snap.incognito_active)) continue;
     if (!query || c.title.toLowerCase().includes(lower) || (c.keywords || '').includes(lower)) {
+      const incognitoRetain = inIncognito() && c.id === 'retain';
       items.push({
         type: 'command',
         id: c.id,
-        title: c.title,
-        sub: c.sub,
+        title: incognitoRetain ? '收藏到普通工作区（显式保存）' : c.title,
+        sub: incognitoRetain ? '会持久保留到普通工作区；无痕会话本身仍不留记录' : c.sub,
         kbd: c.kbd ? c.kbd() : '',
         icon: c.icon,
         group: '命令',
@@ -977,7 +1025,7 @@ function itemHtml(it, idx, selected) {
   if (it.type === 'go') {
     ico = `<span class="li-ico ${it.looksUrl ? 'go' : 'search'}">${it.looksUrl ? ICONS.globe : ICONS.search}</span>`;
   } else if (it.type === 'tab') {
-    ico = `<span class="li-ico">${favWrap({ domain: it.domain, url: it.url })}</span>`;
+    ico = `<span class="li-ico">${favWrap({ domain: it.domain, url: it.url, incognito: it.incognito })}</span>`;
   } else if (it.type === 'history') {
     ico = `<span class="li-ico">${ICONS.clock}</span>`;
   } else {
@@ -1247,6 +1295,9 @@ let palSeq = 0;
 function openPalette() {
   S.palQuery = '';
   S.palSel = 0;
+  S.palItems = [];
+  S.palItemsFor = null;
+  S.palPendingDelta = 0;
   if (S.overlay === 'palette') {
     const inp = $('#pal-input');
     if (inp) {
@@ -1288,6 +1339,15 @@ function renderPalette() {
     inp.addEventListener('input', () => {
       S.palQuery = inp.value;
       S.palSel = 0;
+      S.palPendingDelta = 0;
+      // Invalidate any in-flight rebuild and drop the previous query's
+      // list immediately: arrow keys / Enter must never act on stale
+      // items while the debounced rebuild is pending.
+      palSeq += 1;
+      S.palItemsFor = null;
+      const q = S.palQuery.trim();
+      S.palItems = q ? [goItem(q)] : [];
+      updatePalList(false);
       clearTimeout(palTimer);
       palTimer = setTimeout(refreshPalette, 70);
     });
@@ -1310,10 +1370,17 @@ function renderPalette() {
 
 async function refreshPalette() {
   const seq = ++palSeq;
-  const items = await buildItems(S.palQuery);
+  const q = S.palQuery;
+  const items = await buildItems(q);
   if (seq !== palSeq) return;
   S.palItems = items;
-  if (S.palSel >= items.length) S.palSel = Math.max(0, items.length - 1);
+  S.palItemsFor = q.trim();
+  if (items.length && S.palPendingDelta) {
+    S.palSel = ((S.palPendingDelta % items.length) + items.length) % items.length;
+  } else if (S.palSel >= items.length) {
+    S.palSel = Math.max(0, items.length - 1);
+  }
+  S.palPendingDelta = 0;
   if (S.overlay === 'palette') updatePalList();
 }
 
@@ -1327,23 +1394,32 @@ function updatePalList(scroll = true) {
   }
 }
 
-function onPalKey(e) {
+async function onPalKey(e) {
   if (e.isComposing || e.keyCode === 229) return;
+  const stale = S.palItemsFor !== S.palQuery.trim();
   const n = S.palItems.length;
   if (e.key === 'ArrowDown') {
     e.preventDefault();
-    if (n) {
+    if (stale) {
+      S.palPendingDelta += 1;
+    } else if (n) {
       S.palSel = (S.palSel + 1) % n;
       updatePalList();
     }
   } else if (e.key === 'ArrowUp') {
     e.preventDefault();
-    if (n) {
+    if (stale) {
+      S.palPendingDelta -= 1;
+    } else if (n) {
       S.palSel = (S.palSel - 1 + n) % n;
       updatePalList();
     }
   } else if (e.key === 'Enter') {
     e.preventDefault();
+    if (stale) {
+      clearTimeout(palTimer);
+      await refreshPalette();
+    }
     const item = S.palItems[S.palSel];
     if (item) executeItem(item);
     else if (S.palQuery.trim()) executeItem({ type: 'go', value: S.palQuery.trim() });
@@ -1513,10 +1589,10 @@ function loadedCardHtml(b) {
       const tag = t.root ? `<span class="root-tag ${t.is_active ? 'active' : ''}">${esc(t.root_reason || 'GC Root')}</span>` : '';
       const action = t.is_active ? '' : `<button class="cold-mini" data-action="cold-tab" data-id="${t.id}">冷存</button>`;
       return `<div class="b-loaded-row">
-        ${favWrap(n || { domain: t.domain, url: '' })}
+        ${favWrap(n || { domain: t.domain, url: '', incognito: t.incognito })}
         <div class="lr-main">
-          <div class="lr-title">${esc(t.title || t.domain)}</div>
-          <div class="lr-sub">${esc(t.domain)} · ${t.state === 'warm' ? '温存' : '活跃'}${t.idle_secs > 0 ? ` · 隐藏 ${fmtIdle(t.idle_secs)}` : ''}</div>
+          <div class="lr-title">${t.incognito ? '<span class="incognito-badge sm">无痕</span> ' : ''}${esc(t.title || t.domain)}</div>
+          <div class="lr-sub">${t.domain ? `${esc(t.domain)} · ` : ''}${t.state === 'warm' ? '温存' : '活跃'}${t.idle_secs > 0 ? ` · 隐藏 ${fmtIdle(t.idle_secs)}` : ''}</div>
         </div>
         ${tag}${action}
       </div>`;
@@ -1673,6 +1749,9 @@ async function removeWhitelist(domain) {
 function renderDownloads() {
   const s = S.snap;
   const list = s.downloads || [];
+  const incognitoNote = inIncognito()
+    ? '<div class="dl-note">无痕下载记录只保留在本次会话，关闭无痕工作区后清除；文件本身会留在磁盘上。</div>'
+    : '';
   const rows = list.length
     ? list
         .map((d) => {
@@ -1701,7 +1780,7 @@ function renderDownloads() {
         <span class="sub" style="font-size:11.5px;color:var(--muted)">保存至 下载/Pinea</span>
         <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
       </div>
-      <div class="modal-body">${rows}</div>
+      <div class="modal-body">${incognitoNote}${rows}</div>
     </div>`;
 }
 
@@ -1725,6 +1804,10 @@ function historyTime(ts) {
 }
 
 async function openHistory() {
+  if (inIncognito()) {
+    toast('info', '无痕模式不显示历史', '普通历史不会在无痕工作区里出现。');
+    return;
+  }
   S.history = { query: '', items: [], total: 0, loading: true, seq: S.history.seq + 1 };
   await openOverlay('history');
   loadHistory(true);
@@ -1860,6 +1943,16 @@ function confirmAction(title, text, label, danger, onConfirm) {
   openOverlay('confirm');
 }
 
+function confirmCloseIncognito() {
+  confirmAction(
+    '关闭无痕工作区',
+    '无痕会话的全部标签、登录态、下载记录与权限决定将被销毁，且无法恢复。已下载的文件和已显式收藏的页面会保留。',
+    '关闭并销毁',
+    true,
+    () => runCmd('close_incognito')
+  );
+}
+
 function renderConfirm() {
   const c = S.confirmData;
   if (!c) return;
@@ -1937,7 +2030,7 @@ function renderPermission() {
         <span class="perm-ico">${icon}</span>
         <div class="perm-copy">
           <h3>允许 ${esc(origin)} 使用${PERM_LABEL[kind]}？</h3>
-          <p>${esc(PERM_HINT[kind])}选择会被记住。</p>
+          <p>${esc(PERM_HINT[kind])}${req.incognito ? '选择只记在本次无痕会话内，关闭后清除。' : '选择会被记住。'}</p>
         </div>
       </div>
       <div class="confirm-actions">
@@ -2069,9 +2162,21 @@ function openTabMenu(x, y, id) {
       danger: true,
       action: () => confirmAction('彻底删除标签', `「${n.title || n.url}」将从标签树中永久删除，且不会进入历史记录。`, '删除', true, () => runCmd('delete_node', { id })),
     });
+  } else if (n.incognito) {
+    items.push({ id: 'open', label: '打开', icon: ICONS.external, action: () => activateTab(id) });
+    items.push({ id: 'force', label: '在新无痕标签中打开', icon: ICONS.plus, action: () => openForceNew(n.url) });
+    items.push({ id: 'to-normal', label: '在普通工作区打开', icon: ICONS.external, action: () => openInNormal(n.url) });
+    items.push({ sep: true });
+    items.push({ id: 'retain', label: '收藏到普通工作区（显式保存）', icon: ICONS.star, action: () => runCmd('toggle_retained', { id }) });
+    if ((n.state === 'live' || n.state === 'warm') && s.active_tab !== id) {
+      items.push({ id: 'cold', label: '立即冷存', icon: ICONS.moon, action: () => runCmd('cold_tab', { id }) });
+    }
+    items.push({ sep: true });
+    items.push({ id: 'close', label: '关闭标签页（不留记录）', icon: ICONS.x, kbd: `${MOD()}W`, action: () => closeTab(id) });
   } else {
     items.push({ id: 'open', label: '打开', icon: ICONS.external, action: () => activateTab(id) });
     items.push({ id: 'force', label: '在新标签中强制打开', icon: ICONS.plus, action: () => openForceNew(n.url) });
+    items.push({ id: 'to-incognito', label: '在无痕工作区打开', icon: ICONS.eyeOff, action: () => openInIncognito(n.url) });
     items.push({ sep: true });
     items.push({ id: 'pin', label: n.pinned ? '取消固定' : '固定标签', icon: ICONS.pin, action: () => runCmd('toggle_pin', { id }) });
     items.push({ id: 'retain', label: n.retained ? '取消收藏' : '收藏标签（关闭后归档）', icon: ICONS.star, action: () => runCmd('toggle_retained', { id }) });
@@ -2095,6 +2200,13 @@ function openGroupMenu(x, y, gid) {
   const g = S.snap.groups.find((x) => x.id === gid);
   if (!g) return;
   const items = [];
+  if (g.kind === 'incognito') {
+    items.push({ id: 'cold', label: '整组冷存', icon: ICONS.moon, action: () => runCmd('cold_group', { id: gid }) });
+    items.push({ sep: true });
+    items.push({ id: 'close-incognito', label: '关闭无痕工作区', icon: ICONS.eyeOff, action: () => confirmCloseIncognito() });
+    openCtxMenu(x, y, items);
+    return;
+  }
   if (g.kind !== 'archive') {
     items.push({ id: 'cold', label: '整组冷存', icon: ICONS.moon, action: () => runCmd('cold_group', { id: gid }) });
     items.push({
@@ -2285,6 +2397,15 @@ async function handleAction(action, el, e) {
     case 'new-ws':
       S.wsCreating = true;
       renderSidebar();
+      break;
+    case 'open-incognito':
+      S.wsMenuOpen = false;
+      runCmd('open_incognito', {});
+      break;
+    case 'close-incognito':
+      e.stopPropagation();
+      S.wsMenuOpen = false;
+      confirmCloseIncognito();
       break;
     case 'new-group': {
       const snap = await runCmd('create_group', { name: '新分组' });
@@ -2596,6 +2717,7 @@ document.addEventListener('keydown', (e) => {
       if (act === 'close_tab' && e.repeat) return;
       const local = {
         new_tab: () => newTabFromShell(),
+        new_incognito: () => runCmd('open_incognito', {}),
         close_tab: () => (active ? closeTab(active.id) : null),
         focus_address: () => focusOmni(false),
         palette: () => openPalette(),
@@ -2629,6 +2751,9 @@ document.addEventListener('keydown', (e) => {
   } else if (mod && e.shiftKey && (e.code === 'BracketRight' || e.code === 'BracketLeft')) {
     e.preventDefault();
     cycleTab(e.code === 'BracketRight' ? 1 : -1);
+  } else if (mod && e.shiftKey && key === 'n') {
+    e.preventDefault();
+    runCmd('open_incognito', {});
   } else if (mod && key === 'k') {
     e.preventDefault();
     openPalette();
@@ -2675,6 +2800,11 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('dragstart', (e) => {
   const row = e.target.closest ? e.target.closest('.tab-row') : null;
   if (!row) return;
+  const node = findNode(row.dataset.id);
+  if (node && node.incognito) {
+    e.preventDefault();
+    return;
+  }
   S.dragId = row.dataset.id;
   row.classList.add('dragging');
   e.dataTransfer.effectAllowed = 'move';
@@ -2761,6 +2891,15 @@ async function boot() {
     toast(p.kind || 'info', p.title || '', p.text || '');
   });
   await listen('permission-request', (e) => enqueuePermission(e.payload));
+  await listen('permission-cancelled', (e) => {
+    const tokens = new Set(Array.isArray(e.payload) ? e.payload : []);
+    if (!tokens.size) return;
+    S.permQueue = S.permQueue.filter((r) => !tokens.has(r.token));
+    if (S.permCurrent && tokens.has(S.permCurrent.token)) {
+      S.permCurrent = null;
+      if (S.overlay === 'permission') showNextPermission();
+    }
+  });
 
   try {
     // Apply the persisted font-size tier to the shell before first paint so

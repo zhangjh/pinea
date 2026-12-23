@@ -72,6 +72,7 @@ fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) 
             return match code {
                 3 => Some(Fullscreen),
                 17 => Some(Menu("reopen_closed")),
+                45 => Some(Menu("new_incognito")),
                 15 => Some(Menu("hard_reload")),
                 46 => Some(Menu("budget")),
                 30 => Some(CycleTab(1)),
@@ -184,6 +185,7 @@ mod tests {
     fn tabs_and_navigation() {
         assert_eq!(map_key(17, true, false, false, false, "t"), Some(Shortcut::Menu("new_tab")));
         assert_eq!(map_key(17, true, false, false, true, "t"), Some(Shortcut::Menu("reopen_closed")));
+        assert_eq!(map_key(45, true, false, false, true, "n"), Some(Shortcut::Menu("new_incognito")));
         assert_eq!(map_key(13, true, false, false, false, "w"), Some(Shortcut::CloseTab));
         assert_eq!(map_key(48, false, true, false, false, "\t"), Some(Shortcut::CycleTab(1)));
         assert_eq!(map_key(48, false, true, false, true, "\t"), Some(Shortcut::CycleTab(-1)));

@@ -22,6 +22,8 @@ pub struct Workspace {
     pub color: String,
     pub isolated: bool,
     pub sort: i64,
+    /// True only for the synthetic incognito workspace (never persisted).
+    pub incognito: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -56,6 +58,8 @@ pub struct NodeView {
     pub can_back: bool,
     pub can_forward: bool,
     pub path: String,
+    /// True for runtime-only incognito tabs (no row in `nodes`).
+    pub incognito: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -74,20 +78,18 @@ pub struct SettingsView {
     pub font_size: String,
 }
 
-/// Font-size tiers. "standard" is the default and maps to 16px body text,
-/// matching the browser default page font size; the other tiers are 14/18/20px.
+/// Font-size tiers. "standard" is the default and maps to 16px body text
+/// (matching the browser default); the others are 14/18/20px.
 pub const FONT_SIZE_SMALL: &str = "small";
 pub const FONT_SIZE_STANDARD: &str = "standard";
 pub const FONT_SIZE_LARGE: &str = "large";
 pub const FONT_SIZE_LARGER: &str = "larger";
 
-/// The shell stylesheet is authored against a 13px body font, so its zoom
-/// factor for a tier is target_px / 13. Scaling the whole shell webview (not
-/// only font-size declarations) keeps padding, gaps and row heights in
-/// proportion to the text instead of leaving larger glyphs cramped.
-pub const SHELL_BASE_FONT_PX: f64 = 13.0;
-/// Page webviews already have a 16px default body font at zoom 1.0.
-pub const PAGE_BASE_FONT_PX: f64 = 16.0;
+/// Both the shell stylesheet and page webviews use a 16px body font at zoom
+/// 1.0, so shell zoom and page scale share one base. Scaling the whole shell
+/// webview (not only font-size declarations) keeps padding, gaps and row
+/// heights in proportion to the text instead of leaving larger glyphs cramped.
+pub const BASE_FONT_PX: f64 = 16.0;
 
 pub fn normalize_font_size(value: &str) -> String {
     match value {
@@ -106,15 +108,15 @@ pub fn font_px_of(tier: &str) -> f64 {
     }
 }
 
-/// Shell webview zoom for a tier so its 13px body renders at target px.
+/// Shell webview zoom for a tier so its 16px body renders at target px.
 pub fn shell_zoom_of(tier: &str) -> f64 {
-    font_px_of(tier) / SHELL_BASE_FONT_PX
+    font_px_of(tier) / BASE_FONT_PX
 }
 
 /// Multiplier applied on top of each page's own zoom so page body text
 /// renders at target px (pages default to 16px at zoom 1.0).
 pub fn page_scale_of(tier: &str) -> f64 {
-    font_px_of(tier) / PAGE_BASE_FONT_PX
+    font_px_of(tier) / BASE_FONT_PX
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -153,6 +155,7 @@ pub struct LoadedTabView {
     pub root: bool,
     pub root_reason: Option<String>,
     pub is_active: bool,
+    pub incognito: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -201,6 +204,8 @@ pub struct Snapshot {
     pub closed_tabs: Vec<ClosedTabView>,
     pub platform: String,
     pub counts: Counts,
+    /// An incognito session exists (its workspace may not be the active one).
+    pub incognito_active: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -756,8 +761,11 @@ mod tests {
         assert_eq!(font_px_of("large"), 18.0);
         assert_eq!(font_px_of("larger"), 20.0);
         assert_eq!(font_px_of("unknown"), 16.0);
-        assert!((shell_zoom_of("standard") - 16.0 / 13.0).abs() < 1e-9);
-        assert!((shell_zoom_of("larger") - 20.0 / 13.0).abs() < 1e-9);
+        for tier in ["small", "standard", "large", "larger"] {
+            assert!((shell_zoom_of(tier) - page_scale_of(tier)).abs() < 1e-9);
+        }
+        assert_eq!(shell_zoom_of("standard"), 1.0);
+        assert_eq!(shell_zoom_of("larger"), 1.25);
         assert_eq!(page_scale_of("small"), 0.875);
         assert_eq!(page_scale_of("standard"), 1.0);
         assert_eq!(page_scale_of("large"), 1.125);

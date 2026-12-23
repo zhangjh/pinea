@@ -157,7 +157,16 @@ pub fn root_reason(core: &Core, id: &str, rt: &Runtime, active: Option<&str>, wl
     if active == Some(id) {
         return Some("当前标签".into());
     }
-    if let Some(n) = get_node(&core.db, id) {
+    if rt.incognito {
+        // Windows only: the keeper webview holds the InPrivate profile for
+        // the session; cold-storing it would clear the login state.
+        if cfg!(target_os = "windows") && core.incognito_keeper_id().as_deref() == Some(id) {
+            return Some("无痕会话保活".into());
+        }
+        if whitelist_match(&rt.current_url, wl) {
+            return Some("白名单站点".into());
+        }
+    } else if let Some(n) = get_node(&core.db, id) {
         if n.pinned {
             return Some("固定标签".into());
         }
@@ -195,18 +204,36 @@ pub fn build_budget(core: &Core) -> BudgetView {
         } else {
             live += 1;
         }
-        let node = get_node(&core.db, id);
-        let title = node
-            .as_ref()
-            .map(|n| {
-                if n.title.is_empty() {
-                    domain_of(&n.url)
-                } else {
-                    n.title.clone()
-                }
-            })
-            .unwrap_or_default();
-        let url = node.as_ref().map(|n| n.url.clone()).unwrap_or_default();
+        let node = if rt.incognito { None } else { get_node(&core.db, id) };
+        // From a normal workspace the budget panel accounts for incognito
+        // tabs by count/state only: no title, no domain.
+        let mask_incognito = rt.incognito && !core.in_incognito();
+        let title = if mask_incognito {
+            "无痕标签".to_string()
+        } else if rt.incognito {
+            if rt.title.is_empty() {
+                domain_of(&rt.current_url)
+            } else {
+                rt.title.clone()
+            }
+        } else {
+            node.as_ref()
+                .map(|n| {
+                    if n.title.is_empty() {
+                        domain_of(&n.url)
+                    } else {
+                        n.title.clone()
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let url = if mask_incognito {
+            String::new()
+        } else if rt.incognito {
+            rt.current_url.clone()
+        } else {
+            node.as_ref().map(|n| n.url.clone()).unwrap_or_default()
+        };
         let idle_secs = rt
             .hidden_since
             .map(|t| ((now - t) / 1000).max(0))
@@ -221,15 +248,22 @@ pub fn build_budget(core: &Core) -> BudgetView {
             root: reason.is_some(),
             root_reason: reason,
             is_active: active.as_deref() == Some(id.as_str()),
+            incognito: rt.incognito,
         });
     }
     // active first, then most recently used
     loaded_tabs.sort_by(|a, b| b.is_active.cmp(&a.is_active));
 
-    let cold: usize = core
+    let cold_db: usize = core
         .db
         .query_row("SELECT COUNT(*) FROM nodes WHERE state = 'cold'", [], |r| r.get(0))
         .unwrap_or(0);
+    let cold = cold_db
+        + core
+            .tabs
+            .values()
+            .filter(|rt| rt.incognito && rt.state == "cold")
+            .count();
     let archived: usize = core
         .db
         .query_row("SELECT COUNT(*) FROM nodes WHERE state = 'archived'", [], |r| r.get(0))
@@ -409,9 +443,12 @@ fn gc_tick(app: &AppHandle) {
                 if let Some(rt) = core.tabs.get_mut(id) {
                     rt.state = "warm".into();
                 }
-                let _ = core
-                    .db
-                    .execute("UPDATE nodes SET state = 'warm' WHERE id = ?1", rusqlite::params![id]);
+                if !core.is_incognito_tab(id) {
+                    let _ = core.db.execute(
+                        "UPDATE nodes SET state = 'warm' WHERE id = ?1",
+                        rusqlite::params![id],
+                    );
+                }
                 warmed_now = true;
                 changed = true;
             }
@@ -468,7 +505,9 @@ fn gc_tick(app: &AppHandle) {
             }
         }
         for ws in cleared_ws {
-            let _ = set_setting(&core.db, "last_active", &format!("{}|", ws));
+            if ws != crate::browser::INCOGNITO_WS {
+                let _ = set_setting(&core.db, "last_active", &format!("{}|", ws));
+            }
         }
 
         // auto-archive cold nodes older than 7 days
@@ -647,5 +686,35 @@ mod tests {
         assert_eq!(b.loaded_tabs[1].state, "warm");
         assert!(!b.loaded_tabs[1].is_active);
         assert!(b.loaded_tabs[1].root_reason.is_none());
+    }
+
+    #[test]
+    fn build_budget_masks_incognito_tabs_from_normal_workspace() {
+        let (mut core, _ws) = seeded_core();
+        core.ensure_incognito();
+        let mut rt = Runtime::incognito("https://secret.example/private", None, 1_000);
+        rt.title = "Secret Title".into();
+        rt.state = "warm".into();
+        rt.label = Some("wp".into());
+        rt.accessed_at = 2_000;
+        core.tabs.insert("p_one".into(), rt);
+        core.mem_budget_mb = 3072.0;
+
+        // Normal workspace: accounted by state only, no title/domain.
+        let b = build_budget(&core);
+        let row = b.loaded_tabs.iter().find(|t| t.id == "p_one").unwrap();
+        assert!(row.incognito);
+        assert_eq!(row.title, "无痕标签");
+        assert_eq!(row.domain, "");
+
+        // Inside incognito the same row is fully visible.
+        core.workspace = crate::browser::INCOGNITO_WS.to_string();
+        let b = build_budget(&core);
+        let row = b.loaded_tabs.iter().find(|t| t.id == "p_one").unwrap();
+        assert_eq!(row.title, "Secret Title");
+        assert_eq!(row.domain, "secret.example");
+        if cfg!(target_os = "windows") {
+            assert_eq!(row.root_reason.as_deref(), Some("无痕会话保活"));
+        }
     }
 }
