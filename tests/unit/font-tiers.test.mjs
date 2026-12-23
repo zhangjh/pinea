@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 // app.js FONT_TIERS and Rust db::font_px_of / normalize_font_size must stay in
 // sync: the UI highlights a tier while Rust applies the matching shell/page zoom.
 const here = path.dirname(fileURLToPath(import.meta.url));
-const appJs = fs.readFileSync(path.resolve(here, '../../ui/app.js'), 'utf8');
-const dbRs = fs.readFileSync(path.resolve(here, '../../src-tauri/src/db.rs'), 'utf8');
+const appJs = fs.readFileSync(path.resolve(here, '../../src/ui/app.js'), 'utf8');
+const dbRs = fs.readFileSync(path.resolve(here, '../../src/rust/db.rs'), 'utf8');
 
 function parseUiTiers() {
   const m = appJs.match(/const FONT_TIERS = \[([\s\S]*?)\];/);

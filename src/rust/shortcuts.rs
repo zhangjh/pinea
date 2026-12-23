@@ -5,12 +5,12 @@
 //! zoom and fullscreen work wherever focus is.
 
 #[cfg(target_os = "macos")]
-pub fn install(app: &tauri::AppHandle) {
+pub fn install(shell: &crate::shell::Shell) {
     use block2::RcBlock;
     use objc2_app_kit::{NSEvent, NSEventMask};
     use std::ptr::NonNull;
 
-    let handle = app.clone();
+    let handle = shell.clone();
     let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         let ev = unsafe { event.as_ref() };
         if handle_key(&handle, ev) {
@@ -31,7 +31,7 @@ pub fn install(app: &tauri::AppHandle) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn install(_app: &tauri::AppHandle) {}
+pub fn install(_shell: &crate::shell::Shell) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -122,7 +122,7 @@ fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) 
 }
 
 #[cfg(target_os = "macos")]
-fn handle_key(app: &tauri::AppHandle, ev: &objc2_app_kit::NSEvent) -> bool {
+fn handle_key(shell: &crate::shell::Shell, ev: &objc2_app_kit::NSEvent) -> bool {
     use objc2_app_kit::NSEventModifierFlags as MF;
 
     let flags = ev.modifierFlags();
@@ -139,35 +139,33 @@ fn handle_key(app: &tauri::AppHandle, ev: &objc2_app_kit::NSEvent) -> bool {
     let Some(sc) = map_key(code, cmd, ctrl, alt, shift, &key) else {
         return false;
     };
+    // The NSEvent monitor runs on the main thread; menu actions may create or
+    // close webviews (which requires run_on_main_sync from a worker), so hand
+    // them to the blocking pool instead of running them inline.
     match sc {
-        Shortcut::Fullscreen => toggle_fullscreen(app),
-        Shortcut::CycleTab(dir) => crate::cycle_tab(app, dir),
-        Shortcut::TabIndex(idx) => crate::activate_tab_index(app, idx),
+        Shortcut::Fullscreen => crate::shell::window::toggle_fullscreen(shell),
+        Shortcut::CycleTab(dir) => {
+            let s = shell.clone();
+            crate::shell::runtime::spawn_blocking(move || crate::cycle_tab(&s, dir));
+        }
+        Shortcut::TabIndex(idx) => {
+            let s = shell.clone();
+            crate::shell::runtime::spawn_blocking(move || crate::activate_tab_index(&s, idx));
+        }
         Shortcut::CloseTab => {
             if !ev.isARepeat() {
-                crate::handle_menu(app, "close_tab");
+                let s = shell.clone();
+                crate::shell::runtime::spawn_blocking(move || crate::handle_menu(&s, "close_tab"));
             }
         }
-        Shortcut::Menu(id) => crate::handle_menu(app, id),
+        Shortcut::Menu(id) => {
+            let s = shell.clone();
+            crate::shell::runtime::spawn_blocking(move || crate::handle_menu(&s, id));
+        }
     }
     true
 }
 
-pub fn toggle_fullscreen(app: &tauri::AppHandle) {
-    use tauri::Manager;
-    if let Some(w) = app.get_window("main") {
-        let cur = w.is_fullscreen().unwrap_or(false);
-        let _ = w.set_fullscreen(!cur);
-        let a = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            let a2 = a.clone();
-            let _ = a.run_on_main_thread(move || {
-                crate::browser::apply_layout(&a2);
-            });
-        });
-    }
-}
 
 #[cfg(test)]
 mod tests {

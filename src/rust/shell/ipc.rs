@@ -1,0 +1,259 @@
+//! Shell <-> Rust channel for the embedded UI webview.
+//!
+//! Only the shell webview calls `with_ipc_handler`; wry then injects
+//! `window.ipc.postMessage`. This file provides the `window.__PINEA__` facade
+//! (init script) and converts IPC messages into blocking worker commands.
+//! Tab webviews never get any of this.
+
+use super::{runtime, Shell};
+use crate::browser::{self, OpenOpts, SettingsPatch};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+/// Injected into the shell webview only. Exposes `invoke(cmd, args)`
+/// returning a Promise and `listen(name, cb)` where `cb` receives
+/// `{ payload }`.
+pub const INIT_SCRIPT: &str = r#"
+(() => {
+  'use strict';
+  if (window.__PINEA__) return;
+  const pending = new Map();
+  const listeners = new Map();
+  let seq = 0;
+  const post = (msg) => {
+    try { window.ipc.postMessage(JSON.stringify(msg)); } catch (e) {}
+  };
+  window.__PINEA__ = {
+    invoke(cmd, args) {
+      return new Promise((resolve, reject) => {
+        const id = ++seq;
+        pending.set(id, { resolve, reject });
+        post({ id, cmd, args: args === undefined ? null : args });
+      });
+    },
+    listen(name, cb) {
+      let arr = listeners.get(name);
+      if (!arr) { arr = []; listeners.set(name, arr); }
+      arr.push(cb);
+      return Promise.resolve(() => {
+        const i = arr.indexOf(cb);
+        if (i >= 0) arr.splice(i, 1);
+      });
+    },
+    _resolve(id, ok, val) {
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      if (ok) p.resolve(val); else p.reject(val);
+    },
+    _reject(id, err) {
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      p.reject(err);
+    },
+    _emit(name, payload) {
+      const arr = listeners.get(name);
+      if (!arr) return;
+      for (const cb of arr.slice()) {
+        try { cb({ payload }); } catch (e) {}
+      }
+    },
+  };
+  // Compatibility helpers; some UI code or tests feature-detect them.
+  window.__PINEA__.transformCallback = () => 0;
+  window.__PINEA__.convertFileSrc = (p) => p;
+})();
+"#;
+
+#[derive(serde::Deserialize)]
+struct IpcRequest {
+    id: serde_json::Value,
+    cmd: String,
+    #[serde(default)]
+    args: Value,
+}
+
+/// Called on the UI thread from wry's IPC handler. The message is parsed
+/// synchronously and the command runs on the blocking pool; the result is
+/// pushed back into the shell webview through `__PINEA__._resolve`.
+pub fn on_message(shell: &Shell, body: &str) {
+    let req: IpcRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let shell = shell.clone();
+    let id = req.id;
+    let cmd = req.cmd;
+    let args = req.args;
+    runtime::spawn_blocking(move || {
+        let result = dispatch(&shell, &cmd, &args);
+        let id_js = serde_json::to_string(&id).unwrap_or_else(|_| "0".into());
+        let js = match result {
+            Ok(val) => format!(
+                "window.__PINEA__&&window.__PINEA__._resolve({id_js},true,{val})"
+            ),
+            Err(err) => format!(
+                "window.__PINEA__&&window.__PINEA__._resolve({id_js},false,{})",
+                serde_json::to_string(&err).unwrap_or_else(|_| "\"\"".into())
+            ),
+        };
+        shell.eval("main", &js);
+    });
+}
+
+fn arg<T: DeserializeOwned>(a: &Value, key: &str) -> Result<T, String> {
+    match a.get(key) {
+        None | Some(Value::Null) => Err(format!("missing argument `{key}`")),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("invalid argument `{key}`: {e}")),
+    }
+}
+
+fn arg_any<T: DeserializeOwned>(a: &Value, keys: &[&str]) -> Result<T, String> {
+    for k in keys {
+        if let Some(v) = a.get(*k) {
+            if !v.is_null() {
+                return serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid argument `{k}`: {e}"));
+            }
+        }
+    }
+    Err(format!("missing argument `{}`", keys[0]))
+}
+
+fn opt_arg<T: DeserializeOwned>(a: &Value, keys: &[&str]) -> Result<Option<T>, String> {
+    for k in keys {
+        if let Some(v) = a.get(*k) {
+            if v.is_null() {
+                return Ok(None);
+            }
+            return serde_json::from_value(v.clone())
+                .map(Some)
+                .map_err(|e| format!("invalid argument `{k}`: {e}"));
+        }
+    }
+    Ok(None)
+}
+
+fn json<T: Serialize>(v: T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// Command table: the 50 command names and argument shapes used by `ui/app.js`
+/// (the original 49 plus `report_ua_hints`, a shell-only state report).
+pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
+    let a = if a.is_null() { &Value::Null } else { a };
+    match cmd {
+        "get_snapshot" => json(browser::get_snapshot(shell)),
+        "open_url" => {
+            let url: String = arg(a, "url")?;
+            let opts: Option<OpenOpts> = opt_arg(a, &["opts"])?;
+            json(browser::open_url(shell, url, opts)?)
+        }
+        "navigate" => json(browser::navigate(shell, arg(a, "input")?)?),
+        "new_tab" => json(browser::new_tab(shell)?),
+        "activate_tab" => json(browser::activate_tab(shell, arg(a, "id")?)?),
+        "close_tab" => json(browser::close_tab(shell, arg(a, "id")?)?),
+        "delete_node" => json(browser::delete_node(shell, arg(a, "id")?)?),
+        "cold_tab" => json(browser::cold_tab(shell, arg(a, "id")?)?),
+        "go_back" => json(browser::go_back(shell, arg(a, "id")?)?),
+        "go_forward" => json(browser::go_forward(shell, arg(a, "id")?)?),
+        "reload" => json(browser::reload(shell, arg(a, "id")?)?),
+        "reload_hard" => json(browser::reload_hard(shell, arg(a, "id")?)?),
+        "toggle_devtools" => {
+            browser::toggle_devtools(shell);
+            json(())
+        }
+        "open_console" => {
+            browser::open_console(shell);
+            json(())
+        }
+        "zoom_step" => {
+            let id: String = arg(a, "id")?;
+            let delta: f64 = arg(a, "delta")?;
+            json(browser::zoom_step(shell, id, delta)?)
+        }
+        "zoom_shell" => json(browser::zoom_shell(shell, arg(a, "delta")?)?),
+        "sync_shell_zoom" => json(browser::sync_shell_zoom(shell)?),
+        // Windows: the shell webview reports the runtime's native UA/Client
+        // Hints metadata once on boot (see webview::ua_hints); pure state
+        // report, no return payload. No-op on other platforms.
+        "report_ua_hints" => {
+            super::webview::record_native_ua_hints(a);
+            json(())
+        }
+        "toggle_pin" => json(browser::toggle_pin(shell, arg(a, "id")?)?),
+        "toggle_retained" => json(browser::toggle_retained(shell, arg(a, "id")?)?),
+        "create_group" => json(browser::create_group(shell, arg(a, "name")?)?),
+        "rename_group" => json(browser::rename_group(shell, arg(a, "id")?, arg(a, "name")?)?),
+        "delete_group" => json(browser::delete_group(shell, arg(a, "id")?)?),
+        "toggle_group" => json(browser::toggle_group(shell, arg(a, "id")?)?),
+        "archive_group" => json(browser::archive_group(shell, arg(a, "id")?)?),
+        "cold_group" => json(browser::cold_group(shell, arg(a, "id")?)?),
+        "move_tab" => {
+            let id: String = arg(a, "id")?;
+            let group_id: String = arg_any(a, &["groupId", "group_id"])?;
+            let parent_id: Option<String> = opt_arg(a, &["parentId", "parent_id"])?;
+            json(browser::move_tab(shell, id, group_id, parent_id)?)
+        }
+        "restore_archived" => json(browser::restore_archived(shell, arg(a, "id")?)?),
+        "open_archived" => json(browser::open_archived(shell, arg(a, "id")?)?),
+        "create_workspace" => json(browser::create_workspace(shell, arg(a, "name")?)?),
+        "open_incognito" => {
+            let url: Option<String> = opt_arg(a, &["url"])?;
+            json(browser::open_incognito(shell, url)?)
+        }
+        "close_incognito" => json(browser::close_incognito(shell)?),
+        "switch_workspace" => json(browser::switch_workspace(shell, arg(a, "id")?)?),
+        "rename_workspace" => {
+            json(browser::rename_workspace(shell, arg(a, "id")?, arg(a, "name")?)?)
+        }
+        "delete_workspace" => json(browser::delete_workspace(shell, arg(a, "id")?)?),
+        "update_settings" => {
+            let patch: SettingsPatch = arg(a, "patch")?;
+            json(browser::update_settings(shell, patch)?)
+        }
+        "add_whitelist" => json(browser::add_whitelist(shell, arg(a, "domain")?)?),
+        "remove_whitelist" => json(browser::remove_whitelist(shell, arg(a, "domain")?)?),
+        "set_sidebar" => json(browser::set_sidebar(shell, arg(a, "collapsed")?)?),
+        "set_overlay" => {
+            browser::set_overlay(shell, arg(a, "open")?);
+            json(())
+        },
+        "search" => json(browser::search(shell, arg(a, "query")?)),
+        "history_list" => {
+            let query: Option<String> = opt_arg(a, &["query"])?;
+            let offset: Option<i64> = opt_arg(a, &["offset"])?;
+            let limit: Option<i64> = opt_arg(a, &["limit"])?;
+            json(browser::history_list(shell, query, offset, limit)?)
+        }
+        "history_delete" => json(browser::history_delete(shell, arg(a, "ids")?)?),
+        "history_clear" => json(browser::history_clear(shell)?),
+        "restore_closed" => json(browser::restore_closed(shell, arg(a, "id")?)?),
+        "find_in_page" => {
+            let id: String = arg(a, "id")?;
+            let query: String = arg(a, "query")?;
+            let forward: bool = arg(a, "forward")?;
+            json(browser::find_in_page(shell, id, query, forward)?)
+        }
+        "clear_find" => json(browser::clear_find(shell, arg(a, "id")?)?),
+        "answer_permission" => {
+            let token: String = arg(a, "token")?;
+            let allow: bool = arg(a, "allow")?;
+            json(crate::perm::answer_permission(shell, token, allow)?)
+        }
+        "menu_action" => {
+            let id: String = arg(a, "id")?;
+            crate::handle_menu(shell, &id);
+            json(())
+        }
+        "window_ctl" => {
+            let action: String = arg(a, "action")?;
+            super::window::window_ctl(shell, &action);
+            json(())
+        }
+        other => Err(format!("unknown command: {other}")),
+    }
+}

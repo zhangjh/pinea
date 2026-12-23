@@ -1,10 +1,10 @@
-use crate::browser::{emit_state, make_cold, AppState, Core, Runtime};
+use crate::browser::{emit_state, make_cold, Core, Runtime};
 use crate::db::*;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-use tauri::{AppHandle, Emitter, Manager};
+use crate::shell::Shell;
 
 const ENGINE_NAMES: [&str; 5] = [
     "WebContent",
@@ -84,7 +84,7 @@ pub fn memory_stats() -> MemStats {
     }
     // 2) baseline diff for XPC / detached engine processes (macOS only):
     //    XPC services are reparented to launchd. On Windows/Linux every engine
-    //    process is a descendant of the app, and a name-based diff would also
+    //    process is a descendant of the shell, and a name-based diff would also
     //    sweep in other apps' WebView2/WebKit processes started after Pinea.
     #[cfg(target_os = "macos")]
     {
@@ -302,18 +302,12 @@ pub fn build_budget(core: &Core) -> BudgetView {
     }
 }
 
-fn eval_probe(app: &AppHandle, label: &str) -> Option<serde_json::Value> {
-    let window = app.get_window("main")?;
-    let wv = window.get_webview(label)?;
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    wv.eval_with_callback(
+fn eval_probe(shell: &Shell, label: &str) -> Option<serde_json::Value> {
+    let raw = shell.eval_sync(
+        label,
         "window.__qz && window.__qz.probe ? window.__qz.probe() : ''",
-        move |v| {
-            let _ = tx.send(v);
-        },
-    )
-    .ok()?;
-    let raw = rx.recv_timeout(Duration::from_millis(350)).ok()?;
+        Duration::from_millis(350),
+    )?;
     let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
     if let serde_json::Value::String(inner) = v {
         serde_json::from_str(&inner).ok()
@@ -322,17 +316,17 @@ fn eval_probe(app: &AppHandle, label: &str) -> Option<serde_json::Value> {
     }
 }
 
-pub fn spawn_gc(app: AppHandle) {
+pub fn spawn_gc(shell: Shell) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(4));
-        gc_tick(&app);
+        gc_tick(&shell);
     });
 }
 
-fn gc_tick(app: &AppHandle) {
+fn gc_tick(shell: &Shell) {
     // 0) history retention sweep (throttled; keeps the table bounded)
     let prune_days = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let now = now_ms();
         if now - core.last_history_prune > 6 * 3600 * 1000 {
@@ -343,7 +337,7 @@ fn gc_tick(app: &AppHandle) {
         }
     };
     if let Some(days) = prune_days {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         prune_history(&core.db, days);
     }
@@ -353,7 +347,7 @@ fn gc_tick(app: &AppHandle) {
 
     // 2) probe hidden tabs for media / dirty input / scroll position
     let probes: Vec<(String, String, i64)> = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         core.mem = mem;
         if core.mem_budget_mb <= 0.0 {
@@ -378,8 +372,8 @@ fn gc_tick(app: &AppHandle) {
             .collect()
     };
     for (id, label, hidden_since) in probes {
-        if let Some(v) = eval_probe(app, &label) {
-            let st = app.state::<AppState>();
+        if let Some(v) = eval_probe(shell, &label) {
+            let st = shell.state();
             let mut core = st.0.lock().unwrap();
             if let Some(rt) = core.tabs.get_mut(&id) {
                 // ignore if tab was re-activated while probing
@@ -398,7 +392,7 @@ fn gc_tick(app: &AppHandle) {
     let mut to_cold: Vec<String> = Vec::new();
     let mut changed = false;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let settings = load_settings(&core.db);
         let now = now_ms();
@@ -536,19 +530,19 @@ fn gc_tick(app: &AppHandle) {
 
     if !to_cold.is_empty() {
         for id in &to_cold {
-            make_cold(app, id);
+            make_cold(shell, id);
         }
     } else if changed {
-        emit_state(app);
+        emit_state(shell);
     }
 
     // 4) push budget snapshot
     let budget = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         build_budget(&core)
     };
-    let _ = app.emit("budget", budget);
+    shell.emit("budget", budget);
 }
 
 #[cfg(test)]

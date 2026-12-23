@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const src = fs.readFileSync(path.resolve(here, '../../ui/shortcuts.js'), 'utf8');
+const src = fs.readFileSync(path.resolve(here, '../../src/ui/shortcuts.js'), 'utf8');
 const sandbox = { window: {} };
 vm.runInNewContext(src, sandbox);
 const actionFor = sandbox.window.__qzShortcutAction;

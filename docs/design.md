@@ -2,6 +2,12 @@
 
 > 版本：v4（2026-12-18，第三轮审阅修订：第一期排期矛盾、MCP Origin 规则、
 > 代理作用域更正、事件边界验证项；核对 tauri 2.13.1 / wry 0.58.2 源码）
+> v4.1（2026-12-23：桌面壳由 Tauri 2 迁移为 tao 0.38 + wry 0.58 + muda 0.22
+> 自建薄壳，见 §3 与 docs/migration-wry.md）
+> v4.2（2026-12-23：第三方 Cookie 恢复引擎默认跟踪防护；带尺寸 OAuth/SSO
+> 弹窗改由松针自建 webview，见 §6）
+> v4.3（2026-12-23：带尺寸弹窗与标签共用同一套指纹处理（Windows Client
+> Hints 去 WebView2 品牌、macOS 桌面 Safari UA），关闭走 `pinea-bridge://popup-close`）
 > 口号：收放有度，针针有数。
 > 本文档记录已拍板的决策；标注「起始建议」的参数待原型实测后调校。
 
@@ -24,7 +30,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 
 | 事项 | 决策 |
 |---|---|
-| 引擎 | Tauri 2 + 系统 WebView（Win WebView2 / Mac WKWebView） |
+| 引擎 | tao 0.38 + wry 0.58 + muda 0.22 自建薄壳 + 系统 WebView（Win WebView2 / Mac WKWebView） |
 | 平台 | 目标 Windows + macOS 同一套方案；实施先单平台跑通再扩（见第 12 节） |
 | Chrome 扩展兼容 | 放弃；不得不用的功能内置实现 |
 | 标签管理 | 垂直侧栏 + 两级标签树（工作区 → 标签组 → 标签节点） |
@@ -49,7 +55,32 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 - 引擎安全更新由微软/苹果随系统推送；编解码与 DRM 用系统现成的。
 - 代价（明示）：「一套代码、两个引擎」——Windows 是 Chromium 行为，
   macOS 是 Safari 行为，站点兼容需双平台回归。
-- Tauri 多 WebView API 仍在 `unstable` 特性后，需锁版本并跟进升级。
+- 桌面壳是自建薄壳，不是 Tauri：tao 0.38 负责窗口与事件循环，wry 0.58
+  负责 webview（系统 WebView），muda 0.22 负责原生菜单；不内置 Chromium，
+  不 vendor 任何框架源码。Tauri 方案被否决的原因是它无条件向所有 webview
+  注入运行时（`__TAURI_INTERNALS__` / `isTauri`），且多 webview 仍在
+  `unstable` 特性后。
+- 线程模型：tao `Window` 与 wry `WebView` 只在主线程创建、操作和 drop；
+  worker 线程通过 `Shell` 句柄把闭包投递回事件循环，阻塞型 DB 逻辑不进
+  主线程。
+- 引擎层零注入（硬约束）：只有外壳 webview（`pinea://` 资产 +
+  `window.__PINEA__` IPC，保持 `invoke` 与 `listen` 回调的 `{ payload }`
+  形状）挂 IPC handler；远程标签 webview 不挂 IPC，页面没有
+  `window.ipc`、`__TAURI__`、`__TAURI_INTERNALS__`、`isTauri`、
+  `__PINEA__`，仅注入松针自有功能脚本（PROBE / PERM / BRIDGE / KEYS，
+  以及普通 window.open 标签的 `window.close` shim）。带尺寸的 OAuth/SSO
+  弹窗是松针自建的独立窗口 + 弹窗 webview（见 §6 弹窗），不挂 IPC，
+  不进入标签列表。页面必须按普通 Web 应用渲染。
+- 数据目录保持不变：应用数据 `%APPDATA%\cn.zhangjh.pinea`（pinea.db）、
+  WebView2 profile `%LOCALAPPDATA%\cn.zhangjh.pinea\EBWebView`；macOS
+  `~/Library/Application Support/cn.zhangjh.pinea`，升级不丢历史、会话与
+  标签登录态。
+- 平台差异：快捷键 Windows 用 `browserAcceleratorKeys=false` + 页面
+  KEYS_JS 桥接（经 `pinea-bridge://key` 转发），macOS 用原生 NSEvent
+  监听；缩放 Windows 走 WebView2 `SetZoomFactor`，macOS 走 WKWebView
+  `pageZoom`（macOS 11+）。
+- 打包链路待重建：`cargo build` 只产出裸可执行文件，安装包 / 签名 /
+  公证流水线尚未迁移。
 - macOS WKWebView 温存冻结能力弱、冷存后残留 WebContent 进程
   无法主动杀（前期引用数字约 17% / 39MB，无测量条件记录，
   不作为决策依据；以原型 V2 按第 18 节口径复现后为准）。
@@ -177,15 +208,14 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 
 已拍板的具体策略：
 
-- **身份隔离**：工作区默认共享登录态，可对单个工作区开启隔离
-  （独立 Cookie/存储）。用 `WebviewBuilder::profile_identifier`
-  （Tauri 2.13.1 起，已核对源码）：macOS 14+ 用独立
-  `WKWebsiteDataStore`；Windows 用同名 WebView2 profile，
-  同一 data directory 内仍共用一个浏览器进程。注意旧的
-  `data_store_identifier` 自 2.13.0 起 deprecated 且 Windows 不支持；
-  `tauri` 依赖须按精确版本锁定，不用 `"2"` 这类范围写法。
+- **身份隔离**（规划项，当前薄壳未实现）：工作区默认共享登录态，可对
+  单个工作区开启隔离（独立 Cookie/存储）。落到 wry 上是 macOS 14+ 每个
+  隔离工作区一个独立 `WKWebsiteDataStore`，Windows 用 WebView2
+  `CoreWebView2ControllerOptions.ProfileName`（同一 data directory 内
+  共享一个浏览器进程）。`Cargo.toml` 依赖按精确版本约束，不用宽松范围。
 - **权限默认**：通知默认拒绝；摄像头/麦克风/定位默认询问；
-  第三方 Cookie 拦截。实现（M1，macOS 实机验证）：
+  第三方 Cookie 按各平台引擎默认的跟踪防护处理（不全局拦截，见下）。
+  实现（M1，macOS 实机验证）：
   - 通知由初始化脚本重写 `window.Notification`：`permission` 恒为
     `denied`，`requestPermission()` 返回 `denied`，构造抛
     `TypeError`；其他未知权限种类在原生回调一律拒绝。
@@ -212,22 +242,65 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   - macOS 无 WebKit 定位权限 API：外壳放行后经
     `pinea-bridge://geo` 调 CoreLocation 取坐标回填页面；系统未
     授权/拒绝、不可用、超时分别映射为 geolocation code 1/2/3。
-  - 第三方 Cookie：
-    - macOS：WKWebView 默认 ITP 即拦截全部第三方 Cookie（实测第三方
-      iframe 的 `document.cookie` 为空、同源带凭据 fetch 不带 Cookie；
-      一阶 Cookie 正常），不调用创建后会抛异常的私有
-      `_setShouldRelaxThirdPartyCookieBlocking:`。
-    - Windows：WebView2 的跟踪防护只过滤已知跟踪器，不拦全部第三方
-      Cookie；主窗口与子 webview 统一追加 Chromium 参数
-      `--test-third-party-cookie-phaseout`（同时保留 wry 默认的
-      `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`）。
-      2026-12-21 实机验证：跨站 iframe 内 `document.cookie` 为空、一阶
-      Cookie 正常；若未来 Chromium 移除该测试开关会静默退化，不阻塞浏览。
+  - 第三方 Cookie（2026-12-23 修订：不再全局拦截）：
+    - 结论：Windows 与 macOS 都保持各自引擎默认的跟踪防护，不额外
+      全局封禁第三方 Cookie。与 Chrome/Edge 默认（允许第三方 Cookie +
+      跟踪防护）一致，避免把功能性第三方 Cookie（登录/校验 iframe）一起
+      拦死。
+    - 历史：Windows 曾在主窗口与子 webview 统一追加 Chromium 测试参数
+      `--test-third-party-cookie-phaseout`，把全部第三方 Cookie 拦掉
+      （2026-12-21 实测跨站 iframe 内 `document.cookie` 为空、一阶
+      Cookie 正常）。2026-12-23 实测该参数导致 x.com 登录失败，控制台报
+      `Third-party cookie blocked in Microsoft Edge due to Microsoft Edge
+      flags or browser settings`；已移除该参数，回到 wry 默认参数
+      （即仅保留 `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`）。
+      2026-12-23 复测：跨站 iframe 内 `document.cookie` 可写可读
+      （`tp=1`），一阶 Cookie 正常。
+    - Windows 保留 WebView2 默认跟踪防护（`EnableTrackingPrevention`
+      默认开启，级别 BALANCED：拦截已知跟踪器，放行功能性第三方
+      Cookie）。不要再用 `--test-third-party-cookie-phaseout` 这类
+      全量封禁的测试开关。
+    - macOS：WKWebView 默认 ITP（实测第三方 iframe 的 `document.cookie`
+      为空、同源带凭据 fetch 不带 Cookie；一阶 Cookie 正常），不调用
+      创建后会抛异常的私有 `_setShouldRelaxThirdPartyCookieBlocking:`。
+      x.com 登录在 macOS 上是否受 ITP 影响**未做真机验证**，若复现
+      同样问题再单独评估按站点放开。
+  - User-Agent（2026-12-23 修订）：
+    - Windows 标签 webview 不覆盖 UA，使用 WebView2 原生 UA（桌面 Edge
+      形态，版本号随运行时）。原因：Chromium 的 Client Hints
+      （`Sec-CH-UA`、`navigator.userAgentData`）由运行时生成，不受
+      `with_user_agent` 影响；若只伪造 UA 字符串，会得到「UA 说旧版
+      Chrome/131，Client Hints 说运行时版本 159」的自相矛盾指纹，
+      风控/反自动化系统（2026-12-23 实测 x.com 新登录流程）会判定为
+      伪装并拒绝登录。保持原生 UA 可让 UA 与 Client Hints 版本一致。
+    - Windows 同时经 CDP `Emulation.setUserAgentOverride` 去掉 WebView2
+      在 Client Hints 里额外附加的 `"Microsoft Edge WebView2"` 品牌（普通
+      Edge 不发送该 token；它把请求标记为嵌入式 WebView，是反自动化评分
+      与 Google 嵌入式 WebView OAuth 拦截的识别点）。流程：外壳 webview
+      （`http://pinea.localhost`，安全上下文）启动时用
+      `navigator.userAgentData.getHighEntropyValues` 读取运行时原生 UA /
+      Client Hints 元数据，经 IPC `report_ua_hints` 报给 Rust
+      （`webview::ua_hints`）；标签 webview 先以空白文档创建，再用该元数据
+      覆盖并仅剔除 `Microsoft Edge WebView2` 品牌，CDP 回调确认生效后才
+      Navigate 首个 URL——主文档请求即为干净指纹。除该 brand token 外，
+      UA 字符串、版本号、platform / platformVersion / architecture /
+      bitness / model / wow64 全部取引擎运行时原值，不自造常量、不随运行时
+      升级过期；属原生引擎改写（请求头与 `navigator.userAgentData` 由浏览器
+      计算），不向页面注入脚本。未收到报告或 CDP 调用失败时回退原生 hints。
+      带尺寸的 `window.open`（OAuth/SSO 弹窗）同样适用：弹窗由松针自建
+      webview（`NewWindowResponse::Create`，见 §6 弹窗），在交还 WebView2
+      之前同步等待覆盖完成，弹窗首个请求（OAuth URL 本身）即不带 WebView2
+      品牌；成功上报前或覆盖超时则降级为引擎原生 hints（不阻塞弹窗）。
+    - macOS（WKWebView，无 Client Hints）与 Linux 仍覆盖为桌面
+      Safari / Chrome UA，避免站点按裸 WebKit 内核降级或强跳 HTTP。
+      macOS 弹窗同样由松针自建（`Create`，共享 opener 的 configuration），
+      并设置同一桌面 Safari UA；Linux 无 Client Hints，弹窗保留引擎原生
+      `Allow`。
   - 标签 URL、历史与授权清除只在主框架提交
     （`on_page_load` Started 的 `payload.url()`）更新：
     WKWebView 的导航策略回调会被 iframe 触发，写在
     `on_navigation` 会把 iframe URL 写进标签并误清授权。
-  - 系统依赖：`app/src-tauri/Info.plist` 声明摄像头/麦克风/定位
+  - 系统依赖：`src/Info.plist` 声明摄像头/麦克风/定位
     三项 UsageDescription（打包后的应用包需带同一份）。
   - Windows：定位在用户同意后直接调用 WebView2 原生
     `navigator.geolocation`（依赖系统定位服务；权限仍由外壳按 origin
@@ -241,11 +314,36 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   - 轻提示（仅下载面板标记）：启用宏的 Office 文档（docm/xlsm/pptm）、
     明文 HTTP 下载。
   - 判定只依据文件名与 URL，不检查文件内容。
+- **弹窗**：带尺寸的 `window.open(url, name, "width=...,height=...")`
+  （Google Identity Services、Apple/Microsoft 登录、支付确认等）由松针
+  自建弹窗：独立 tao 窗口 + 该窗口内的弹窗 webview，通过 wry
+  `NewWindowResponse::Create` 把 webview 交还引擎——引擎仍把它绑定为
+  opener 的子 webview，`window.opener`、`postMessage` 与 COOP 语义与原生
+  弹窗一致（若并进普通标签，opener 关系丢失，GSI 报
+  `Failed to open popup window ... Maybe blocked by the browser?`、回调页
+  白屏）。之所以自建：只有自己持有的 webview 才能套用与标签相同的指纹
+  设置（Windows 在交还前同步完成 CDP Client Hints 覆盖，去掉 WebView2
+  品牌；macOS 设桌面 Safari UA）。弹窗窗口按 features 尺寸/位置创建
+  （缺省居中 520×640），随页面标题更新标题栏，不进入标签列表、不持久化。
+  关闭路径：页面 `window.close()` 经注入的弹窗 close shim 走
+  `pinea-bridge://popup-close`（每弹窗独立 token 校验）→ 主线程先 drop
+  webview 再 drop 窗口；用户关窗走 tao `WindowEvent::CloseRequested`
+  （按 `WindowId` 区分主窗口与弹窗，只关弹窗不退出应用）；主窗口退出时
+  统一关闭全部弹窗。弹窗内无尺寸的 `window.open` / `target=_blank` 仍按
+  新标签打开。Linux 无 Client Hints，保留引擎原生 `Allow`。
+  2026-12-23 Windows 实测：本地夹具带尺寸弹窗首个请求 `sec-ch-ua` 仅
+  Chromium / Not/A)Brand / Microsoft Edge 三个品牌、`navigator.userAgentData`
+  与 UA 版本一致（159）、`window.opener` 存在、双向 `postMessage` 到达、
+  2.5s 后 `window.close()` 自关且主窗口存活；`WM_CLOSE` 关闭常驻弹窗后
+  弹窗 target 消失、主窗口与标签不受影响。macOS 路径与标签共用窗口/webview
+  构造代码，**未做真机验证**（注意：macOS 共享 opener 的
+  `WKUserContentController`，wry 会跳过弹窗自身的初始化脚本，弹窗
+  `window.close()` 自关依赖 WebKit 默认行为，未实测）。
 - **快捷键**：一套 action id 同时供菜单与键盘使用，全部汇入
   `handle_menu`。macOS 走 `shortcuts.rs` 的 NSEvent 本地监听（在
   webview 之前截获）；Windows/Linux 下 WebView2 获得焦点时菜单加速键
   不进消息循环，故主窗口设 `browserAcceleratorKeys=false`，改由共享表
-  `ui/shortcuts.js` 在捕获阶段匹配：外壳 UI 直接执行本地动作，子
+  `src/ui/shortcuts.js` 在捕获阶段匹配：外壳 UI 直接执行本地动作，子
   webview 则经 `pinea-bridge://key` 转发（每个 webview 注入独立的
   token，页面脚本无法伪造），只认 `isTrusted` 的真实按键。
   2026-12-21 Windows 实机验证：F11/Ctrl+Shift+F 全屏、Ctrl+F 查找、
@@ -269,7 +367,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   （注意 wry 在传自定义 `WKWebViewConfiguration` 时会忽略其 incognito
   标志，必须在配置上手动设置 data store；全会话共用一个 store 对象，
   冷存销毁 webview 不丢登录态，关闭会话释放 store 即清 Cookie/存储）；
-  Windows 用 WebView2 `IsInPrivateModeEnabled`（Tauri `incognito(true)`）；
+  Windows 用 WebView2 `IsInPrivateModeEnabled`（wry `with_incognito(true)`）；
   同一默认 profile 的 InPrivate WebView 共享 OTR profile，但最后一个
   controller 关闭后 profile 会释放，因此 Windows 保留一个已加载无痕
   WebView 作为会话保活（GC Root），其余标签可正常冷存。共享、冷存后
@@ -318,12 +416,12 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 | 按站代理规则 | 条件 | 按标签会话分流（profile + proxy_url），见下方实现说明；排在 MVP 末位 |
 | 站点数据策略 | 所有 | 按站决定关标签是否清 Cookie/缓存，配合缓存配额 |
 
-按站代理实现说明：代理能力的作用域是 data store / environment，
-不是单个 webview，也不是单个请求。`WebviewBuilder::proxy_url`
-在 macOS 上写入 `WKWebsiteDataStore` 的 `proxyConfigurations`
-（需 `mac-proxy` feature、macOS 14+），在 Windows 上拼成
-`--proxy-server` 浏览器参数；Tauri 源码明确要求「浏览器参数不同的
-webview 必须使用不同 data directory」。
+按站代理实现说明（规划项，当前薄壳未实现）：代理能力的作用域是
+data store / environment，不是单个 webview，也不是单个请求。wry 的
+`with_proxy_config` 在 macOS 上写入 `WKWebsiteDataStore` 的
+`proxyConfigurations`（需 `mac-proxy` feature、macOS 14+），在
+Windows 上拼成 `--proxy-server` 浏览器参数；WebView2 要求
+「浏览器参数不同的 webview 必须使用不同 data directory」。
 
 结论：按站代理 = 按标签会话分流，**不走本地转发代理**。命中代理
 规则的域名，其标签在独立 profile_identifier 中创建并设置 proxy_url
@@ -549,7 +647,8 @@ SigmaOS、Vivaldi。它们已有垂直标签、分组、工作区与睡眠回收
   需 Apple Developer 账号（年费）。
 - Windows：代码签名证书（年费）或接受 SmartScreen 警告；
   分发渠道（官网下载 / 商店）待定。
-- Tauri updater 签名密钥须离线备份，丢失则老版本无法自动更新。
+- 自动更新方案待定（迁移后不再有内置 updater）；若自建更新器，其签名
+  密钥须离线备份，丢失则老版本无法自动更新。
 - OAuth：`drive.appdata` 为 Google 非敏感 scope（2026-12-18
   核实 Google scope 分类），无需 scope 审核与安全评估；
   应用名/logo 展示需品牌验证；同意屏幕须完成 testing →

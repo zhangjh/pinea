@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 本地发布入口：读取 app/package.json 版本，创建 annotated tag 并推送，触发本仓库的 Release 工作流；
+// 本地发布入口：读取 package.json 版本，创建 annotated tag 并推送，触发本仓库的 Release 工作流；
 // 工作流在本仓库构建安装包，并把 Release 与安装包发布到公开的 pinea-site 仓库。
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -7,10 +7,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readMultiline } from './multiline-input.mjs';
 
-const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const repoRoot = path.resolve(appDir, '..');
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = rootDir;
 
-const { version } = JSON.parse(readFileSync(path.join(appDir, 'package.json'), 'utf8'));
+const { version } = JSON.parse(readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 const tag = `v${version}`;
 const args = process.argv.slice(2);
 const update = args.includes('-u') || args.includes('--update');
@@ -43,7 +43,7 @@ function readReleaseNotes() {
 }
 
 if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
-  fail(`app/package.json 中的版本号不合法：${version}`);
+  fail(`package.json 中的版本号不合法：${version}`);
 }
 
 if (gitOrFail(['rev-parse', '--is-inside-work-tree'], '当前目录不在 git 仓库中') !== 'true') {
@@ -58,8 +58,8 @@ if (dirty) {
   fail(`工作区有未提交的已跟踪文件改动，请先提交后再发布：\n\n${dirty}`);
 }
 
-const sync = spawnSync(process.execPath, [path.join(appDir, 'scripts', 'sync-version.mjs')], {
-  cwd: appDir,
+const sync = spawnSync(process.execPath, [path.join(rootDir, 'scripts', 'sync-version.mjs')], {
+  cwd: rootDir,
   encoding: 'utf8',
 });
 if (sync.stdout?.trim()) console.log(sync.stdout.trim());

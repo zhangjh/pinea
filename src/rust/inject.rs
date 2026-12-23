@@ -316,7 +316,7 @@ pub const PERM_JS: &str = r##"
 "##;
 
 /// Page -> shell bridge. Signals are sent as blocked `pinea-bridge://` iframe navigations,
-/// which do not need Tauri IPC access for remote origins.
+/// which do not need shell IPC access for remote origins.
 pub const BRIDGE_JS: &str = r##"
 (() => {
   if (window.__qzBridge) return;
@@ -360,7 +360,7 @@ pub const BRIDGE_JS: &str = r##"
 /// in the capture phase and forward the action id to Rust over the bridge.
 #[cfg(not(target_os = "macos"))]
 pub const KEYS_JS: &str = concat!(
-    include_str!("../../ui/shortcuts.js"),
+    include_str!("../ui/shortcuts.js"),
     r#"
 (() => {
   if (window.__qzKeys) return;
@@ -379,3 +379,43 @@ pub const KEYS_JS: &str = concat!(
 })();
 "#
 );
+
+/// Popup `window.close()` shim, injected into Pinea-owned popup webviews
+/// (sized `window.open` / OAuth popups). wry binds WebView2's
+/// WindowCloseRequested to `DestroyWindow(container)`, which would leave
+/// the popup window empty instead of closing it, so `window.close()` is
+/// routed to the shell as a bridge navigation that tears down the popup
+/// webview and its window. Same token-in-closure pattern as `CLOSE_SHIM_JS`.
+pub const POPUP_CLOSE_JS: &str = r##"
+(() => {
+  try { if (window.top !== window) return; } catch (e) { return; }
+  if (window.__qzPopupClose) return;
+  window.__qzPopupClose = true;
+  const token = '__PINEA_CLOSE_TOKEN__';
+  window.close = function close() {
+    try {
+      window.location.href = 'pinea-bridge://popup-close?d=' + encodeURIComponent(JSON.stringify({ t: token }));
+    } catch (e) {}
+  };
+})();
+"##;
+
+/// Popup `window.close()` shim, injected only into script-opened tabs
+/// (`window.open` / target=_blank). wry binds WebView2's WindowCloseRequested
+/// to `DestroyWindow(hwnd)`, which would destroy the shell rather than close
+/// the tab, so `window.close` is routed to the shell as a bridge navigation.
+/// The per-webview token lives in this IIFE closure and never shows up in
+/// `window.close.toString()`; frames never get the shim (top-frame only).
+pub const CLOSE_SHIM_JS: &str = r##"
+(() => {
+  try { if (window.top !== window) return; } catch (e) { return; }
+  if (window.__qzClose) return;
+  window.__qzClose = true;
+  const token = '__PINEA_CLOSE_TOKEN__';
+  window.close = function close() {
+    try {
+      window.location.href = 'pinea-bridge://close?d=' + encodeURIComponent(JSON.stringify({ t: token }));
+    } catch (e) {}
+  };
+})();
+"##;
