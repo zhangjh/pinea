@@ -24,6 +24,8 @@ pub struct PendingPerm {
     pub page_req_id: String,
     pub origin: String,
     pub kind: String,
+    /// Incognito decisions live in the session only, never in the DB.
+    pub incognito: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -31,6 +33,8 @@ pub struct PermissionRequestEvent {
     pub token: String,
     pub kind: String,
     pub origin: String,
+    /// True when the choice is remembered for the incognito session only.
+    pub incognito: bool,
 }
 
 pub fn normalize_origin(raw: &str) -> Option<String> {
@@ -157,10 +161,20 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
         return;
     }
     let origin = actual.unwrap();
-    let existing = {
+    let (existing, incognito) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
-        decision(&core.db, &origin, &req.kind)
+        if core.is_incognito_tab(tab_id) {
+            let d = core.incognito.as_ref().and_then(|session| {
+                session
+                    .perm_decisions
+                    .get(&(origin.clone(), req.kind.clone()))
+                    .map(|allow| if *allow { "allow".to_string() } else { "deny".to_string() })
+            });
+            (d, true)
+        } else {
+            (decision(&core.db, &origin, &req.kind), false)
+        }
     };
     match existing.as_deref() {
         Some("allow") => {
@@ -183,6 +197,7 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
                         page_req_id: req.id,
                         origin: origin.clone(),
                         kind: req.kind.clone(),
+                        incognito,
                     },
                 );
             }
@@ -192,6 +207,7 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
                     token,
                     kind: req.kind,
                     origin,
+                    incognito,
                 },
             );
         }
@@ -207,7 +223,15 @@ pub async fn answer_permission(app: AppHandle, token: String, allow: bool) -> Re
         let Some(p) = core.pending_perms.remove(&token) else {
             return Ok(());
         };
-        set_decision(&core.db, &p.origin, &p.kind, allow);
+        if p.incognito {
+            if let Some(session) = core.incognito.as_mut() {
+                session
+                    .perm_decisions
+                    .insert((p.origin.clone(), p.kind.clone()), allow);
+            }
+        } else {
+            set_decision(&core.db, &p.origin, &p.kind, allow);
+        }
         p
     };
     set_grant(&app, &pending.tab_id, &pending.kind, allow);
@@ -254,7 +278,21 @@ pub fn handle_geo_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
         && actual.is_some_and(|origin| {
             let st = app.state::<AppState>();
             let core = st.0.lock().unwrap();
-            decision(&core.db, &origin, "geolocation").as_deref() == Some("allow")
+            if core.is_incognito_tab(tab_id) {
+                core.incognito
+                    .as_ref()
+                    .and_then(|session| {
+                        session
+                            .perm_decisions
+                            .get(&(origin.clone(), "geolocation".to_string()))
+                            .copied()
+                    })
+                    .unwrap_or(false)
+            } else if core.was_closed_incognito_tab(tab_id) {
+                false
+            } else {
+                decision(&core.db, &origin, "geolocation").as_deref() == Some("allow")
+            }
         });
     if !allowed {
         eval_geo(

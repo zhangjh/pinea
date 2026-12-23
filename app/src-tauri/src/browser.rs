@@ -4,7 +4,7 @@ use crate::inject::{BRIDGE_JS, PERM_JS, PROBE_JS};
 use crate::perm::{self, PendingPerm};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -20,6 +20,12 @@ use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUr
 /// child page webviews must use these values multiplied by `Core::ui_zoom`.
 pub const TOPBAR_H: f64 = 48.0;
 pub const SIDEBAR_W: f64 = 288.0;
+
+/// Synthetic workspace id for the incognito session. It never appears in the
+/// `workspaces` table; the session and its tabs live only in `Core` memory.
+pub const INCOGNITO_WS: &str = "__incognito__";
+/// Synthetic group id holding every incognito tab.
+pub const INCOGNITO_GROUP: &str = "__incognito_group__";
 
 /// Base window minimum in logical px (matches tauri.conf.json).
 pub const WINDOW_MIN_W: f64 = 1040.0;
@@ -109,10 +115,7 @@ fn reapply_all_page_zooms(app: &AppHandle) {
             .tabs
             .iter()
             .filter_map(|(id, rt)| {
-                rt.label.clone().map(|label| {
-                    let zoom = get_node(&core.db, id).map(|n| n.zoom).unwrap_or(1.0);
-                    (label, zoom)
-                })
+                rt.label.clone().map(|label| (label, core.tab_zoom(id)))
             })
             .collect();
         (items, scale, app.get_window("main"))
@@ -150,6 +153,15 @@ pub struct Runtime {
     /// Row id of the history entry for the current document, used to backfill
     /// the title and to collapse reloads into the same visit.
     pub last_history_id: Option<i64>,
+    /// Incognito tabs are runtime-only: no `nodes`/`history`/`closed_tabs`
+    /// rows, no persisted zoom/scroll/title. The fields below carry the
+    /// metadata a normal tab reads back from its node row.
+    pub incognito: bool,
+    pub title: String,
+    pub zoom: f64,
+    pub parent_id: Option<String>,
+    pub created_at: i64,
+    pub accessed_at: i64,
 }
 
 /// Sites often sniff for an embedded WebView and serve degraded pages or
@@ -196,6 +208,41 @@ impl Runtime {
             load_started_at: 0,
             key_token: None,
             last_history_id: None,
+            incognito: false,
+            title: n.title.clone(),
+            zoom: n.zoom,
+            parent_id: n.parent_id.clone(),
+            created_at: n.created_at,
+            accessed_at: n.accessed_at,
+        }
+    }
+
+    pub fn incognito(url: &str, parent_id: Option<String>, now: i64) -> Self {
+        Runtime {
+            label: None,
+            restore: 0,
+            state: "cold".into(),
+            hidden_since: None,
+            current_url: url.to_string(),
+            url_seq: vec![url.to_string()],
+            url_idx: 0,
+            loading: false,
+            media: false,
+            dirty: false,
+            scroll_y: 0,
+            downloading: false,
+            suppress_push_until: 0,
+            nav_streak: 0,
+            nav_streak_at: 0,
+            load_started_at: 0,
+            key_token: None,
+            last_history_id: None,
+            incognito: true,
+            title: domain_of(url),
+            zoom: 1.0,
+            parent_id,
+            created_at: now,
+            accessed_at: now,
         }
     }
 }
@@ -206,6 +253,31 @@ pub struct PageCtx {
     pub link: String,
     pub img: String,
     pub has_sel: bool,
+}
+
+/// One incognito session: everything that must die with the workspace.
+/// Downloads keep only an in-memory record (the file itself stays on disk,
+/// matching Chrome); permission decisions are remembered for the session
+/// only and never reach `site_permissions`.
+pub struct IncognitoSession {
+    pub downloads: Vec<DownloadView>,
+    /// Download id -> originating tab id, so a late finish event is matched
+    /// to the session record by origin, not by URL alone.
+    pub download_tabs: HashMap<i64, String>,
+    pub perm_decisions: HashMap<(String, String), bool>,
+    pub next_download_id: i64,
+}
+
+impl IncognitoSession {
+    fn new() -> Self {
+        IncognitoSession {
+            downloads: Vec::new(),
+            download_tabs: HashMap::new(),
+            perm_decisions: HashMap::new(),
+            // Negative ids cannot collide with `downloads` row ids.
+            next_download_id: -1,
+        }
+    }
 }
 
 pub struct Core {
@@ -227,6 +299,18 @@ pub struct Core {
     pub perm_grants: HashMap<String, std::collections::HashSet<String>>,
     /// Last time the history table was pruned, throttles the GC sweep.
     pub last_history_prune: i64,
+    /// The single incognito session, if one is open.
+    pub incognito: Option<IncognitoSession>,
+    /// Last normal workspace, so closing incognito returns where the user was.
+    pub prev_workspace: Option<String>,
+    /// Recently closed incognito tab ids. Webview callbacks (downloads,
+    /// permissions) can arrive after the runtime tab is gone; without this
+    /// tombstone they would fall through to the normal, persisted paths.
+    pub closed_incognito_tabs: VecDeque<String>,
+    /// `(tab_id, url)` for incognito downloads still in flight when their
+    /// tab/session closed, so a late finish event cannot update a normal
+    /// download record or surface a filename toast.
+    pub closed_incognito_downloads: VecDeque<(String, String)>,
 }
 
 pub struct AppState(pub Mutex<Core>);
@@ -276,6 +360,10 @@ impl Core {
             pending_perms: HashMap::new(),
             perm_grants: HashMap::new(),
             last_history_prune: 0,
+            incognito: None,
+            prev_workspace: None,
+            closed_incognito_tabs: VecDeque::new(),
+            closed_incognito_downloads: VecDeque::new(),
         }
     }
 
@@ -285,6 +373,133 @@ impl Core {
 
     pub fn sidebar_collapsed(&self) -> bool {
         self.sidebar_w <= 0.5
+    }
+
+    pub fn is_incognito_tab(&self, id: &str) -> bool {
+        self.tabs.get(id).map(|rt| rt.incognito).unwrap_or(false)
+    }
+
+    pub fn in_incognito(&self) -> bool {
+        self.workspace == INCOGNITO_WS
+    }
+
+    /// Incognito tab ids in creation order (the tree order for the session).
+    pub fn incognito_tab_ids(&self) -> Vec<String> {
+        let mut ids: Vec<(i64, String)> = self
+            .tabs
+            .iter()
+            .filter(|(_, rt)| rt.incognito)
+            .map(|(id, rt)| (rt.created_at, id.clone()))
+            .collect();
+        ids.sort();
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Dedupe lookup scoped to the incognito session only.
+    pub fn find_incognito_by_norm(&self, norm: &str) -> Option<String> {
+        self.tabs
+            .iter()
+            .find(|(_, rt)| rt.incognito && normalize_url(&rt.current_url) == norm)
+            .map(|(id, _)| id.clone())
+    }
+
+    pub fn ensure_incognito(&mut self) {
+        if self.incognito.is_none() {
+            self.incognito = Some(IncognitoSession::new());
+        }
+    }
+
+    pub fn loaded_incognito_ids(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|(_, rt)| rt.incognito && rt.label.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn is_last_loaded_incognito(&self, id: &str) -> bool {
+        self.is_incognito_tab(id)
+            && self
+                .tabs
+                .get(id)
+                .map(|rt| rt.label.is_some())
+                .unwrap_or(false)
+            && self.loaded_incognito_ids().len() == 1
+    }
+
+    /// On Windows the InPrivate profile is released when its last
+    /// controller closes, so one loaded incognito webview must stay alive
+    /// for the whole session (macOS instead retains the shared
+    /// non-persistent store). The most recently used loaded tab is the
+    /// keeper; GC treats it as a root.
+    pub fn incognito_keeper_id(&self) -> Option<String> {
+        self.tabs
+            .iter()
+            .filter(|(_, rt)| rt.incognito && rt.label.is_some())
+            .max_by_key(|(_, rt)| rt.accessed_at)
+            .map(|(id, _)| id.clone())
+    }
+
+    pub fn remember_closed_incognito_tab(&mut self, id: &str) {
+        if !self.closed_incognito_tabs.iter().any(|x| x == id) {
+            self.closed_incognito_tabs.push_back(id.to_string());
+        }
+        while self.closed_incognito_tabs.len() > 128 {
+            self.closed_incognito_tabs.pop_front();
+        }
+        if let Some(session) = self.incognito.as_ref() {
+            for d in session.downloads.iter().filter(|d| {
+                d.state == "downloading"
+                    && session.download_tabs.get(&d.id).map(|t| t.as_str()) == Some(id)
+            }) {
+                let pair = (id.to_string(), d.url.clone());
+                if !self.closed_incognito_downloads.contains(&pair) {
+                    self.closed_incognito_downloads.push_back(pair);
+                }
+            }
+        }
+        while self.closed_incognito_downloads.len() > 128 {
+            self.closed_incognito_downloads.pop_front();
+        }
+    }
+
+    pub fn was_closed_incognito_tab(&self, id: &str) -> bool {
+        self.closed_incognito_tabs.iter().any(|x| x == id)
+    }
+
+    /// Drop pending permission prompts / context-menu state / document
+    /// grants for tabs that are going away. Returns prompt tokens so the
+    /// caller can tell the shell to dismiss them.
+    pub fn forget_tab_ephemera(&mut self, ids: &[String], labels: &[String]) -> Vec<String> {
+        let tokens: Vec<String> = self
+            .pending_perms
+            .iter()
+            .filter(|(_, p)| ids.contains(&p.tab_id))
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in &tokens {
+            self.pending_perms.remove(token);
+        }
+        if self
+            .pending_ctx
+            .as_ref()
+            .map(|ctx| ids.contains(&ctx.tab_id))
+            .unwrap_or(false)
+        {
+            self.pending_ctx = None;
+        }
+        for label in labels {
+            self.perm_grants.remove(label);
+        }
+        tokens
+    }
+
+    /// Zoom for a tab wherever it is stored (node row or runtime).
+    pub fn tab_zoom(&self, id: &str) -> f64 {
+        match self.tabs.get(id) {
+            Some(rt) if rt.incognito => rt.zoom,
+            _ => get_node(&self.db, id).map(|n| n.zoom).unwrap_or(1.0),
+        }
     }
 }
 
@@ -315,6 +530,12 @@ pub fn emit_state(app: &AppHandle) {
     let _ = app.emit("state-changed", snap);
 }
 
+pub fn emit_permission_cancelled(app: &AppHandle, tokens: Vec<String>) {
+    if !tokens.is_empty() {
+        let _ = app.emit("permission-cancelled", tokens);
+    }
+}
+
 pub fn emit_toast(app: &AppHandle, kind: &str, title: &str, text: &str) {
     let _ = app.emit(
         "toast",
@@ -323,7 +544,8 @@ pub fn emit_toast(app: &AppHandle, kind: &str, title: &str, text: &str) {
 }
 
 pub fn build_snapshot(core: &Core) -> Snapshot {
-    let workspaces: Vec<Workspace> = {
+    let in_incognito = core.in_incognito();
+    let mut workspaces: Vec<Workspace> = {
         let mut stmt = core
             .db
             .prepare("SELECT id, name, color, isolated, sort FROM workspaces ORDER BY sort ASC, created_at ASC")
@@ -336,11 +558,22 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
                     color: r.get(2)?,
                     isolated: r.get::<_, i64>(3)? != 0,
                     sort: r.get(4)?,
+                    incognito: false,
                 })
             })
             .unwrap();
         rows.filter_map(|r| r.ok()).collect()
     };
+    if core.incognito.is_some() {
+        workspaces.push(Workspace {
+            id: INCOGNITO_WS.to_string(),
+            name: "无痕".into(),
+            color: "slate".into(),
+            isolated: true,
+            sort: i64::MAX,
+            incognito: true,
+        });
+    }
 
     let ws_name: String = workspaces
         .iter()
@@ -348,7 +581,50 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         .map(|w| w.name.clone())
         .unwrap_or_default();
 
-    let group_rows: Vec<(String, String, String, String, bool)> = {
+    // Incognito tabs have no node rows; their views come from runtime state.
+    let incognito_views: Vec<NodeView> = if in_incognito {
+        core.incognito_tab_ids()
+            .iter()
+            .filter_map(|id| {
+                let rt = core.tabs.get(id)?;
+                Some(NodeView {
+                    id: id.clone(),
+                    workspace_id: INCOGNITO_WS.to_string(),
+                    group_id: INCOGNITO_GROUP.to_string(),
+                    parent_id: rt.parent_id.clone(),
+                    url: rt.current_url.clone(),
+                    title: if rt.title.is_empty() {
+                        domain_of(&rt.current_url)
+                    } else {
+                        rt.title.clone()
+                    },
+                    domain: domain_of(&rt.current_url),
+                    // Never let the shell fetch a favicon for an incognito
+                    // host: that request would leave the private store.
+                    favicon: String::new(),
+                    state: rt.state.clone(),
+                    pinned: false,
+                    retained: false,
+                    zoom: rt.zoom,
+                    created_at: rt.created_at,
+                    accessed_at: rt.accessed_at,
+                    archived_at: None,
+                    visit_count: 1,
+                    loading: rt.loading,
+                    can_back: rt.url_idx > 0,
+                    can_forward: rt.url_idx + 1 < rt.url_seq.len(),
+                    path: "无痕 / 无痕标签".into(),
+                    incognito: true,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let group_rows: Vec<(String, String, String, String, bool)> = if in_incognito {
+        Vec::new()
+    } else {
         let mut stmt = core
             .db
             .prepare("SELECT id, name, kind, workspace_id, collapsed FROM groups WHERE workspace_id = ?1 ORDER BY sort ASC, created_at ASC")
@@ -367,7 +643,9 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         rows.filter_map(|r| r.ok()).collect()
     };
 
-    let mut nodes: Vec<NodeRow> = {
+    let mut nodes: Vec<NodeRow> = if in_incognito {
+        Vec::new()
+    } else {
         let mut stmt = core
             .db
             .prepare("SELECT * FROM nodes WHERE workspace_id = ?1 ORDER BY created_at ASC")
@@ -416,36 +694,64 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             can_back,
             can_forward,
             path: format!("{} / {}", ws_name, group_name(&n.group_id)),
+            incognito: false,
         }
     };
 
-    let pinned: Vec<NodeView> = nodes
-        .iter()
-        .filter(|n| n.pinned && n.state != "archived")
-        .map(&to_view)
-        .collect();
-
-    let groups: Vec<GroupView> = group_rows
-        .iter()
-        .map(|(gid, name, kind, wsid, collapsed)| GroupView {
-            id: gid.clone(),
-            workspace_id: wsid.clone(),
-            name: name.clone(),
-            kind: kind.clone(),
-            collapsed: *collapsed,
-            nodes: nodes
-                .iter()
-                .filter(|n| &n.group_id == gid && !(n.pinned && n.state != "archived"))
-                .map(&to_view)
-                .collect(),
-        })
-        .collect();
-
-    let count_state = |state: &str| -> usize {
-        nodes.iter().filter(|n| n.state == state).count()
+    let pinned: Vec<NodeView> = if in_incognito {
+        Vec::new()
+    } else {
+        nodes
+            .iter()
+            .filter(|n| n.pinned && n.state != "archived")
+            .map(&to_view)
+            .collect()
     };
 
-    let downloads: Vec<DownloadView> = {
+    let groups: Vec<GroupView> = if in_incognito {
+        vec![GroupView {
+            id: INCOGNITO_GROUP.to_string(),
+            workspace_id: INCOGNITO_WS.to_string(),
+            name: "无痕标签".into(),
+            kind: "incognito".into(),
+            collapsed: false,
+            nodes: incognito_views.clone(),
+        }]
+    } else {
+        group_rows
+            .iter()
+            .map(|(gid, name, kind, wsid, collapsed)| GroupView {
+                id: gid.clone(),
+                workspace_id: wsid.clone(),
+                name: name.clone(),
+                kind: kind.clone(),
+                collapsed: *collapsed,
+                nodes: nodes
+                    .iter()
+                    .filter(|n| &n.group_id == gid && !(n.pinned && n.state != "archived"))
+                    .map(&to_view)
+                    .collect(),
+            })
+            .collect()
+    };
+
+    let count_state = |state: &str| -> usize {
+        if in_incognito {
+            incognito_views.iter().filter(|n| n.state == state).count()
+        } else {
+            nodes.iter().filter(|n| n.state == state).count()
+        }
+    };
+
+    // Downloads and recently-closed are scoped to the session: incognito
+    // shows only its own in-memory download records and no closed tabs, and
+    // the normal workspace never sees incognito downloads.
+    let downloads: Vec<DownloadView> = if in_incognito {
+        core.incognito
+            .as_ref()
+            .map(|s| s.downloads.iter().rev().take(20).cloned().collect())
+            .unwrap_or_default()
+    } else {
         let mut stmt = core
             .db
             .prepare("SELECT id, url, filename, path, state, created_at FROM downloads ORDER BY created_at DESC LIMIT 20")
@@ -470,7 +776,9 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         rows.filter_map(|r| r.ok()).collect()
     };
 
-    let closed_tabs: Vec<ClosedTabView> = {
+    let closed_tabs: Vec<ClosedTabView> = if in_incognito {
+        Vec::new()
+    } else {
         let mut stmt = core
             .db
             .prepare("SELECT id, url, title, closed_at FROM closed_tabs ORDER BY closed_at DESC LIMIT 10")
@@ -507,12 +815,72 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             cold: count_state("cold"),
             archived: count_state("archived"),
         },
+        incognito_active: core.incognito.is_some(),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Webview creation & page event handlers
 // ---------------------------------------------------------------------------
+
+/// Shared non-persistent data store for the incognito session (macOS).
+///
+/// wry's `incognito` flag is ignored when a custom `WKWebViewConfiguration`
+/// is supplied (it uses the configuration's own data store), and Pinea always
+/// supplies one for `_mediaCaptureEnabled` — so the store is set here by
+/// hand. One store object is shared by every incognito webview, which gives
+/// Chrome's semantics: incognito tabs share one login state, cold-storing a
+/// tab (destroying its webview) keeps the session, and dropping the store
+/// when the session closes wipes cookies/storage. The retained pointer is
+/// only ever dereferenced on the main thread (`build` below and the release
+/// dispatched by `drop_incognito_store`).
+#[cfg(target_os = "macos")]
+static INCOGNITO_STORE: Mutex<Option<usize>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn incognito_store(
+    mtm: objc2::MainThreadMarker,
+) -> objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore> {
+    use objc2::rc::Retained;
+    use objc2_web_kit::WKWebsiteDataStore;
+    let mut slot = INCOGNITO_STORE.lock().unwrap();
+    if let Some(raw) = *slot {
+        // SAFETY: pointer was retained when stored and is only used here on
+        // the main thread; clone bumps the retain count for the caller.
+        let store = unsafe { Retained::from_raw(raw as *mut WKWebsiteDataStore) }
+            .expect("incognito store pointer");
+        let cloned = store.clone();
+        std::mem::forget(store);
+        return cloned;
+    }
+    // SAFETY: main-thread only, as documented on `INCOGNITO_STORE`.
+    let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+    *slot = Some(Retained::into_raw(store.clone()) as usize);
+    store
+}
+
+/// Release the shared incognito store. Called when the session closes, after
+/// its webviews are gone; the actual release runs on the main thread.
+pub fn drop_incognito_store(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let raw = INCOGNITO_STORE.lock().unwrap().take();
+        if let Some(raw) = raw {
+            let _ = app.run_on_main_thread(move || {
+                // SAFETY: balances the retain taken in `incognito_store`.
+                unsafe {
+                    drop(objc2::rc::Retained::from_raw(
+                        raw as *mut objc2_web_kit::WKWebsiteDataStore,
+                    ));
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+}
 
 /// macOS webview configuration:
 /// - WKWebView disables `getUserMedia` unless `_mediaCaptureEnabled` is opted
@@ -521,25 +889,34 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
 /// - Third-party cookies: WKWebView's ITP default already blocks them (the
 ///   private relax switch is deliberately never called). Windows blocks them
 ///   with `WIN_BROWSER_ARGS` on the webview builder.
+/// - Incognito webviews get the session's shared non-persistent data store
+///   (see `incognito_store`); wry would otherwise ignore its incognito flag
+///   because a custom configuration is supplied.
 #[cfg(target_os = "macos")]
 fn make_mac_config(
     app: &AppHandle,
+    incognito: bool,
 ) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
     use objc2::runtime::Bool;
     use objc2::MainThreadMarker;
     use objc2_web_kit::WKWebViewConfiguration;
 
-    fn build() -> Option<objc2::rc::Retained<WKWebViewConfiguration>> {
+    fn build(incognito: bool) -> Option<objc2::rc::Retained<WKWebViewConfiguration>> {
         let mtm = MainThreadMarker::new()?;
         let cfg = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe {
             let _: () = objc2::msg_send![&*cfg, _setMediaCaptureEnabled: Bool::YES];
         }
+        if incognito {
+            // SAFETY: main-thread only; the store outlives the config via
+            // the session's retained reference in `INCOGNITO_STORE`.
+            unsafe { cfg.setWebsiteDataStore(&incognito_store(mtm)) };
+        }
         Some(cfg)
     }
 
     if MainThreadMarker::new().is_some() {
-        return build();
+        return build(incognito);
     }
     // `WKWebViewConfiguration` is main-thread-only; create it there and hand
     // ownership over as a raw pointer (Tauri sends the builder to the main
@@ -550,7 +927,7 @@ fn make_mac_config(
     let (tx, rx) = std::sync::mpsc::channel::<SendCfg>();
     let a = app.clone();
     let _ = a.run_on_main_thread(move || {
-        if let Some(c) = build() {
+        if let Some(c) = build(incognito) {
             let _ = tx.send(SendCfg(objc2::rc::Retained::into_raw(c)));
         }
     });
@@ -567,10 +944,15 @@ fn create_webview(
 ) -> Result<(), String> {
     let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
-    let (sidebar_w, ui_zoom, page_scale) = {
+    let (sidebar_w, ui_zoom, page_scale, incognito) = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
-        (core.sidebar_w, core.ui_zoom, page_scale_of(&core))
+        (
+            core.sidebar_w,
+            core.ui_zoom,
+            page_scale_of(&core),
+            core.is_incognito_tab(id),
+        )
     };
     let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
 
@@ -602,6 +984,11 @@ fn create_webview(
         // (KEYS_JS -> bridge) instead of letting WebView2 consume them.
         .browser_accelerator_keys(false)
         .disable_drag_drop_handler()
+        // Windows: WebView2 InPrivate mode. macOS: wry ignores this when a
+        // custom configuration is supplied, so `make_mac_config` sets the
+        // shared non-persistent store itself; the flag still covers the
+        // fallback path where no custom configuration could be built.
+        .incognito(incognito)
         .devtools(true);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.initialization_script(
@@ -639,6 +1026,8 @@ fn create_webview(
                         force_new: false,
                         group_id: None,
                         workspace_id: None,
+                        incognito,
+                        force_normal: false,
                     },
                 );
             });
@@ -683,7 +1072,7 @@ fn create_webview(
         });
 
     #[cfg(target_os = "macos")]
-    let builder = match make_mac_config(app) {
+    let builder = match make_mac_config(app, incognito) {
         Some(cfg) => builder.with_webview_configuration(cfg),
         None => builder,
     };
@@ -832,6 +1221,7 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
         let Some(rt) = core.tabs.get_mut(id) else {
             return;
         };
+        let incognito = rt.incognito;
         // Guard against redirect loops (e.g. HTTPS -> HTTP bounce).
         if now - rt.nav_streak_at <= 2500 {
             rt.nav_streak += 1;
@@ -868,6 +1258,11 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
             rt.current_url = url.to_string();
             rt.loading = true;
             rt.load_started_at = now;
+            rt.accessed_at = now;
+            if incognito {
+                // Runtime-only: no node row to update, no history to record.
+                changed = true;
+            } else {
             let seq_json = serde_json::to_string(&rt.url_seq).unwrap_or_else(|_| "[]".into());
             let idx = rt.url_idx as i64;
             let _ = core.db.execute(
@@ -883,6 +1278,7 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
                 }
             }
             changed = true;
+            }
         }
     }
     if let Some(label) = clear_grants {
@@ -909,15 +1305,19 @@ fn on_load_finished(app: &AppHandle, id: &str) {
     let (label, zoom, page_scale) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
+        let incognito = core.is_incognito_tab(id);
         if let Some(rt) = core.tabs.get_mut(id) {
             rt.loading = false;
             rt.load_started_at = 0;
+            rt.accessed_at = now_ms();
         }
-        let _ = core
-            .db
-            .execute("UPDATE nodes SET accessed_at = ?1 WHERE id = ?2", params![now_ms(), id]);
+        if !incognito {
+            let _ = core
+                .db
+                .execute("UPDATE nodes SET accessed_at = ?1 WHERE id = ?2", params![now_ms(), id]);
+        }
         let label = core.tabs.get(id).and_then(|r| r.label.clone());
-        let zoom = get_node(&core.db, id).map(|n| n.zoom).unwrap_or(1.0);
+        let zoom = core.tab_zoom(id);
         let page_scale = page_scale_of(&core);
         (label, zoom, page_scale)
     };
@@ -946,6 +1346,25 @@ fn on_title(app: &AppHandle, id: &str, title: &str) {
     let title = title.trim();
     if title.is_empty() {
         return;
+    }
+    {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        if core.is_incognito_tab(id) {
+            // Title lives in runtime only; nothing is backfilled anywhere.
+            let changed = match core.tabs.get_mut(id) {
+                Some(rt) if rt.title != title => {
+                    rt.title = title.to_string();
+                    true
+                }
+                _ => false,
+            };
+            drop(core);
+            if changed {
+                emit_state(app);
+            }
+            return;
+        }
     }
     let changed = {
         let st = app.state::<AppState>();
@@ -1008,6 +1427,13 @@ pub struct OpenOpts {
     pub force_new: bool,
     pub group_id: Option<String>,
     pub workspace_id: Option<String>,
+    /// Open in the incognito workspace (starting the session if needed).
+    #[serde(default)]
+    pub incognito: bool,
+    /// Explicitly open in a normal workspace even when the parent tab or the
+    /// current workspace is incognito (the "open in normal workspace" action).
+    #[serde(default)]
+    pub force_normal: bool,
 }
 
 pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<Snapshot, String> {
@@ -1017,6 +1443,26 @@ pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<S
         let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
         resolve_input(raw, &engine).ok_or_else(|| "地址为空".to_string())?
     };
+
+    // Incognito routing: explicit request, an incognito parent tab, or
+    // opening from the incognito start page. `force_normal` is the explicit
+    // escape hatch and wins over all three.
+    let want_incognito = if opts.force_normal {
+        false
+    } else if opts.incognito {
+        true
+    } else {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        opts.parent_id
+            .as_deref()
+            .map(|pid| core.is_incognito_tab(pid))
+            .unwrap_or(false)
+            || (opts.workspace_id.is_none() && core.in_incognito())
+    };
+    if want_incognito {
+        return open_incognito_url_internal(app, &resolved, &opts);
+    }
 
     let target_id: String;
     let mut existing: Option<String> = None;
@@ -1086,6 +1532,213 @@ pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<S
     Ok(snapshot_now(app))
 }
 
+/// Open a URL in the incognito session. Dedupe is scoped to the session: the
+/// same URL in a normal workspace is a different tab and is never reused.
+fn open_incognito_url_internal(
+    app: &AppHandle,
+    resolved: &str,
+    opts: &OpenOpts,
+) -> Result<Snapshot, String> {
+    let now = now_ms();
+    let target_id = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        core.ensure_incognito();
+        if !core.in_incognito() {
+            core.prev_workspace = Some(core.workspace.clone());
+        }
+        let norm = normalize_url(resolved);
+        let existing = if opts.force_new {
+            None
+        } else {
+            core.find_incognito_by_norm(&norm)
+        };
+        match existing {
+            Some(id) => id,
+            None => {
+                let parent_id = opts
+                    .parent_id
+                    .clone()
+                    .filter(|pid| core.is_incognito_tab(pid));
+                let id = new_id("p");
+                core.tabs
+                    .insert(id.clone(), Runtime::incognito(resolved, parent_id, now));
+                id
+            }
+        }
+    };
+    activate_tab_internal(app, &target_id)?;
+    Ok(snapshot_now(app))
+}
+
+/// Enter the incognito workspace, starting the session if needed. With a URL,
+/// open it there; otherwise land on the session's active tab or its start
+/// page. The persisted active workspace is left pointing at the last normal
+/// workspace, so a restart never restores into incognito.
+pub fn enter_incognito_internal(app: &AppHandle, url: Option<&str>) -> Result<Snapshot, String> {
+    if let Some(url) = url {
+        let resolved = {
+            let st = app.state::<AppState>();
+            let core = st.0.lock().unwrap();
+            let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
+            resolve_input(url, &engine).ok_or_else(|| "地址为空".to_string())?
+        };
+        return open_incognito_url_internal(
+            app,
+            &resolved,
+            &OpenOpts {
+                incognito: true,
+                force_new: true,
+                ..Default::default()
+            },
+        );
+    }
+    let (fresh, active) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let fresh = core.incognito.is_none();
+        core.ensure_incognito();
+        if !core.in_incognito() {
+            core.prev_workspace = Some(core.workspace.clone());
+            core.workspace = INCOGNITO_WS.to_string();
+        }
+        let active = core.active.get(INCOGNITO_WS).cloned().flatten();
+        (fresh, active)
+    };
+    hide_all_webviews(app);
+    match active {
+        Some(tid) => {
+            let valid = {
+                let st = app.state::<AppState>();
+                let core = st.0.lock().unwrap();
+                core.is_incognito_tab(&tid)
+            };
+            if valid {
+                activate_tab_internal(app, &tid)?;
+            } else {
+                emit_state(app);
+                focus_shell(app);
+            }
+        }
+        None => {
+            emit_state(app);
+            focus_shell(app);
+        }
+    }
+    if fresh {
+        emit_toast(
+            app,
+            "info",
+            "已进入无痕工作区",
+            "不记历史、不留登录态；\n网站与网络仍可见。",
+        );
+    }
+    Ok(snapshot_now(app))
+}
+
+/// Close the whole incognito session: every incognito webview is destroyed,
+/// session downloads/permissions are dropped, the shared data store is
+/// released, and the user returns to the previous normal workspace.
+pub fn close_incognito_internal(app: &AppHandle) -> Result<Snapshot, String> {
+    let (labels, back_ws, was_in_incognito, cancelled_perms) = {
+        let st = app.state::<AppState>();
+        let mut core = st.0.lock().unwrap();
+        let was_in_incognito = core.in_incognito();
+        let ids = core.incognito_tab_ids();
+        for id in &ids {
+            core.remember_closed_incognito_tab(id);
+        }
+        let mut labels = Vec::new();
+        for id in &ids {
+            if let Some(rt) = core.tabs.remove(id) {
+                if let Some(l) = rt.label {
+                    core.label_map.remove(&l);
+                    labels.push(l);
+                }
+            }
+        }
+        let cancelled_perms = core.forget_tab_ephemera(&ids, &labels);
+        core.incognito = None;
+        core.active.remove(INCOGNITO_WS);
+        let back = core
+            .prev_workspace
+            .take()
+            .filter(|w| {
+                core.db
+                    .query_row("SELECT 1 FROM workspaces WHERE id = ?1", params![w], |_| Ok(()))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            .or_else(|| {
+                core.db
+                    .query_row(
+                        "SELECT id FROM workspaces ORDER BY sort ASC, created_at ASC LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
+        if was_in_incognito {
+            if let Some(ws) = &back {
+                core.workspace = ws.clone();
+                let _ = set_setting(&core.db, "active_workspace", ws);
+            }
+        }
+        (labels, back, was_in_incognito, cancelled_perms)
+    };
+    emit_permission_cancelled(app, cancelled_perms);
+    if let Some(window) = app.get_window("main") {
+        for l in labels {
+            if let Some(wv) = window.get_webview(&l) {
+                let _ = wv.close();
+            }
+        }
+    }
+    drop_incognito_store(app);
+    if !was_in_incognito {
+        // Closing a background session must not disturb the normal page
+        // currently on screen.
+        emit_state(app);
+        return Ok(snapshot_now(app));
+    }
+    if let Some(ws) = back_ws {
+        let target = {
+            let st = app.state::<AppState>();
+            let core = st.0.lock().unwrap();
+            if core.workspace == ws {
+                core.active.get(&ws).cloned().flatten().filter(|tid| {
+                    get_node(&core.db, tid)
+                        .map(|n| n.workspace_id == ws && n.state != "archived")
+                        .unwrap_or(false)
+                })
+            } else {
+                None
+            }
+        };
+        match target {
+            Some(tid) => {
+                if activate_tab_internal(app, &tid).is_err() {
+                    hide_all_webviews(app);
+                    emit_state(app);
+                    focus_shell(app);
+                }
+            }
+            None => {
+                hide_all_webviews(app);
+                emit_state(app);
+                focus_shell(app);
+            }
+        }
+    } else {
+        emit_state(app);
+    }
+    Ok(snapshot_now(app))
+}
+
 fn insert_node_locked(
     core: &mut Core,
     ws: &str,
@@ -1147,28 +1800,47 @@ fn insert_node_locked(
 
 pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
     let now = now_ms();
-    let (url, zoom, ws, need_create, label) = {
+    let (url, zoom, ws, need_create, label, incognito) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
-        let node = get_node(&core.db, id).ok_or_else(|| "标签不存在".to_string())?;
-        if node.state == "archived" {
-            return Err("该标签已归档".into());
-        }
-        let ws = node.workspace_id.clone();
-        let rt = core
-            .tabs
-            .entry(id.to_string())
-            .or_insert_with(|| Runtime::from_node(&node));
-        if rt.label.is_none() {
-            rt.restore += 1;
-            let lbl = format!(
-                "qz_{}_{}",
-                id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
-                rt.restore
-            );
-            (node.url.clone(), node.zoom, ws, true, lbl)
+        if core.is_incognito_tab(id) {
+            let rt = core.tabs.get_mut(id).unwrap();
+            rt.accessed_at = now;
+            let url = rt.current_url.clone();
+            let zoom = rt.zoom;
+            if rt.label.is_none() {
+                rt.restore += 1;
+                let lbl = format!(
+                    "qz_{}_{}",
+                    id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+                    rt.restore
+                );
+                (url, zoom, INCOGNITO_WS.to_string(), true, lbl, true)
+            } else {
+                let lbl = rt.label.clone().unwrap();
+                (url, zoom, INCOGNITO_WS.to_string(), false, lbl, true)
+            }
         } else {
-            (node.url.clone(), node.zoom, ws, false, rt.label.clone().unwrap())
+            let node = get_node(&core.db, id).ok_or_else(|| "标签不存在".to_string())?;
+            if node.state == "archived" {
+                return Err("该标签已归档".into());
+            }
+            let ws = node.workspace_id.clone();
+            let rt = core
+                .tabs
+                .entry(id.to_string())
+                .or_insert_with(|| Runtime::from_node(&node));
+            if rt.label.is_none() {
+                rt.restore += 1;
+                let lbl = format!(
+                    "qz_{}_{}",
+                    id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+                    rt.restore
+                );
+                (node.url.clone(), node.zoom, ws, true, lbl, false)
+            } else {
+                (node.url.clone(), node.zoom, ws, false, rt.label.clone().unwrap(), false)
+            }
         }
     };
 
@@ -1197,12 +1869,24 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         }
         core.label_map.insert(label.clone(), id.to_string());
         core.active.insert(ws.clone(), Some(id.to_string()));
-        let _ = set_setting(&core.db, "active_workspace", &ws);
-        let _ = set_setting(&core.db, "last_active", &format!("{}|{}", ws, id));
-        let _ = core.db.execute(
-            "UPDATE nodes SET state = 'live', accessed_at = ?1, archived_at = NULL, visit_count = visit_count + ?2 WHERE id = ?3",
-            params![now, if need_create { 1 } else { 0 }, id],
-        );
+        if incognito {
+            // Never persist the incognito workspace as the restore target.
+            if !core.in_incognito() {
+                core.prev_workspace = Some(core.workspace.clone());
+            }
+            core.workspace = INCOGNITO_WS.to_string();
+        } else {
+            if core.in_incognito() {
+                core.prev_workspace = Some(ws.clone());
+            }
+            core.workspace = ws.clone();
+            let _ = set_setting(&core.db, "active_workspace", &ws);
+            let _ = set_setting(&core.db, "last_active", &format!("{}|{}", ws, id));
+            let _ = core.db.execute(
+                "UPDATE nodes SET state = 'live', accessed_at = ?1, archived_at = NULL, visit_count = visit_count + ?2 WHERE id = ?3",
+                params![now, if need_create { 1 } else { 0 }, id],
+            );
+        }
         let mut others = Vec::new();
         for (k, v) in core.tabs.iter_mut() {
             if k != id {
@@ -1263,7 +1947,9 @@ pub fn new_tab_internal(app: &AppHandle) -> Result<Snapshot, String> {
             }
         }
         core.active.insert(ws.clone(), None);
-        let _ = set_setting(&core.db, "last_active", &format!("{}|", ws));
+        if ws != INCOGNITO_WS {
+            let _ = set_setting(&core.db, "last_active", &format!("{}|", ws));
+        }
         (hide, ws)
     };
     let _ = ws;
@@ -1295,13 +1981,84 @@ pub fn focus_shell(app: &AppHandle) {
 }
 
 pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<(), String> {
+    // Incognito tabs close without a trace: no closed_tabs row, no history
+    // backfill, nothing to reopen. Closing the last one ends the session.
+    let is_incognito = {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.is_incognito_tab(id)
+    };
+    if is_incognito {
+        let (label, next, last, cancelled_perms) = {
+            let st = app.state::<AppState>();
+            let mut core = st.0.lock().unwrap();
+            core.remember_closed_incognito_tab(id);
+            let was_active =
+                core.active.get(INCOGNITO_WS).cloned().flatten().as_deref() == Some(id);
+            let label = core.tabs.remove(id).and_then(|rt| rt.label).map(|l| {
+                core.label_map.remove(&l);
+                l
+            });
+            // Children keep their place in the session tree.
+            for rt in core.tabs.values_mut() {
+                if rt.parent_id.as_deref() == Some(id) {
+                    rt.parent_id = None;
+                }
+            }
+            let remaining = core.incognito_tab_ids();
+            let last = remaining.is_empty();
+            let mut next = None;
+            if was_active && !last {
+                next = remaining
+                    .iter()
+                    .max_by_key(|tid| {
+                        core.tabs.get(*tid).map(|rt| rt.accessed_at).unwrap_or(0)
+                    })
+                    .cloned();
+                core.active.insert(INCOGNITO_WS.to_string(), next.clone());
+            }
+            let labels: Vec<String> = label.iter().cloned().collect();
+            let cancelled_perms =
+                core.forget_tab_ephemera(&[id.to_string()], &labels);
+            (label, next, last, cancelled_perms)
+        };
+        emit_permission_cancelled(app, cancelled_perms);
+        if let Some(l) = label {
+            if let Some(window) = app.get_window("main") {
+                if let Some(wv) = window.get_webview(&l) {
+                    let _ = wv.close();
+                }
+            }
+        }
+        if last {
+            close_incognito_internal(app)?;
+        } else if let Some(nid) = next {
+            // Only follow to the next incognito tab when the user is
+            // actually in the incognito workspace; closing a background
+            // tab must not yank them out of a normal page.
+            let in_incognito = {
+                let st = app.state::<AppState>();
+                let core = st.0.lock().unwrap();
+                core.in_incognito()
+            };
+            if in_incognito {
+                activate_tab_internal(app, &nid)?;
+            } else {
+                emit_state(app);
+            }
+        } else {
+            emit_state(app);
+        }
+        return Ok(());
+    }
     let now = now_ms();
-    let (close_label, next_id) = {
+    let (close_label, next_id, navigate, cancelled_perms) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         let Some(node) = get_node(&core.db, id) else {
             return Ok(());
         };
+        let navigate = core.workspace == node.workspace_id;
         let ws = node.workspace_id.clone();
         let label = core.tabs.get(id).and_then(|r| r.label.clone());
         // Archived nodes are already closed; closing them via x removes the entry from the tree
@@ -1370,8 +2127,11 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
             );
             next = nxt;
         }
-        (label, next)
+        let labels: Vec<String> = label.iter().cloned().collect();
+        let cancelled_perms = core.forget_tab_ephemera(&[id.to_string()], &labels);
+        (label, next, navigate, cancelled_perms)
     };
+    emit_permission_cancelled(app, cancelled_perms);
 
     if let Some(l) = close_label {
         if let Some(window) = app.get_window("main") {
@@ -1381,9 +2141,11 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
         }
     }
     match next_id {
-        Some(nid) => activate_tab_internal(app, &nid)?,
-        None => {
-            focus_shell(app);
+        Some(nid) if navigate => activate_tab_internal(app, &nid)?,
+        _ => {
+            if navigate {
+                focus_shell(app);
+            }
             emit_state(app);
         }
     }
@@ -1430,6 +2192,8 @@ fn restore_closed_row(app: &AppHandle, row: ClosedRow) -> Result<Snapshot, Strin
             force_new: true,
             group_id: row.group_id,
             workspace_id: Some(row.workspace_id),
+            incognito: false,
+            force_normal: true,
         },
     )?;
     {
@@ -1448,6 +2212,15 @@ fn restore_closed_row(app: &AppHandle, row: ClosedRow) -> Result<Snapshot, Strin
 }
 
 pub fn reopen_closed_internal(app: &AppHandle) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if core.in_incognito() {
+            drop(core);
+            emit_toast(app, "info", "无痕模式不恢复标签", "无痕标签关闭后不留记录，无法重新打开。");
+            return Ok(());
+        }
+    }
     let Some(row) = closed_row(app, None) else {
         emit_toast(app, "info", "没有可重新打开的标签页", "关闭标签页后可以在这里找回。");
         return Ok(());
@@ -1462,15 +2235,21 @@ pub async fn restore_closed(app: AppHandle, id: i64) -> Result<Snapshot, String>
     restore_closed_row(&app, row)
 }
 
-pub fn make_cold(app: &AppHandle, id: &str) {
-    let label = {
+pub fn make_cold(app: &AppHandle, id: &str) -> bool {
+    let (label, cancelled_perms) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
+        // Windows: destroying the last InPrivate controller releases the
+        // profile and would silently end the session's login state while
+        // the workspace still looks open. Keep one webview warm instead.
+        if cfg!(target_os = "windows") && core.is_last_loaded_incognito(id) {
+            return false;
+        }
         let Some(rt) = core.tabs.get_mut(id) else {
-            return;
+            return false;
         };
         let Some(label) = rt.label.take() else {
-            return;
+            return false;
         };
         rt.state = "cold".into();
         rt.hidden_since = None;
@@ -1480,18 +2259,24 @@ pub fn make_cold(app: &AppHandle, id: &str) {
         let url = rt.current_url.clone();
         let scroll = rt.scroll_y;
         core.label_map.remove(&label);
-        let _ = core.db.execute(
-            "UPDATE nodes SET state = 'cold', url = ?1, norm_url = ?2, url_seq = ?3, url_idx = ?4, scroll_y = ?5 WHERE id = ?6",
-            params![url, normalize_url(&url), seq, idx, scroll, id],
-        );
-        label
+        if !core.is_incognito_tab(id) {
+            let _ = core.db.execute(
+                "UPDATE nodes SET state = 'cold', url = ?1, norm_url = ?2, url_seq = ?3, url_idx = ?4, scroll_y = ?5 WHERE id = ?6",
+                params![url, normalize_url(&url), seq, idx, scroll, id],
+            );
+        }
+        let cancelled_perms =
+            core.forget_tab_ephemera(&[id.to_string()], std::slice::from_ref(&label));
+        (label, cancelled_perms)
     };
+    emit_permission_cancelled(app, cancelled_perms);
     if let Some(window) = app.get_window("main") {
         if let Some(wv) = window.get_webview(&label) {
             let _ = wv.close();
         }
     }
     emit_state(app);
+    true
 }
 
 pub fn navigate_tab_internal(app: &AppHandle, id: &str, url: &str) -> Result<(), String> {
@@ -1514,11 +2299,13 @@ pub fn navigate_tab_internal(app: &AppHandle, id: &str, url: &str) -> Result<(),
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
-        let seq = serde_json::to_string(&vec![url.to_string()]).unwrap_or_else(|_| "[]".into());
-        let _ = core.db.execute(
-            "UPDATE nodes SET url = ?1, norm_url = ?2, url_seq = ?3, url_idx = 0, state = 'cold' WHERE id = ?4",
-            params![url, normalize_url(url), seq, id],
-        );
+        if !core.is_incognito_tab(id) {
+            let seq = serde_json::to_string(&vec![url.to_string()]).unwrap_or_else(|_| "[]".into());
+            let _ = core.db.execute(
+                "UPDATE nodes SET url = ?1, norm_url = ?2, url_seq = ?3, url_idx = 0, state = 'cold' WHERE id = ?4",
+                params![url, normalize_url(url), seq, id],
+            );
+        }
         if let Some(rt) = core.tabs.get_mut(id) {
             rt.current_url = url.to_string();
             rt.url_seq = vec![url.to_string()];
@@ -1559,6 +2346,8 @@ pub fn navigate_active_internal(app: &AppHandle, input: &str) -> Result<Snapshot
                 force_new: false,
                 group_id: None,
                 workspace_id: None,
+                incognito: false,
+                force_normal: false,
             },
         ),
     }
@@ -1580,10 +2369,12 @@ pub fn go_back_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         let label = rt.label.clone();
         let idx_now = rt.url_idx as i64;
         if label.is_none() {
-            let _ = core.db.execute(
-                "UPDATE nodes SET url = ?1, norm_url = ?2, url_idx = ?3 WHERE id = ?4",
-                params![target, normalize_url(&target), idx_now, id],
-            );
+            if !core.is_incognito_tab(id) {
+                let _ = core.db.execute(
+                    "UPDATE nodes SET url = ?1, norm_url = ?2, url_idx = ?3 WHERE id = ?4",
+                    params![target, normalize_url(&target), idx_now, id],
+                );
+            }
             if let Some(r) = core.tabs.get_mut(id) {
                 r.current_url = target.clone();
             }
@@ -1619,10 +2410,12 @@ pub fn go_forward_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         let label = rt.label.clone();
         let idx_now = rt.url_idx as i64;
         if label.is_none() {
-            let _ = core.db.execute(
-                "UPDATE nodes SET url = ?1, norm_url = ?2, url_idx = ?3 WHERE id = ?4",
-                params![target, normalize_url(&target), idx_now, id],
-            );
+            if !core.is_incognito_tab(id) {
+                let _ = core.db.execute(
+                    "UPDATE nodes SET url = ?1, norm_url = ?2, url_idx = ?3 WHERE id = ?4",
+                    params![target, normalize_url(&target), idx_now, id],
+                );
+            }
             if let Some(r) = core.tabs.get_mut(id) {
                 r.current_url = target.clone();
             }
@@ -1698,10 +2491,16 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
     let zoom = ((zoom * 100.0).round() / 100.0).clamp(0.5, 2.5);
     let (label, page_scale) = {
         let st = app.state::<AppState>();
-        let core = st.0.lock().unwrap();
-        let _ = core
-            .db
-            .execute("UPDATE nodes SET zoom = ?1 WHERE id = ?2", params![zoom, id]);
+        let mut core = st.0.lock().unwrap();
+        if core.is_incognito_tab(id) {
+            if let Some(rt) = core.tabs.get_mut(id) {
+                rt.zoom = zoom;
+            }
+        } else {
+            let _ = core
+                .db
+                .execute("UPDATE nodes SET zoom = ?1 WHERE id = ?2", params![zoom, id]);
+        }
         (
             core.tabs.get(id).and_then(|r| r.label.clone()),
             page_scale_of(&core),
@@ -1736,7 +2535,7 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
                     let st = a2.state::<AppState>();
                     let core = st.0.lock().unwrap();
                     let label = core.tabs.get(&tab_id).and_then(|r| r.label.clone());
-                    let zoom = get_node(&core.db, &tab_id).map(|n| n.zoom).unwrap_or(1.0);
+                    let zoom = core.tab_zoom(&tab_id);
                     (label, zoom, page_scale_of(&core))
                 };
                 if let Some(label) = label {
@@ -1844,10 +2643,7 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
         core.overlay = open;
         let id = core.active_id();
         let label = id.as_ref().and_then(|i| core.tabs.get(i).and_then(|r| r.label.clone()));
-        let zoom = id
-            .as_ref()
-            .and_then(|i| get_node(&core.db, i).map(|n| n.zoom))
-            .unwrap_or(1.0);
+        let zoom = id.as_ref().map(|i| core.tab_zoom(i)).unwrap_or(1.0);
         (
             label,
             zoom,
@@ -1883,10 +2679,7 @@ pub fn apply_layout(app: &AppHandle) {
         let core = st.0.lock().unwrap();
         let id = core.active_id();
         let label = id.as_ref().and_then(|i| core.tabs.get(i).and_then(|r| r.label.clone()));
-        let zoom = id
-            .as_ref()
-            .and_then(|i| get_node(&core.db, i).map(|n| n.zoom))
-            .unwrap_or(1.0);
+        let zoom = id.as_ref().map(|i| core.tab_zoom(i)).unwrap_or(1.0);
         (
             label,
             zoom,
@@ -1941,6 +2734,9 @@ pub fn set_sidebar_internal(app: &AppHandle, collapsed: bool) -> Result<(), Stri
 // ---------------------------------------------------------------------------
 
 fn create_group_internal(app: &AppHandle, workspace_id: &str, name: &str) -> Result<(), String> {
+    if workspace_id == INCOGNITO_WS {
+        return Err("无痕工作区不支持分组".into());
+    }
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -1965,6 +2761,9 @@ fn create_group_internal(app: &AppHandle, workspace_id: &str, name: &str) -> Res
 }
 
 fn delete_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+    if group_id == INCOGNITO_GROUP {
+        return Err("无痕分组不能删除，关闭无痕工作区即可销毁会话".into());
+    }
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -1997,6 +2796,9 @@ fn delete_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> 
 }
 
 fn archive_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+    if group_id == INCOGNITO_GROUP {
+        return Err("无痕标签不能归档，关闭即销毁".into());
+    }
     let now = now_ms();
     let labels: Vec<String> = {
         let st = app.state::<AppState>();
@@ -2071,9 +2873,13 @@ fn cold_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
             .filter(|(id, rt)| {
                 rt.label.is_some()
                     && Some((*id).clone()) != active
-                    && get_node(&core.db, id)
-                        .map(|n| n.group_id == group_id && !n.pinned)
-                        .unwrap_or(false)
+                    && if group_id == INCOGNITO_GROUP {
+                        rt.incognito
+                    } else {
+                        get_node(&core.db, id)
+                            .map(|n| n.group_id == group_id && !n.pinned)
+                            .unwrap_or(false)
+                    }
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -2081,14 +2887,36 @@ fn cold_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
     for id in ids {
         make_cold(app, &id);
     }
+    if cfg!(target_os = "windows") && group_id == INCOGNITO_GROUP {
+        let still_loaded = {
+            let st = app.state::<AppState>();
+            let core = st.0.lock().unwrap();
+            !core.loaded_incognito_ids().is_empty()
+        };
+        if still_loaded {
+            emit_toast(
+                app,
+                "info",
+                "已保留一个无痕标签温存",
+                "Windows 上销毁最后一个无痕 WebView 会清除会话登录态；关闭无痕工作区才会销毁会话。",
+            );
+        }
+    }
     Ok(())
 }
 
 /// Move a tab directly into the archive group: stop its webview, mark it archived
 /// (same shape as closing a retained tab) and hand focus to the next remaining tab.
 fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if core.is_incognito_tab(id) {
+            return Err("无痕标签不能归档，关闭即销毁".into());
+        }
+    }
     let now = now_ms();
-    let (label, next) = {
+    let (label, next, navigate, cancelled_perms) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         let Some(node) = get_node(&core.db, id) else {
@@ -2097,6 +2925,7 @@ fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         if node.state == "archived" {
             return Ok(());
         }
+        let navigate = core.workspace == node.workspace_id;
         let ws = node.workspace_id.clone();
         let Some(arch) = archive_group_id(&core.db, &ws) else {
             return Ok(());
@@ -2134,8 +2963,11 @@ fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
             );
             next = nxt;
         }
-        (label, next)
+        let labels: Vec<String> = label.iter().cloned().collect();
+        let cancelled_perms = core.forget_tab_ephemera(&[id.to_string()], &labels);
+        (label, next, navigate, cancelled_perms)
     };
+    emit_permission_cancelled(app, cancelled_perms);
     if let Some(l) = label {
         if let Some(window) = app.get_window("main") {
             if let Some(wv) = window.get_webview(&l) {
@@ -2144,8 +2976,8 @@ fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         }
     }
     match next {
-        Some(nid) => activate_tab_internal(app, &nid)?,
-        None => emit_state(app),
+        Some(nid) if navigate => activate_tab_internal(app, &nid)?,
+        _ => emit_state(app),
     }
     Ok(())
 }
@@ -2156,6 +2988,13 @@ fn move_tab_internal(
     group_id: &str,
     parent_id: Option<String>,
 ) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if core.is_incognito_tab(id) || group_id == INCOGNITO_GROUP {
+            return Err("无痕标签不能移出无痕工作区".into());
+        }
+    }
     let target_is_archive = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2220,6 +3059,9 @@ fn create_workspace_internal(app: &AppHandle, name: &str) -> Result<(), String> 
             )
             .map_err(|e| e.to_string())?;
         create_builtin_groups(&core.db, &id)?;
+        if core.in_incognito() {
+            core.prev_workspace = Some(id.clone());
+        }
         core.workspace = id.clone();
         let _ = set_setting(&core.db, "active_workspace", &id);
         id
@@ -2247,6 +3089,10 @@ fn hide_all_webviews(app: &AppHandle) {
 }
 
 fn switch_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+    if id == INCOGNITO_WS {
+        enter_incognito_internal(app, None)?;
+        return Ok(());
+    }
     let target_active: Option<String>;
     {
         let st = app.state::<AppState>();
@@ -2263,6 +3109,9 @@ fn switch_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         }
         if core.workspace == id {
             return Ok(());
+        }
+        if core.in_incognito() {
+            core.prev_workspace = Some(id.to_string());
         }
         core.workspace = id.to_string();
         let _ = set_setting(&core.db, "active_workspace", id);
@@ -2294,7 +3143,11 @@ fn switch_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
 }
 
 fn delete_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
-    let (labels, next_ws) = {
+    if id == INCOGNITO_WS {
+        close_incognito_internal(app)?;
+        return Ok(());
+    }
+    let (labels, next_ws, cancelled_perms) = {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         let total: i64 = core
@@ -2343,8 +3196,22 @@ fn delete_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
                 next_ws = Some(f);
             }
         }
-        (labels, next_ws)
+        if core.prev_workspace.as_deref() == Some(id) {
+            core.prev_workspace = core
+                .db
+                .query_row(
+                    "SELECT id FROM workspaces ORDER BY sort ASC, created_at ASC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+        }
+        let cancelled_perms = core.forget_tab_ephemera(&ids, &labels);
+        (labels, next_ws, cancelled_perms)
     };
+    emit_permission_cancelled(app, cancelled_perms);
     if let Some(window) = app.get_window("main") {
         for l in labels {
             if let Some(wv) = window.get_webview(&l) {
@@ -2482,10 +3349,36 @@ fn prepare_download(
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
-        let _ = core.db.execute(
-            "INSERT INTO downloads (url, filename, path, state, created_at) VALUES (?1, ?2, ?3, 'downloading', ?4)",
-            params![url, filename, path.to_string_lossy().to_string(), now],
-        );
+        if !core.tabs.contains_key(tab_id) {
+            // Late callback from a closed tab/session: never fall through
+            // to a persisted normal download record.
+            return None;
+        }
+        if core.is_incognito_tab(tab_id) {
+            // Session-only record; the file itself stays on disk (Chrome
+            // semantics, stated in the UI), the record dies with the session.
+            let (risk, risk_reason) = download_risk(&filename, url);
+            if let Some(session) = core.incognito.as_mut() {
+                let id = session.next_download_id;
+                session.next_download_id -= 1;
+                session.download_tabs.insert(id, tab_id.to_string());
+                session.downloads.push(DownloadView {
+                    id,
+                    url: url.to_string(),
+                    filename: filename.clone(),
+                    path: path.to_string_lossy().to_string(),
+                    state: "downloading".into(),
+                    created_at: now,
+                    risk: risk.to_string(),
+                    risk_reason,
+                });
+            }
+        } else {
+            let _ = core.db.execute(
+                "INSERT INTO downloads (url, filename, path, state, created_at) VALUES (?1, ?2, ?3, 'downloading', ?4)",
+                params![url, filename, path.to_string_lossy().to_string(), now],
+            );
+        }
         if let Some(rt) = core.tabs.get_mut(tab_id) {
             rt.downloading = true;
         }
@@ -2505,33 +3398,89 @@ fn prepare_download(
 
 fn finish_download(app: &AppHandle, tab_id: &str, url: &str, success: bool) {
     let filename: String;
+    let mut incognito_download = false;
     {
         let st = app.state::<AppState>();
         let mut core = st.0.lock().unwrap();
         let state = if success { "done" } else { "failed" };
-        let _ = core.db.execute(
-            "UPDATE downloads SET state = ?1 WHERE id = (SELECT id FROM downloads WHERE url = ?2 AND state = 'downloading' ORDER BY created_at DESC LIMIT 1)",
-            params![state, url],
-        );
-        filename = core
-            .db
-            .query_row(
-                "SELECT filename FROM downloads WHERE url = ?1 ORDER BY created_at DESC LIMIT 1",
-                params![url],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "文件".into());
+        let session_match = core
+            .incognito
+            .as_ref()
+            .map(|session| {
+                session.downloads.iter().any(|d| {
+                    d.url == url
+                        && d.state == "downloading"
+                        && session.download_tabs.get(&d.id).map(|t| t.as_str())
+                            == Some(tab_id)
+                })
+            })
+            .unwrap_or(false);
+        let tombstone_pos = core
+            .closed_incognito_downloads
+            .iter()
+            .position(|(tid, u)| tid == tab_id && u == url);
+        if core.is_incognito_tab(tab_id)
+            || core.was_closed_incognito_tab(tab_id)
+            || session_match
+            || tombstone_pos.is_some()
+        {
+            incognito_download = true;
+            if let Some(pos) = tombstone_pos {
+                core.closed_incognito_downloads.remove(pos);
+            }
+            let mut name = "文件".to_string();
+            if let Some(session) = core.incognito.as_mut() {
+                let download_tabs = session.download_tabs.clone();
+                if let Some(d) = session
+                    .downloads
+                    .iter_mut()
+                    .rev()
+                    .find(|d| {
+                        d.url == url
+                            && d.state == "downloading"
+                            && download_tabs.get(&d.id).map(|t| t.as_str())
+                                == Some(tab_id)
+                    })
+                {
+                    d.state = state.to_string();
+                    name = d.filename.clone();
+                }
+            }
+            filename = name;
+        } else {
+            let _ = core.db.execute(
+                "UPDATE downloads SET state = ?1 WHERE id = (SELECT id FROM downloads WHERE url = ?2 AND state = 'downloading' ORDER BY created_at DESC LIMIT 1)",
+                params![state, url],
+            );
+            filename = core
+                .db
+                .query_row(
+                    "SELECT filename FROM downloads WHERE url = ?1 ORDER BY created_at DESC LIMIT 1",
+                    params![url],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "文件".into());
+        }
         if let Some(rt) = core.tabs.get_mut(tab_id) {
             rt.downloading = false;
         }
     }
-    if success {
-        emit_toast(app, "success", "下载完成", &format!("{} 已保存到 下载/Pinea", filename));
-    } else {
-        emit_toast(app, "error", "下载失败", &filename);
+    // A late finish for a closed incognito session stays silent: naming
+    // the file in a normal-workspace toast would leak it after close.
+    let session_gone = incognito_download && {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        core.incognito.is_none()
+    };
+    if !session_gone {
+        if success {
+            emit_toast(app, "success", "下载完成", &format!("{} 已保存到 下载/Pinea", filename));
+        } else {
+            emit_toast(app, "error", "下载失败", &filename);
+        }
     }
     emit_state(app);
 }
@@ -2628,7 +3577,14 @@ pub async fn cold_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
             return Ok(build_snapshot(&core));
         }
     }
-    make_cold(&app, &id);
+    if !make_cold(&app, &id) {
+        emit_toast(
+            &app,
+            "info",
+            "已保留最后一个无痕标签温存",
+            "Windows 上销毁它会清除会话登录态；关闭无痕工作区才会销毁会话。",
+        );
+    }
     Ok(snapshot_now(&app))
 }
 
@@ -2671,7 +3627,7 @@ pub async fn zoom_step(app: AppHandle, id: String, delta: f64) -> Result<f64, St
     let cur = {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
-        get_node(&core.db, &id).map(|n| n.zoom).unwrap_or(1.0)
+        core.tab_zoom(&id)
     };
     let target = if delta == 0.0 { 1.0 } else { cur + delta };
     zoom_internal(&app, &id, target)
@@ -2682,6 +3638,11 @@ pub async fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> 
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
+        if core.is_incognito_tab(&id) {
+            drop(core);
+            emit_toast(&app, "info", "无痕标签不能固定", "固定会持久保存，与无痕语义冲突。");
+            return Ok(snapshot_now(&app));
+        }
         if let Some(n) = get_node(&core.db, &id) {
             if n.state != "archived" {
                 let _ = core
@@ -2697,6 +3658,82 @@ pub async fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> 
 /// Toggle the "retained" bookmark flag. Sync so `handle_menu` (menu items and
 /// shortcuts) can call it directly; the async command wrapper is for the UI.
 pub fn toggle_retained_internal(app: &AppHandle, id: &str) -> Result<Snapshot, String> {
+    // Explicit bookmark from incognito is the one deliberate persistence
+    // exception (Chrome semantics): save a retained node into the previous
+    // normal workspace's archive group and say so.
+    {
+        let st = app.state::<AppState>();
+        let core = st.0.lock().unwrap();
+        if core.is_incognito_tab(id) {
+            let (url, title) = {
+                let rt = core.tabs.get(id).unwrap();
+                (rt.current_url.clone(), rt.title.clone())
+            };
+            let ws = core
+                .prev_workspace
+                .clone()
+                .filter(|w| {
+                    core.db
+                        .query_row("SELECT 1 FROM workspaces WHERE id = ?1", params![w], |_| Ok(()))
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .is_some()
+                })
+                .or_else(|| {
+                    core.db
+                        .query_row(
+                            "SELECT id FROM workspaces ORDER BY sort ASC, created_at ASC LIMIT 1",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                });
+            let Some(ws) = ws else {
+                return Err("找不到普通工作区".into());
+            };
+            let norm = normalize_url(&url);
+            let exists: bool = core
+                .db
+                .query_row(
+                    "SELECT 1 FROM nodes WHERE workspace_id = ?1 AND profile = 'default' AND norm_url = ?2 AND retained = 1 LIMIT 1",
+                    params![ws, norm],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+            if exists {
+                drop(core);
+                emit_toast(app, "info", "已在收藏中", &title);
+                return Ok(snapshot_now(app));
+            }
+            let arch = archive_group_id(&core.db, &ws)
+                .or_else(|| inbox_group_id(&core.db, &ws))
+                .ok_or_else(|| "找不到默认分组".to_string())?;
+            let now = now_ms();
+            let seq = serde_json::to_string(&vec![url.clone()]).unwrap_or_else(|_| "[]".into());
+            core.db
+                .execute(
+                    "INSERT INTO nodes (id, workspace_id, group_id, parent_id, url, norm_url, title, state, pinned, retained, zoom, profile, url_seq, url_idx, created_at, accessed_at, archived_at, scroll_y, visit_count)
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 'archived', 0, 1, 1.0, 'default', ?7, 0, ?8, ?8, ?8, 0, 1)",
+                    params![new_id("n"), ws, arch, url, norm, title, seq, now],
+                )
+                .map_err(|e| e.to_string())?;
+            drop(core);
+            emit_state(app);
+            emit_toast(
+                app,
+                "success",
+                "已收藏到普通工作区",
+                "这是显式保存，会持久保留；无痕会话本身仍不留记录。",
+            );
+            return Ok(snapshot_now(app));
+        }
+    }
     let mut toast: Option<(bool, String)> = None;
     {
         let st = app.state::<AppState>();
@@ -2824,6 +3861,9 @@ pub async fn switch_workspace(app: AppHandle, id: String) -> Result<Snapshot, St
 
 #[tauri::command]
 pub async fn rename_workspace(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
+    if id == INCOGNITO_WS {
+        return Err("无痕工作区不能重命名".into());
+    }
     {
         let st = app.state::<AppState>();
         let core = st.0.lock().unwrap();
@@ -2840,6 +3880,16 @@ pub async fn rename_workspace(app: AppHandle, id: String, name: String) -> Resul
 pub async fn delete_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
     delete_workspace_internal(&app, &id)?;
     Ok(snapshot_now(&app))
+}
+
+#[tauri::command]
+pub async fn open_incognito(app: AppHandle, url: Option<String>) -> Result<Snapshot, String> {
+    enter_incognito_internal(&app, url.as_deref())
+}
+
+#[tauri::command]
+pub async fn close_incognito(app: AppHandle) -> Result<Snapshot, String> {
+    close_incognito_internal(&app)
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -2960,6 +4010,13 @@ pub async fn history_list(
 ) -> Result<HistoryPage, String> {
     let st = app.state::<AppState>();
     let core = st.0.lock().unwrap();
+    if core.in_incognito() {
+        // Normal history is not shown inside incognito.
+        return Ok(HistoryPage {
+            items: Vec::new(),
+            total: 0,
+        });
+    }
     let offset = offset.unwrap_or(0).max(0);
     let limit = limit.unwrap_or(100).clamp(1, 500);
     let q = query.unwrap_or_default();
@@ -3039,6 +4096,14 @@ pub async fn history_clear(app: AppHandle) -> Result<(), String> {
 pub async fn search(app: AppHandle, query: String) -> SearchResults {
     let st = app.state::<AppState>();
     let core = st.0.lock().unwrap();
+    if core.in_incognito() {
+        // No history or normal-tab suggestions inside incognito; the shell
+        // searches the session's own tabs from the snapshot.
+        return SearchResults {
+            tabs: vec![],
+            history: vec![],
+        };
+    }
     let q = query.trim();
     if q.is_empty() {
         return SearchResults {
@@ -3173,9 +4238,180 @@ pub async fn clear_find(app: AppHandle, id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        download_risk, effective_page_zoom, min_window_width, sanitize_filename, shell_effective_zoom,
-        unique_path, zoom_nudge, WINDOW_MIN_W,
+        build_snapshot, download_risk, effective_page_zoom, min_window_width, sanitize_filename,
+        shell_effective_zoom, unique_path, zoom_nudge, Core, Runtime, INCOGNITO_GROUP,
+        INCOGNITO_WS, WINDOW_MIN_W,
     };
+    use crate::db::{normalize_url, open, DownloadView};
+
+    fn incognito_core() -> Core {
+        let conn = open(std::path::Path::new(":memory:")).unwrap();
+        let mut core = Core::new(conn);
+        core.prev_workspace = Some(core.workspace.clone());
+        core.ensure_incognito();
+        core.workspace = INCOGNITO_WS.to_string();
+        let mut rt = Runtime::incognito("https://example.com/private", None, 1_000);
+        rt.title = "Private Page".into();
+        rt.state = "live".into();
+        core.tabs.insert("p_one".into(), rt);
+        let rt2 = Runtime::incognito("https://example.com/other", Some("p_one".into()), 2_000);
+        core.tabs.insert("p_two".into(), rt2);
+        core.active
+            .insert(INCOGNITO_WS.to_string(), Some("p_one".into()));
+        if let Some(session) = core.incognito.as_mut() {
+            session.downloads.push(DownloadView {
+                id: -1,
+                url: "https://example.com/file.pdf".into(),
+                filename: "file.pdf".into(),
+                path: "/tmp/file.pdf".into(),
+                state: "done".into(),
+                created_at: 3_000,
+                risk: String::new(),
+                risk_reason: String::new(),
+            });
+        }
+        core
+    }
+
+    #[test]
+    fn incognito_snapshot_is_runtime_only_and_leaves_no_db_rows() {
+        let core = incognito_core();
+        let snap = build_snapshot(&core);
+        assert!(snap.incognito_active);
+        assert_eq!(snap.active_workspace, INCOGNITO_WS);
+        assert!(snap.workspaces.iter().any(|w| w.incognito && w.id == INCOGNITO_WS));
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.groups[0].id, INCOGNITO_GROUP);
+        assert_eq!(snap.groups[0].kind, "incognito");
+        assert_eq!(snap.groups[0].nodes.len(), 2);
+        assert!(snap.groups[0].nodes.iter().all(|n| n.incognito));
+        // The shell must never fetch an incognito host's favicon itself.
+        assert!(snap.groups[0].nodes.iter().all(|n| n.favicon.is_empty()));
+        assert!(snap.pinned.is_empty());
+        assert!(snap.closed_tabs.is_empty());
+        assert_eq!(snap.downloads.len(), 1);
+        assert_eq!(snap.downloads[0].id, -1);
+        assert_eq!(snap.counts.live, 1);
+        assert_eq!(snap.counts.cold, 1);
+        // Nothing about the session reached the database.
+        for table in ["nodes", "history", "closed_tabs", "downloads", "site_permissions"] {
+            let n: i64 = core
+                .db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table} must stay empty for incognito");
+        }
+        let ws_rows: i64 = core
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM workspaces WHERE id = ?1",
+                [INCOGNITO_WS],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ws_rows, 0);
+    }
+
+    #[test]
+    fn normal_snapshot_hides_incognito_downloads_but_lists_session() {
+        let mut core = incognito_core();
+        core.workspace = core.prev_workspace.clone().unwrap();
+        let snap = build_snapshot(&core);
+        assert!(snap.incognito_active);
+        assert!(snap.workspaces.iter().any(|w| w.incognito));
+        // Session downloads are not visible from the normal workspace, and
+        // incognito tabs do not appear in its tree.
+        assert!(snap.downloads.is_empty());
+        assert!(snap
+            .groups
+            .iter()
+            .flat_map(|g| g.nodes.iter())
+            .all(|n| !n.incognito));
+    }
+
+    #[test]
+    fn incognito_dedupe_is_scoped_to_the_session() {
+        let core = incognito_core();
+        assert_eq!(
+            core.find_incognito_by_norm(&normalize_url("https://example.com/private/"))
+                .as_deref(),
+            Some("p_one")
+        );
+        assert!(core
+            .find_incognito_by_norm(&normalize_url("https://example.com/never-opened"))
+            .is_none());
+    }
+
+    #[test]
+    fn incognito_keeper_is_most_recent_loaded_tab() {
+        let mut core = incognito_core();
+        // p_one is live in the fixture but has no webview label yet.
+        assert!(core.incognito_keeper_id().is_none());
+        core.tabs.get_mut("p_one").unwrap().label = Some("w1".into());
+        assert!(core.is_last_loaded_incognito("p_one"));
+        assert_eq!(core.incognito_keeper_id().as_deref(), Some("p_one"));
+
+        let rt2 = core.tabs.get_mut("p_two").unwrap();
+        rt2.label = Some("w2".into());
+        rt2.state = "warm".into();
+        rt2.accessed_at = 9_000;
+        assert!(!core.is_last_loaded_incognito("p_one"));
+        assert_eq!(core.incognito_keeper_id().as_deref(), Some("p_two"));
+    }
+
+    #[test]
+    fn closed_incognito_tab_tombstone_covers_late_callbacks() {
+        let mut core = incognito_core();
+        if let Some(session) = core.incognito.as_mut() {
+            session.downloads.push(DownloadView {
+                id: -2,
+                url: "https://example.com/late.bin".into(),
+                filename: "late.bin".into(),
+                path: "/tmp/late.bin".into(),
+                state: "downloading".into(),
+                created_at: 4_000,
+                risk: String::new(),
+                risk_reason: String::new(),
+            });
+            session.download_tabs.insert(-2, "p_one".into());
+        }
+        core.remember_closed_incognito_tab("p_one");
+        assert!(core.was_closed_incognito_tab("p_one"));
+        assert!(core
+            .closed_incognito_downloads
+            .iter()
+            .any(|(tid, url)| tid == "p_one" && url == "https://example.com/late.bin"));
+    }
+
+    #[test]
+    fn forget_tab_ephemera_drops_pending_prompt_ctx_and_grants() {
+        let mut core = incognito_core();
+        core.pending_perms.insert(
+            "pm1".into(),
+            super::PendingPerm {
+                tab_id: "p_one".into(),
+                page_req_id: "r1".into(),
+                origin: "https://example.com".into(),
+                kind: "camera".into(),
+                incognito: true,
+            },
+        );
+        core.pending_ctx = Some(super::PageCtx {
+            tab_id: "p_one".into(),
+            link: "https://example.com/private".into(),
+            img: String::new(),
+            has_sel: false,
+        });
+        core.perm_grants
+            .entry("w1".into())
+            .or_default()
+            .insert("camera".into());
+        let tokens = core.forget_tab_ephemera(&["p_one".to_string()], &["w1".to_string()]);
+        assert_eq!(tokens, vec!["pm1".to_string()]);
+        assert!(core.pending_perms.is_empty());
+        assert!(core.pending_ctx.is_none());
+        assert!(!core.perm_grants.contains_key("w1"));
+    }
 
     #[test]
     fn download_risk_classifies_executables_and_scripts() {
@@ -3235,15 +4471,15 @@ mod tests {
         assert_eq!(effective_page_zoom(0.1, 1.0), 0.5);
         assert!((zoom_nudge(1.0) - 1.001).abs() < 1e-9);
         assert!((zoom_nudge(3.0) - 2.999).abs() < 1e-9);
-        assert!((shell_effective_zoom("standard") - 16.0 / 13.0).abs() < 1e-9);
+        assert!((shell_effective_zoom("standard") - 1.0).abs() < 1e-9);
     }
 
     #[test]
-    fn min_window_width_rises_only_for_larger_tier() {
-        assert_eq!(min_window_width("small"), WINDOW_MIN_W);
-        assert_eq!(min_window_width("standard"), WINDOW_MIN_W);
-        assert_eq!(min_window_width("large"), WINDOW_MIN_W);
-        assert!((min_window_width("larger") - 700.0 * 20.0 / 13.0).abs() < 1e-6);
+    fn min_window_width_stays_at_window_min_for_all_tiers() {
+        // With the 16px shell base, even the largest tier needs only 700 * 1.25 = 875 CSS px.
+        for tier in ["small", "standard", "large", "larger"] {
+            assert_eq!(min_window_width(tier), WINDOW_MIN_W);
+        }
     }
 
     #[test]

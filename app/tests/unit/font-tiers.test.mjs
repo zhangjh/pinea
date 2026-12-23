@@ -49,7 +49,9 @@ test('Rust 字号映射与 UI 档位一致', () => {
       (t.key === 'standard' && dbRs.includes('_ => 16.0,'));
     assert.ok(mapped, `db.rs font_px_of missing ${constName} => ${t.px}.0`);
   }
-  // 默认档位为 standard，对应 16px 浏览器默认字号。
+  // 默认档位为 standard，对应 16px 浏览器默认字号；外壳与网页共用同一基准。
   assert.match(dbRs, /FONT_SIZE_STANDARD\.to_string\(\)/);
-  assert.match(dbRs, /pub const PAGE_BASE_FONT_PX: f64 = 16\.0;/);
+  assert.match(dbRs, /unwrap_or_else\(\|\| FONT_SIZE_STANDARD\.into\(\)\)/);
+  assert.match(dbRs, /pub const BASE_FONT_PX: f64 = 16\.0;/);
+  assert.match(dbRs, /font_px_of\(tier\) \/ BASE_FONT_PX/);
 });

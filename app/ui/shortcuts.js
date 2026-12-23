@@ -44,6 +44,7 @@
       // Ctrl+Shift+= is the '+' behind zoom in.
       if (code('Equal', 'NumpadAdd') || key('=', '+')) return 'zoom_in';
       if (code('KeyT') || key('t')) return 'reopen_closed';
+      if (code('KeyN') || key('n')) return 'new_incognito';
       if (code('KeyR') || key('r')) return 'hard_reload';
       if (code('KeyF') || key('f')) return 'toggle_fullscreen';
       if (code('KeyM') || key('m')) return 'budget';

@@ -58,6 +58,7 @@ test('Ctrl+Shift 组合完整映射', () => {
     [{ code: 'NumpadAdd', key: '+' }, 'zoom_in'],
     [{ code: '', key: '+' }, 'zoom_in'],
     [{ code: 'KeyT', key: 't' }, 'reopen_closed'],
+    [{ code: 'KeyN', key: 'n' }, 'new_incognito'],
     [{ code: 'KeyR', key: 'r' }, 'hard_reload'],
     [{ code: 'KeyM', key: 'm' }, 'budget'],
     [{ code: 'BracketRight', key: '}' }, 'next_tab'],
