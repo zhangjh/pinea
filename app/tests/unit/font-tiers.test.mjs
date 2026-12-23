@@ -21,13 +21,13 @@ function parseUiTiers() {
   return tiers;
 }
 
-test('UI 字号档位为小/中/大/更大 四档，像素 14/16/18/20', () => {
+test('UI 字号档位为小/标准/大/更大 四档，像素 14/16/18/20', () => {
   const tiers = parseUiTiers();
   assert.deepEqual(
     tiers.map((t) => [t.key, t.label, t.px]),
     [
       ['small', '小', 14],
-      ['standard', '中', 16],
+      ['standard', '标准', 16],
       ['large', '大', 18],
       ['larger', '更大', 20],
     ]
@@ -36,7 +36,7 @@ test('UI 字号档位为小/中/大/更大 四档，像素 14/16/18/20', () => {
 
 test('Rust 字号映射与 UI 档位一致', () => {
   const tiers = parseUiTiers();
-  assert.match(dbRs, /pub fn normalize_font_size\(value: &str\) -> String \{\s*match value \{\s*FONT_SIZE_STANDARD \| FONT_SIZE_LARGE \| FONT_SIZE_LARGER => value\.to_string\(\),/);
+  assert.match(dbRs, /pub fn normalize_font_size\(value: &str\) -> String \{\s*match value \{\s*FONT_SIZE_SMALL \| FONT_SIZE_LARGE \| FONT_SIZE_LARGER => value\.to_string\(\),/);
   for (const t of tiers) {
     const constName = `FONT_SIZE_${t.key.toUpperCase()}`;
     assert.ok(
@@ -45,12 +45,13 @@ test('Rust 字号映射与 UI 档位一致', () => {
     );
     const mapped =
       dbRs.includes(`${constName} => ${t.px}.0,`) ||
-      // small is the default arm (`_ => 14.0`) in font_px_of
-      (t.key === 'small' && dbRs.includes('_ => 14.0,'));
+      // standard is the default arm (`_ => 16.0`) in font_px_of
+      (t.key === 'standard' && dbRs.includes('_ => 16.0,'));
     assert.ok(mapped, `db.rs font_px_of missing ${constName} => ${t.px}.0`);
   }
-  // 默认档位为 small，对应 14px；standard 为 16px 浏览器默认字号。
-  assert.match(dbRs, /FONT_SIZE_SMALL\.to_string\(\)/);
-  assert.match(dbRs, /unwrap_or_else\(\|\| FONT_SIZE_SMALL\.into\(\)\)/);
-  assert.match(dbRs, /pub const PAGE_BASE_FONT_PX: f64 = 16\.0;/);
+  // 默认档位为 standard，对应 16px 浏览器默认字号；外壳与网页共用同一基准。
+  assert.match(dbRs, /FONT_SIZE_STANDARD\.to_string\(\)/);
+  assert.match(dbRs, /unwrap_or_else\(\|\| FONT_SIZE_STANDARD\.into\(\)\)/);
+  assert.match(dbRs, /pub const BASE_FONT_PX: f64 = 16\.0;/);
+  assert.match(dbRs, /font_px_of\(tier\) \/ BASE_FONT_PX/);
 });

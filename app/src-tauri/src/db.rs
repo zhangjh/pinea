@@ -78,47 +78,45 @@ pub struct SettingsView {
     pub font_size: String,
 }
 
-/// Font-size tiers. "small" is the default and maps to 14px body text;
-/// "standard" is 16px (browser default page font size); the others are 18/20px.
+/// Font-size tiers. "standard" is the default and maps to 16px body text
+/// (matching the browser default); the others are 14/18/20px.
 pub const FONT_SIZE_SMALL: &str = "small";
 pub const FONT_SIZE_STANDARD: &str = "standard";
 pub const FONT_SIZE_LARGE: &str = "large";
 pub const FONT_SIZE_LARGER: &str = "larger";
 
-/// The shell stylesheet is authored against a 13px body font, so its zoom
-/// factor for a tier is target_px / 13. Scaling the whole shell webview (not
-/// only font-size declarations) keeps padding, gaps and row heights in
-/// proportion to the text instead of leaving larger glyphs cramped.
-pub const SHELL_BASE_FONT_PX: f64 = 13.0;
-/// Page webviews already have a 16px default body font at zoom 1.0.
-pub const PAGE_BASE_FONT_PX: f64 = 16.0;
+/// Both the shell stylesheet and page webviews use a 16px body font at zoom
+/// 1.0, so shell zoom and page scale share one base. Scaling the whole shell
+/// webview (not only font-size declarations) keeps padding, gaps and row
+/// heights in proportion to the text instead of leaving larger glyphs cramped.
+pub const BASE_FONT_PX: f64 = 16.0;
 
 pub fn normalize_font_size(value: &str) -> String {
     match value {
-        FONT_SIZE_STANDARD | FONT_SIZE_LARGE | FONT_SIZE_LARGER => value.to_string(),
-        _ => FONT_SIZE_SMALL.to_string(),
+        FONT_SIZE_SMALL | FONT_SIZE_LARGE | FONT_SIZE_LARGER => value.to_string(),
+        _ => FONT_SIZE_STANDARD.to_string(),
     }
 }
 
 /// Target base font size in CSS px for a tier (14 / 16 / 18 / 20).
 pub fn font_px_of(tier: &str) -> f64 {
     match tier {
-        FONT_SIZE_STANDARD => 16.0,
+        FONT_SIZE_SMALL => 14.0,
         FONT_SIZE_LARGE => 18.0,
         FONT_SIZE_LARGER => 20.0,
-        _ => 14.0,
+        _ => 16.0,
     }
 }
 
-/// Shell webview zoom for a tier so its 13px body renders at target px.
+/// Shell webview zoom for a tier so its 16px body renders at target px.
 pub fn shell_zoom_of(tier: &str) -> f64 {
-    font_px_of(tier) / SHELL_BASE_FONT_PX
+    font_px_of(tier) / BASE_FONT_PX
 }
 
 /// Multiplier applied on top of each page's own zoom so page body text
 /// renders at target px (pages default to 16px at zoom 1.0).
 pub fn page_scale_of(tier: &str) -> f64 {
-    font_px_of(tier) / PAGE_BASE_FONT_PX
+    font_px_of(tier) / BASE_FONT_PX
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -496,7 +494,7 @@ pub fn load_settings(conn: &Connection) -> SettingsView {
             .unwrap_or(180)
             .min(3650),
         font_size: normalize_font_size(
-            &get_setting(conn, "font_size").unwrap_or_else(|| FONT_SIZE_SMALL.into()),
+            &get_setting(conn, "font_size").unwrap_or_else(|| FONT_SIZE_STANDARD.into()),
         ),
     }
 }
@@ -757,14 +755,17 @@ mod tests {
         assert_eq!(normalize_font_size("standard"), "standard");
         assert_eq!(normalize_font_size("large"), "large");
         assert_eq!(normalize_font_size("larger"), "larger");
-        assert_eq!(normalize_font_size("huge"), "small");
+        assert_eq!(normalize_font_size("huge"), "standard");
         assert_eq!(font_px_of("small"), 14.0);
         assert_eq!(font_px_of("standard"), 16.0);
         assert_eq!(font_px_of("large"), 18.0);
         assert_eq!(font_px_of("larger"), 20.0);
-        assert_eq!(font_px_of("unknown"), 14.0);
-        assert!((shell_zoom_of("standard") - 16.0 / 13.0).abs() < 1e-9);
-        assert!((shell_zoom_of("larger") - 20.0 / 13.0).abs() < 1e-9);
+        assert_eq!(font_px_of("unknown"), 16.0);
+        for tier in ["small", "standard", "large", "larger"] {
+            assert!((shell_zoom_of(tier) - page_scale_of(tier)).abs() < 1e-9);
+        }
+        assert_eq!(shell_zoom_of("standard"), 1.0);
+        assert_eq!(shell_zoom_of("larger"), 1.25);
         assert_eq!(page_scale_of("small"), 0.875);
         assert_eq!(page_scale_of("standard"), 1.0);
         assert_eq!(page_scale_of("large"), 1.125);
@@ -783,7 +784,7 @@ mod tests {
         assert_eq!(s.search_engine, "bing");
         assert!(!s.sidebar_collapsed);
         assert_eq!(s.history_days, 180);
-        assert_eq!(s.font_size, "small");
+        assert_eq!(s.font_size, "standard");
 
         set_setting(&conn, "loaded_cap", "999").unwrap();
         set_setting(&conn, "warm_min", "0").unwrap();
@@ -797,7 +798,7 @@ mod tests {
         assert_eq!(s.warm_min, 1);
         assert_eq!(s.cold_min, 2);
         assert_eq!(s.cache_quota_mb, 16384);
-        assert_eq!(s.font_size, "small");
+        assert_eq!(s.font_size, "standard");
         assert!(s.sidebar_collapsed);
         assert_eq!(
             s.whitelist,

@@ -4471,15 +4471,15 @@ mod tests {
         assert_eq!(effective_page_zoom(0.1, 1.0), 0.5);
         assert!((zoom_nudge(1.0) - 1.001).abs() < 1e-9);
         assert!((zoom_nudge(3.0) - 2.999).abs() < 1e-9);
-        assert!((shell_effective_zoom("standard") - 16.0 / 13.0).abs() < 1e-9);
+        assert!((shell_effective_zoom("standard") - 1.0).abs() < 1e-9);
     }
 
     #[test]
-    fn min_window_width_rises_only_for_larger_tier() {
-        assert_eq!(min_window_width("small"), WINDOW_MIN_W);
-        assert_eq!(min_window_width("standard"), WINDOW_MIN_W);
-        assert_eq!(min_window_width("large"), WINDOW_MIN_W);
-        assert!((min_window_width("larger") - 700.0 * 20.0 / 13.0).abs() < 1e-6);
+    fn min_window_width_stays_at_window_min_for_all_tiers() {
+        // With the 16px shell base, even the largest tier needs only 700 * 1.25 = 875 CSS px.
+        for tier in ["small", "standard", "large", "larger"] {
+            assert_eq!(min_window_width(tier), WINDOW_MIN_W);
+        }
     }
 
     #[test]

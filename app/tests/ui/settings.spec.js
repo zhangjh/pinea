@@ -13,9 +13,9 @@ test.describe('设置页', () => {
 
     const opts = page.locator('#s-appearance-card .seg-opt');
     await expect(opts).toHaveCount(4);
-    await expect(opts).toHaveText(['小14px', '中16px', '大18px', '更大20px']);
-    await expect(page.locator('.seg-opt[data-value="small"]')).toHaveClass(/\bon\b/);
-    await expect(page.locator('.seg-opt[data-value="small"]')).toHaveAttribute('aria-pressed', 'true');
+    await expect(opts).toHaveText(['小14px', '标准16px', '大18px', '更大20px']);
+    await expect(page.locator('.seg-opt[data-value="standard"]')).toHaveClass(/\bon\b/);
+    await expect(page.locator('.seg-opt[data-value="standard"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.seg-opt[data-value="large"]')).toHaveAttribute('aria-pressed', 'false');
 
     await expect(page.locator('#set-engine')).toHaveValue('bing');
@@ -30,14 +30,14 @@ test.describe('设置页', () => {
     expect(await lastCall(page, 'update_settings')).toEqual({ patch: { fontSize: 'large' } });
     await expect(page.locator('.seg-opt[data-value="large"]')).toHaveClass(/\bon\b/);
     await expect(page.locator('.seg-opt[data-value="large"]')).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('.seg-opt[data-value="small"]')).not.toHaveClass(/\bon\b/);
-    await expect(page.locator('.seg-opt[data-value="small"]')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.seg-opt[data-value="standard"]')).not.toHaveClass(/\bon\b/);
+    await expect(page.locator('.seg-opt[data-value="standard"]')).toHaveAttribute('aria-pressed', 'false');
   });
 
   test('再次点击当前档位不重复提交', async ({ page }) => {
     await boot(page);
     await page.locator('[data-action="open-settings"]').click();
-    await page.locator('.seg-opt[data-value="small"]').click();
+    await page.locator('.seg-opt[data-value="standard"]').click();
     expect(await callsOf(page, 'update_settings')).toEqual([]);
   });
 
