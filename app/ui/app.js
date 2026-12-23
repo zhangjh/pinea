@@ -73,10 +73,10 @@ const ENGINE_LABEL = { bing: '必应', google: 'Google', duckduckgo: 'DuckDuckGo
 // Font-size tiers; must match db::normalize_font_size / font_px_of. The Rust
 // side turns the tier into shell-webview zoom and page-webview zoom scale, so
 // both the app UI and web content render body text at the chosen px size
-// (small 14 / standard 16 / large 18 / larger 20).
+// (small 14 / standard 16 / large 18 / larger 20); "small" is the default.
 const FONT_TIERS = [
   ['small', '小', 14],
-  ['standard', '标准', 16],
+  ['standard', '中', 16],
   ['large', '大', 18],
   ['larger', '更大', 20],
 ];
@@ -1667,10 +1667,10 @@ function renderSettings() {
 }
 
 function appearanceCardHtml() {
-  const cur = S.snap.settings.font_size || 'standard';
+  const cur = S.snap.settings.font_size || 'small';
   return `<div class="b-card-title">外观</div>
     <div class="b-set-row stack">
-      <div><div class="sl">字号</div><div class="sd">同时作用于应用界面与网页内容，标准 16px 对齐浏览器默认字号</div></div>
+      <div><div class="sl">字号</div><div class="sd">同时作用于应用界面与网页内容，默认小 14px；中 16px 对齐浏览器默认字号</div></div>
       <div class="seg-pick" role="group" aria-label="字号">
         ${FONT_TIERS.map(
           ([key, label, px]) =>

@@ -112,7 +112,7 @@ function makeSnapshot(over = {}) {
       search_engine: 'bing',
       sidebar_collapsed: false,
       history_days: 180,
-      font_size: 'standard',
+      font_size: 'small',
     },
     budget: {
       total_mb: 512,
