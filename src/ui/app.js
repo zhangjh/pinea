@@ -1,6 +1,5 @@
 /* Pinea shell UI — vanilla ES module, no build step. */
-const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+const { invoke, listen } = window.__PINEA__;
 
 const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent || '');
 const MOD = () => (IS_MAC ? '⌘' : 'Ctrl');
@@ -2873,10 +2872,47 @@ async function handleUiCommand(cmd) {
 /* ------------------------------------------------------------------ */
 /* Boot                                                                */
 /* ------------------------------------------------------------------ */
+// Report the runtime's native UA / Client Hints metadata once on boot. On
+// Windows the shell uses it to drop WebView2's extra brand token from tab
+// webviews' Client Hints (see src/rust/shell/webview.rs `ua_hints`); the UA
+// string, versions and every other field stay exactly what the engine
+// reports. Other platforms ignore the report.
+async function reportUaHints() {
+  try {
+    const d = navigator.userAgentData;
+    if (!d || typeof d.getHighEntropyValues !== 'function') return;
+    const hi = await d.getHighEntropyValues([
+      'fullVersionList',
+      'platformVersion',
+      'architecture',
+      'bitness',
+      'model',
+      'wow64',
+      'uaFullVersion',
+    ]);
+    await invoke('report_ua_hints', {
+      ua: navigator.userAgent,
+      brands: d.brands || [],
+      fullVersion: hi.uaFullVersion || '',
+      fullVersionList: hi.fullVersionList || [],
+      platform: d.platform || '',
+      platformVersion: hi.platformVersion || '',
+      architecture: hi.architecture || '',
+      bitness: hi.bitness || '',
+      model: hi.model || '',
+      mobile: !!d.mobile,
+      wow64: !!hi.wow64,
+    });
+  } catch (e) {
+    // Best effort: without it, tabs keep the engine's native hints.
+  }
+}
+
 async function boot() {
   document.body.classList.toggle('mac', IS_MAC);
   initTopbar();
   initWindowChrome();
+  await reportUaHints();
 
   await listen('state-changed', (e) => setSnapshot(e.payload));
   await listen('budget', (e) => {

@@ -5,15 +5,15 @@
 //!
 //! The actual prompt lives in the shell UI. Page scripts reach it through
 //! `pinea-bridge://` navigations (intercepted in `browser::on_navigation`),
-//! which gives us an async request/response channel without exposing Tauri
+//! which gives us an async request/response channel without exposing shell
 //! IPC to remote origins. Native WebKit permission callbacks (camera/mic on
 //! macOS, all kinds on Windows) happen *after* the page-level prompt, so they
 //! only consult the grant recorded for the tab's current document.
 
-use crate::browser::{self, AppState};
+use crate::browser;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use crate::shell::Shell;
 
 pub const KINDS: [&str; 3] = ["camera", "microphone", "geolocation"];
 
@@ -74,34 +74,32 @@ fn set_decision(conn: &rusqlite::Connection, origin: &str, kind: &str, allow: bo
     );
 }
 
-fn eval_answer(app: &AppHandle, tab_id: &str, page_req_id: &str, allow: bool) {
+fn eval_answer(shell: &Shell, tab_id: &str, page_req_id: &str, allow: bool) {
     let js = format!(
         "window.__qzPermAnswer && window.__qzPermAnswer({}, {})",
         serde_json::to_string(page_req_id).unwrap_or_else(|_| "\"\"".into()),
         if allow { "true" } else { "false" }
     );
-    browser::eval_in_tab(app, tab_id, &js);
+    browser::eval_in_tab(shell, tab_id, &js);
 }
 
 /// Origin of the tab's current main-frame document. The page-facing origin in
 /// bridge messages is untrusted; compare against this before reading or
 /// writing decisions so a page cannot ask on behalf of another origin.
-fn actual_origin(app: &AppHandle, tab_id: &str) -> Option<String> {
+fn actual_origin(shell: &Shell, tab_id: &str) -> Option<String> {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(tab_id).and_then(|rt| rt.label.clone())
     }?;
-    let window = app.get_window("main")?;
-    let wv = window.get_webview(&label)?;
-    let url = wv.url().ok()?;
+    let url = shell.with_webview_sync(&label, |wv| wv.url().ok())??;
     normalize_origin(url.as_str())
 }
 
 /// Record a grant for the tab's live webview so the native permission handler
 /// answers `Allow` only when the shell UI actually approved this document.
-pub fn set_grant(app: &AppHandle, tab_id: &str, kind: &str, allow: bool) {
-    let st = app.state::<AppState>();
+pub fn set_grant(shell: &Shell, tab_id: &str, kind: &str, allow: bool) {
+    let st = shell.state();
     let mut core = st.0.lock().unwrap();
     let Some(label) = core.tabs.get(tab_id).and_then(|rt| rt.label.clone()) else {
         return;
@@ -119,8 +117,8 @@ pub fn set_grant(app: &AppHandle, tab_id: &str, kind: &str, allow: bool) {
 /// Native permission callback (wry): camera/mic/geolocation on macOS or
 /// WebView2 on Windows. Only allow when the page already asked the shell and
 /// the user approved for this document.
-pub fn has_grant(app: &AppHandle, label: &str, kind: &str) -> bool {
-    let st = app.state::<AppState>();
+pub fn has_grant(shell: &Shell, label: &str, kind: &str) -> bool {
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     core.perm_grants
         .get(label)
@@ -139,7 +137,7 @@ struct PermReq {
 }
 
 /// `pinea-bridge://perm?d={"id","kind","origin"}` from the injected shim.
-pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
+pub fn handle_bridge(shell: &Shell, tab_id: &str, u: &url::Url) {
     let Some(raw) = u
         .query_pairs()
         .find(|(k, _)| k == "d")
@@ -155,14 +153,14 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
     }
     let valid_kind = KINDS.contains(&req.kind.as_str());
     let claimed = normalize_origin(&req.origin);
-    let actual = actual_origin(app, tab_id);
+    let actual = actual_origin(shell, tab_id);
     if !valid_kind || claimed.is_none() || actual.is_none() || claimed != actual {
-        eval_answer(app, tab_id, &req.id, false);
+        eval_answer(shell, tab_id, &req.id, false);
         return;
     }
     let origin = actual.unwrap();
     let (existing, incognito) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if core.is_incognito_tab(tab_id) {
             let d = core.incognito.as_ref().and_then(|session| {
@@ -178,17 +176,17 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
     };
     match existing.as_deref() {
         Some("allow") => {
-            set_grant(app, tab_id, &req.kind, true);
-            eval_answer(app, tab_id, &req.id, true);
+            set_grant(shell, tab_id, &req.kind, true);
+            eval_answer(shell, tab_id, &req.id, true);
         }
         Some("deny") => {
-            set_grant(app, tab_id, &req.kind, false);
-            eval_answer(app, tab_id, &req.id, false);
+            set_grant(shell, tab_id, &req.kind, false);
+            eval_answer(shell, tab_id, &req.id, false);
         }
         _ => {
             let token = crate::db::new_id("pm");
             {
-                let st = app.state::<AppState>();
+                let st = shell.state();
                 let mut core = st.0.lock().unwrap();
                 core.pending_perms.insert(
                     token.clone(),
@@ -201,7 +199,7 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
                     },
                 );
             }
-            let _ = app.emit(
+            shell.emit(
                 "permission-request",
                 PermissionRequestEvent {
                     token,
@@ -215,10 +213,9 @@ pub fn handle_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
 }
 
 /// Shell UI answered a permission prompt; remember the choice and resume the page.
-#[tauri::command]
-pub async fn answer_permission(app: AppHandle, token: String, allow: bool) -> Result<(), String> {
+pub fn answer_permission(shell: &Shell, token: String, allow: bool) -> Result<(), String> {
     let pending = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let Some(p) = core.pending_perms.remove(&token) else {
             return Ok(());
@@ -234,8 +231,8 @@ pub async fn answer_permission(app: AppHandle, token: String, allow: bool) -> Re
         }
         p
     };
-    set_grant(&app, &pending.tab_id, &pending.kind, allow);
-    eval_answer(&app, &pending.tab_id, &pending.page_req_id, allow);
+    set_grant(shell, &pending.tab_id, &pending.kind, allow);
+    eval_answer(shell, &pending.tab_id, &pending.page_req_id, allow);
     Ok(())
 }
 
@@ -247,17 +244,17 @@ struct GeoReq {
     origin: String,
 }
 
-fn eval_geo(app: &AppHandle, tab_id: &str, req_id: &str, payload: serde_json::Value) {
+fn eval_geo(shell: &Shell, tab_id: &str, req_id: &str, payload: serde_json::Value) {
     let js = format!(
         "window.__qzGeoResult && window.__qzGeoResult({}, {})",
         serde_json::to_string(req_id).unwrap_or_else(|_| "\"\"".into()),
         payload
     );
-    browser::eval_in_tab(app, tab_id, &js);
+    browser::eval_in_tab(shell, tab_id, &js);
 }
 
 /// `pinea-bridge://geo?d={"id","origin"}`: position fix via CoreLocation.
-pub fn handle_geo_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
+pub fn handle_geo_bridge(shell: &Shell, tab_id: &str, u: &url::Url) {
     let Some(raw) = u
         .query_pairs()
         .find(|(k, _)| k == "d")
@@ -272,11 +269,11 @@ pub fn handle_geo_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
         return;
     }
     let claimed = normalize_origin(&req.origin);
-    let actual = actual_origin(app, tab_id);
+    let actual = actual_origin(shell, tab_id);
     let allowed = claimed.is_some()
         && claimed == actual
         && actual.is_some_and(|origin| {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let core = st.0.lock().unwrap();
             if core.is_incognito_tab(tab_id) {
                 core.incognito
@@ -296,7 +293,7 @@ pub fn handle_geo_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
         });
     if !allowed {
         eval_geo(
-            app,
+            shell,
             tab_id,
             &req.id,
             serde_json::json!({ "ok": false, "code": 1, "message": "User denied Geolocation" }),
@@ -304,10 +301,10 @@ pub fn handle_geo_bridge(app: &AppHandle, tab_id: &str, u: &url::Url) {
         return;
     }
     #[cfg(target_os = "macos")]
-    geo::locate(app, tab_id, &req.id);
+    geo::locate(shell, tab_id, &req.id);
     #[cfg(not(target_os = "macos"))]
     eval_geo(
-        app,
+        shell,
         tab_id,
         &req.id,
         serde_json::json!({ "ok": false, "code": 2, "message": "Position unavailable" }),
@@ -503,20 +500,20 @@ mod geo {
         }
     }
 
-    pub fn locate(app: &AppHandle, tab_id: &str, req_id: &str) {
-        let app = app.clone();
+    pub fn locate(shell: &Shell, tab_id: &str, req_id: &str) {
+        let shell = shell.clone();
         let tab_id = tab_id.to_string();
         let req_id = req_id.to_string();
         std::thread::spawn(move || {
             let (tx, rx) = std::sync::mpsc::channel();
-            let a = app.clone();
-            let _ = a.run_on_main_thread(move || {
+            let a = shell.clone();
+            a.run_on_main(move |_ms| {
                 let _ = tx.send(start());
             });
             let started = rx.recv_timeout(Duration::from_secs(3)).ok().flatten();
             if let Some((code, msg)) = started {
                 eval_geo(
-                    &app,
+                    &shell,
                     &tab_id,
                     &req_id,
                     serde_json::json!({ "ok": false, "code": code, "message": msg }),
@@ -526,9 +523,9 @@ mod geo {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if Instant::now() > deadline {
-                    let _ = app.run_on_main_thread(stop);
+                    shell.run_on_main(|_ms| stop());
                     eval_geo(
-                        &app,
+                        &shell,
                         &tab_id,
                         &req_id,
                         serde_json::json!({ "ok": false, "code": 3, "message": "定位超时" }),
@@ -537,16 +534,16 @@ mod geo {
                 }
                 std::thread::sleep(Duration::from_millis(150));
                 let (tx2, rx2) = std::sync::mpsc::channel();
-                let a2 = app.clone();
-                let _ = a2.run_on_main_thread(move || {
+                let a2 = shell.clone();
+                a2.run_on_main(move |_ms| {
                     let _ = tx2.send(poll());
                 });
                 match rx2.recv_timeout(Duration::from_secs(2)) {
                     Ok(Poll::Pending) => continue,
                     Ok(Poll::Pos { lat, lon, acc }) => {
-                        let _ = app.run_on_main_thread(stop);
+                        shell.run_on_main(|_ms| stop());
                         eval_geo(
-                            &app,
+                            &shell,
                             &tab_id,
                             &req_id,
                             serde_json::json!({ "ok": true, "lat": lat, "lon": lon, "acc": acc, "ts": crate::db::now_ms() }),
@@ -554,9 +551,9 @@ mod geo {
                         return;
                     }
                     Ok(Poll::Err(code, msg)) => {
-                        let _ = app.run_on_main_thread(stop);
+                        shell.run_on_main(|_ms| stop());
                         eval_geo(
-                            &app,
+                            &shell,
                             &tab_id,
                             &req_id,
                             serde_json::json!({ "ok": false, "code": code, "message": msg }),

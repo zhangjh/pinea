@@ -1,7 +1,7 @@
 const { defineConfig } = require('@playwright/test');
 
 /*
- * Functional tests drive the real app/ui files through a mocked __TAURI__
+ * Functional tests drive the real src/ui files through a mocked __PINEA__
  * bridge. They use the system Google Chrome (`channel: 'chrome'`) instead of a
  * Playwright-managed browser download: Chrome is installed on dev machines and
  * on GitHub's ubuntu-latest runners.

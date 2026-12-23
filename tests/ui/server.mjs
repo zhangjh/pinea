@@ -1,11 +1,11 @@
-/* Static file server for app/ui used by Playwright tests. */
+/* Static file server for src/ui used by Playwright tests. */
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, '../../ui');
+const root = path.resolve(here, '../../src/ui');
 const port = Number(process.env.PORT || 4173);
 
 const TYPES = {

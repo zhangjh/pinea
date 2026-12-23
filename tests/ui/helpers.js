@@ -1,8 +1,8 @@
-/* Shared Playwright helpers: mock __TAURI__ bridge + boot utilities. */
+/* Shared Playwright helpers: mock __PINEA__ bridge + boot utilities. */
 const { expect } = require('@playwright/test');
 const { makeSnapshot, emptySnapshot, incognitoSnapshot, node, NOW } = require('./fixtures');
 
-/** Inject a stateful fake Tauri bridge before app.js executes. */
+/** Inject a stateful fake __PINEA__ bridge before app.js executes. */
 function installMock(page, snapshot, opts = {}) {
   return page.addInitScript(
     ({ snapshot, opts }) => {
@@ -404,23 +404,18 @@ function installMock(page, snapshot, opts = {}) {
         },
       };
 
-      window.__TAURI__ = {
-        core: {
-          invoke: async (cmd, args = {}) => {
-            state.calls.push({ cmd, args: clone(args) });
-            const h = handlers[cmd];
-            return h ? h(args) : null;
-          },
-          transformCallback: () => 0,
-          convertFileSrc: (p) => p,
+      window.__PINEA__ = {
+        invoke: async (cmd, args = {}) => {
+          state.calls.push({ cmd, args: clone(args) });
+          const h = handlers[cmd];
+          return h ? h(args) : null;
         },
-        event: {
-          listen: async (name, cb) => {
-            (state.listeners[name] = state.listeners[name] || []).push(cb);
-            return () => {};
-          },
-          emit: async () => {},
+        listen: async (name, cb) => {
+          (state.listeners[name] = state.listeners[name] || []).push(cb);
+          return () => {};
         },
+        transformCallback: () => 0,
+        convertFileSrc: (p) => p,
       };
     },
     { snapshot, opts }

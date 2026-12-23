@@ -46,9 +46,9 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VERSION="${TAG#v}"
-          PKG_VERSION="$(node -p "require('./app/package.json').version")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
           if [ "${VERSION}" != "${PKG_VERSION}" ]; then
-            echo "::error::tag ${TAG} 与 app/package.json 中的版本 ${PKG_VERSION} 不一致"
+            echo "::error::tag ${TAG} 与 package.json 中的版本 ${PKG_VERSION} 不一致"
             exit 1
           fi
           if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
@@ -90,9 +90,7 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
-            args: ''
           - platform: macos-latest
-            args: '--target universal-apple-darwin'
     runs-on: ${{ matrix.platform }}
     steps:
       - name: 检出代码
@@ -105,10 +103,9 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: 安装依赖
-        working-directory: app
         run: npm ci
 
       - name: 安装 Rust
@@ -119,11 +116,11 @@ jobs:
       - name: 缓存 Rust 构建
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: app/src-tauri -> target
+          workspaces: src -> target
 
-      - name: 构建安装包
-        working-directory: app
-        run: npm run tauri -- build ${{ matrix.args }}
+      # cargo build 只产出裸可执行文件；安装包（NSIS/dmg）、签名与公证流水线尚未重建。
+      - name: 构建可执行文件
+        run: cargo build --release --locked
 
       - name: 上传安装包到 pinea-site Release
         shell: bash
@@ -134,15 +131,16 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          mkdir -p dist
           files=()
           if [ "${PLATFORM}" = "windows-latest" ]; then
-            files+=(app/src-tauri/target/release/bundle/nsis/*-setup.exe)
+            out="dist/pinea-${TAG}-windows-x64.exe"
+            cp target/release/pinea.exe "${out}"
+            files+=("${out}")
           else
-            files+=(app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
-          fi
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "::error::未找到 ${PLATFORM} 的构建产物"
-            exit 1
+            out="dist/pinea-${TAG}-macos-${RUNNER_ARCH}"
+            cp target/release/pinea "${out}"
+            files+=("${out}")
           fi
           printf '待上传：%s\n' "${files[@]}"
           gh release upload "${TAG}" "${files[@]}" --repo "${SITE_REPO}" --clobber

@@ -38,10 +38,10 @@ jobs:
       - name: 缓存 Rust 构建
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: app/src-tauri -> target
+          workspaces: src -> target
 
       - name: 运行 cargo test
-        run: cargo test --locked --lib --manifest-path app/src-tauri/Cargo.toml
+        run: cargo test --locked --lib --manifest-path src/Cargo.toml
 
   ui-tests:
     name: 前端功能测试
@@ -55,10 +55,9 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: 安装依赖
-        working-directory: app
         run: npm ci
 
       # Tests launch the system Google Chrome (playwright `channel: 'chrome'`),
@@ -67,11 +66,9 @@ jobs:
         run: google-chrome --version
 
       - name: 单元测试（shortcuts 映射表、字号档位一致性）
-        working-directory: app
         run: npm run test:unit
 
       - name: UI 功能测试（Playwright）
-        working-directory: app
         run: npm run test:ui
 
       - name: 上传失败报告
@@ -80,6 +77,6 @@ jobs:
         with:
           name: playwright-report
           path: |
-            app/playwright-report/
-            app/test-results/
+            playwright-report/
+            test-results/
           retention-days: 7

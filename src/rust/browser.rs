@@ -1,6 +1,5 @@
 use crate::db::*;
 use crate::gc;
-use crate::inject::{BRIDGE_JS, PERM_JS, PROBE_JS};
 use crate::perm::{self, PendingPerm};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -9,11 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::webview::{
-    DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
-    WebviewBuilder,
-};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, Window};
+use crate::shell::Shell;
+use crate::shell::webview::{self, TabSpec};
 
 /// Base shell layout in CSS px at shell zoom 1.0. The effective shell zoom
 /// (font-size tier × start-page zoom) is applied to the shell webview, so the
@@ -27,7 +23,7 @@ pub const INCOGNITO_WS: &str = "__incognito__";
 /// Synthetic group id holding every incognito tab.
 pub const INCOGNITO_GROUP: &str = "__incognito_group__";
 
-/// Base window minimum in logical px (matches tauri.conf.json).
+/// Base window minimum in logical px (matches shell/window.rs).
 pub const WINDOW_MIN_W: f64 = 1040.0;
 pub const WINDOW_MIN_H: f64 = 660.0;
 /// Narrowest shell viewport (CSS px) that still fits the sidebar plus the
@@ -80,52 +76,39 @@ static APPLIED_MIN_W: AtomicU64 = AtomicU64::new((WINDOW_MIN_W * 100.0) as u64);
 /// Only touches the window minimum when it actually changes: tao implements
 /// `set_min_inner_size` by re-applying the current inner size via
 /// `SetWindowPos`, which silently drops the maximized state on Windows.
-pub fn apply_shell_zoom(app: &AppHandle) {
+pub fn apply_shell_zoom(shell: &Shell) {
     let (zoom, min_w) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let min_w = min_window_width(&load_settings(&core.db).font_size);
         (core.ui_zoom, min_w)
     };
-    if let Some(window) = app.get_window("main") {
-        let min_key = (min_w * 100.0).round() as u64;
-        if APPLIED_MIN_W.load(Ordering::Relaxed) != min_key {
-            APPLIED_MIN_W.store(min_key, Ordering::Relaxed);
-            let was_maximized = window.is_maximized().unwrap_or(false);
-            let _ = window.set_min_size(Some(LogicalSize::new(min_w, WINDOW_MIN_H)));
-            if was_maximized {
-                // Undo the implicit restore done by set_min_inner_size.
-                let _ = window.maximize();
-            }
-        }
-        if let Some(wv) = window.get_webview("main") {
-            let _ = wv.set_zoom(zoom);
-        }
+    let min_key = (min_w * 100.0).round() as u64;
+    if APPLIED_MIN_W.load(Ordering::Relaxed) != min_key {
+        APPLIED_MIN_W.store(min_key, Ordering::Relaxed);
+        crate::shell::window::set_min_inner_size(shell, min_w, WINDOW_MIN_H);
     }
+    shell.set_zoom("main", zoom);
 }
 
 /// Re-apply the effective zoom to every loaded page webview, e.g. after the
 /// font-size tier changes, so open pages resize without waiting for a reload.
-fn reapply_all_page_zooms(app: &AppHandle) {
-    let (entries, scale, window) = {
-        let st = app.state::<AppState>();
+fn reapply_all_page_zooms(shell: &Shell) {
+    let entries: Vec<(String, f64)> = {
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let scale = page_scale_of(&core);
-        let items: Vec<(String, f64)> = core
-            .tabs
+        core.tabs
             .iter()
             .filter_map(|(id, rt)| {
-                rt.label.clone().map(|label| (label, core.tab_zoom(id)))
+                rt.label
+                    .clone()
+                    .map(|label| (label, effective_page_zoom(core.tab_zoom(id), scale)))
             })
-            .collect();
-        (items, scale, app.get_window("main"))
+            .collect()
     };
-    if let Some(window) = window {
-        for (label, tab_zoom) in entries {
-            if let Some(wv) = window.get_webview(&label) {
-                let _ = wv.set_zoom(effective_page_zoom(tab_zoom, scale));
-            }
-        }
+    for (label, z) in entries {
+        shell.set_zoom(&label, z);
     }
 }
 
@@ -150,6 +133,10 @@ pub struct Runtime {
     /// Per-webview bridge key token (also embedded in KEYS_JS). Kept here so
     /// the debug E2E driver can replay the real `pinea-bridge://key` path.
     pub key_token: Option<String>,
+    /// Per-webview token embedded in the window.close shim (script-opened tabs).
+    pub close_token: Option<String>,
+    /// True when the tab was created by a page's window.open / target=_blank.
+    pub script_opened: bool,
     /// Row id of the history entry for the current document, used to backfill
     /// the title and to collapse reloads into the same visit.
     pub last_history_id: Option<i64>,
@@ -162,24 +149,6 @@ pub struct Runtime {
     pub parent_id: Option<String>,
     pub created_at: i64,
     pub accessed_at: i64,
-}
-
-/// Sites often sniff for an embedded WebView and serve degraded pages or
-/// forced HTTP redirects (which loop forever under WebKit's HTTPS upgrades).
-/// Present a normal desktop browser UA instead of the bare WebKit token.
-fn default_user_agent() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    }
 }
 
 impl Runtime {
@@ -207,6 +176,8 @@ impl Runtime {
             nav_streak_at: 0,
             load_started_at: 0,
             key_token: None,
+            close_token: None,
+            script_opened: false,
             last_history_id: None,
             incognito: false,
             title: n.title.clone(),
@@ -236,6 +207,8 @@ impl Runtime {
             nav_streak_at: 0,
             load_started_at: 0,
             key_token: None,
+            close_token: None,
+            script_opened: false,
             last_history_id: None,
             incognito: true,
             title: domain_of(url),
@@ -503,41 +476,38 @@ impl Core {
     }
 }
 
-pub fn bounds_for(
-    window: &Window,
-    sidebar_w: f64,
-    ui_zoom: f64,
-) -> (LogicalPosition<f64>, LogicalSize<f64>) {
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let size = window.inner_size().unwrap_or_default();
-    let w = size.width as f64 / scale;
-    let h = size.height as f64 / scale;
+pub fn bounds_for(shell: &Shell, sidebar_w: f64, ui_zoom: f64) -> (f64, f64, f64, f64) {
+    let info = shell.window_info();
+    let w = info.width;
+    let h = info.height;
     let top_h = TOPBAR_H * ui_zoom;
     (
-        LogicalPosition::new(sidebar_w, top_h),
-        LogicalSize::new((w - sidebar_w).max(120.0), (h - top_h).max(120.0)),
+        sidebar_w,
+        top_h,
+        (w - sidebar_w).max(120.0),
+        (h - top_h).max(120.0),
     )
 }
 
-pub fn snapshot_now(app: &AppHandle) -> Snapshot {
-    let st = app.state::<AppState>();
+pub fn snapshot_now(shell: &Shell) -> Snapshot {
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     build_snapshot(&core)
 }
 
-pub fn emit_state(app: &AppHandle) {
-    let snap = snapshot_now(app);
-    let _ = app.emit("state-changed", snap);
+pub fn emit_state(shell: &Shell) {
+    let snap = snapshot_now(shell);
+    let _ = shell.emit("state-changed", snap);
 }
 
-pub fn emit_permission_cancelled(app: &AppHandle, tokens: Vec<String>) {
+pub fn emit_permission_cancelled(shell: &Shell, tokens: Vec<String>) {
     if !tokens.is_empty() {
-        let _ = app.emit("permission-cancelled", tokens);
+        let _ = shell.emit("permission-cancelled", tokens);
     }
 }
 
-pub fn emit_toast(app: &AppHandle, kind: &str, title: &str, text: &str) {
-    let _ = app.emit(
+pub fn emit_toast(shell: &Shell, kind: &str, title: &str, text: &str) {
+    let _ = shell.emit(
         "toast",
         serde_json::json!({ "kind": kind, "title": title, "text": text }),
     );
@@ -823,282 +793,75 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
 // Webview creation & page event handlers
 // ---------------------------------------------------------------------------
 
-/// Shared non-persistent data store for the incognito session (macOS).
-///
-/// wry's `incognito` flag is ignored when a custom `WKWebViewConfiguration`
-/// is supplied (it uses the configuration's own data store), and Pinea always
-/// supplies one for `_mediaCaptureEnabled` — so the store is set here by
-/// hand. One store object is shared by every incognito webview, which gives
-/// Chrome's semantics: incognito tabs share one login state, cold-storing a
-/// tab (destroying its webview) keeps the session, and dropping the store
-/// when the session closes wipes cookies/storage. The retained pointer is
-/// only ever dereferenced on the main thread (`build` below and the release
-/// dispatched by `drop_incognito_store`).
-#[cfg(target_os = "macos")]
-static INCOGNITO_STORE: Mutex<Option<usize>> = Mutex::new(None);
-
-#[cfg(target_os = "macos")]
-fn incognito_store(
-    mtm: objc2::MainThreadMarker,
-) -> objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore> {
-    use objc2::rc::Retained;
-    use objc2_web_kit::WKWebsiteDataStore;
-    let mut slot = INCOGNITO_STORE.lock().unwrap();
-    if let Some(raw) = *slot {
-        // SAFETY: pointer was retained when stored and is only used here on
-        // the main thread; clone bumps the retain count for the caller.
-        let store = unsafe { Retained::from_raw(raw as *mut WKWebsiteDataStore) }
-            .expect("incognito store pointer");
-        let cloned = store.clone();
-        std::mem::forget(store);
-        return cloned;
-    }
-    // SAFETY: main-thread only, as documented on `INCOGNITO_STORE`.
-    let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
-    *slot = Some(Retained::into_raw(store.clone()) as usize);
-    store
-}
-
-/// Release the shared incognito store. Called when the session closes, after
-/// its webviews are gone; the actual release runs on the main thread.
-pub fn drop_incognito_store(app: &AppHandle) {
-    #[cfg(target_os = "macos")]
-    {
-        let raw = INCOGNITO_STORE.lock().unwrap().take();
-        if let Some(raw) = raw {
-            let _ = app.run_on_main_thread(move || {
-                // SAFETY: balances the retain taken in `incognito_store`.
-                unsafe {
-                    drop(objc2::rc::Retained::from_raw(
-                        raw as *mut objc2_web_kit::WKWebsiteDataStore,
-                    ));
-                }
-            });
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-    }
-}
-
-/// macOS webview configuration:
-/// - WKWebView disables `getUserMedia` unless `_mediaCaptureEnabled` is opted
-///   in (`WebKit` then asks our `on_permission_request` handler, which only
-///   grants what the user approved in the shell prompt).
-/// - Third-party cookies: WKWebView's ITP default already blocks them (the
-///   private relax switch is deliberately never called). Windows blocks them
-///   with `WIN_BROWSER_ARGS` on the webview builder.
-/// - Incognito webviews get the session's shared non-persistent data store
-///   (see `incognito_store`); wry would otherwise ignore its incognito flag
-///   because a custom configuration is supplied.
-#[cfg(target_os = "macos")]
-fn make_mac_config(
-    app: &AppHandle,
-    incognito: bool,
-) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
-    use objc2::runtime::Bool;
-    use objc2::MainThreadMarker;
-    use objc2_web_kit::WKWebViewConfiguration;
-
-    fn build(incognito: bool) -> Option<objc2::rc::Retained<WKWebViewConfiguration>> {
-        let mtm = MainThreadMarker::new()?;
-        let cfg = unsafe { WKWebViewConfiguration::new(mtm) };
-        unsafe {
-            let _: () = objc2::msg_send![&*cfg, _setMediaCaptureEnabled: Bool::YES];
-        }
-        if incognito {
-            // SAFETY: main-thread only; the store outlives the config via
-            // the session's retained reference in `INCOGNITO_STORE`.
-            unsafe { cfg.setWebsiteDataStore(&incognito_store(mtm)) };
-        }
-        Some(cfg)
-    }
-
-    if MainThreadMarker::new().is_some() {
-        return build(incognito);
-    }
-    // `WKWebViewConfiguration` is main-thread-only; create it there and hand
-    // ownership over as a raw pointer (Tauri sends the builder to the main
-    // thread before creating the webview).
-    struct SendCfg(*mut WKWebViewConfiguration);
-    // SAFETY: the pointer is only dereferenced on the main thread.
-    unsafe impl Send for SendCfg {}
-    let (tx, rx) = std::sync::mpsc::channel::<SendCfg>();
-    let a = app.clone();
-    let _ = a.run_on_main_thread(move || {
-        if let Some(c) = build(incognito) {
-            let _ = tx.send(SendCfg(objc2::rc::Retained::into_raw(c)));
-        }
-    });
-    let raw = rx.recv_timeout(std::time::Duration::from_secs(3)).ok()?;
-    unsafe { objc2::rc::Retained::from_raw(raw.0) }
-}
-
 fn create_webview(
-    app: &AppHandle,
+    shell: &Shell,
     id: &str,
     url: &str,
     label: &str,
     zoom: f64,
 ) -> Result<(), String> {
-    let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
-    let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
-    let (sidebar_w, ui_zoom, page_scale, incognito) = {
-        let st = app.state::<AppState>();
+    let (sidebar_w, ui_zoom, page_scale, incognito, script_opened, overlay) = {
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         (
             core.sidebar_w,
             core.ui_zoom,
             page_scale_of(&core),
             core.is_incognito_tab(id),
+            core.tabs.get(id).map(|rt| rt.script_opened).unwrap_or(false),
+            core.overlay,
         )
     };
-    let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
-
-    let a_pl = app.clone();
-    let id_pl = id.to_string();
-    let a_nav = app.clone();
-    let id_nav = id.to_string();
-    let a_title = app.clone();
-    let id_title = id.to_string();
-    let a_nw = app.clone();
-    let id_nw = id.to_string();
-    let a_dl = app.clone();
-    let id_dl = id.to_string();
-    let a_dl2 = app.clone();
-    let id_dl2 = id.to_string();
-    let a_perm = app.clone();
-    // Per-webview token so a page cannot forge `pinea-bridge://key` navigations
-    // to drive browser commands; only the injected KEYS_JS closure knows it.
+    let bounds = bounds_for(shell, sidebar_w, ui_zoom);
+    // Per-webview tokens: the key token is embedded only in KEYS_JS, the close
+    // token only in the window.close shim of script-opened tabs.
     let key_token = fresh_key_token();
-    let key_tok = key_token.clone();
-
-    let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed))
-        .user_agent(default_user_agent())
-        .initialization_script(PROBE_JS)
-        .initialization_script(PERM_JS)
-        .initialization_script(BRIDGE_JS)
-        .zoom_hotkeys_enabled(false)
-        // Windows: hand Ctrl+F/P/R/D and friends to the page's keydown handler
-        // (KEYS_JS -> bridge) instead of letting WebView2 consume them.
-        .browser_accelerator_keys(false)
-        .disable_drag_drop_handler()
-        // Windows: WebView2 InPrivate mode. macOS: wry ignores this when a
-        // custom configuration is supplied, so `make_mac_config` sets the
-        // shared non-persistent store itself; the flag still covers the
-        // fallback path where no custom configuration could be built.
-        .incognito(incognito)
-        .devtools(true);
-    #[cfg(not(target_os = "macos"))]
-    let builder = builder.initialization_script(
-        crate::inject::KEYS_JS.replace("__PINEA_KEY_TOKEN__", &key_token),
-    );
-    #[cfg(target_os = "windows")]
-    let builder = builder.additional_browser_args(WIN_BROWSER_ARGS);
-    let builder = builder
-        .on_page_load(move |_wv, payload| match payload.event() {
-            PageLoadEvent::Started => on_load_started(&a_pl, &id_pl, payload.url().as_str()),
-            PageLoadEvent::Finished => on_load_finished(&a_pl, &id_pl),
-        })
-        .on_navigation(move |u| {
-            if u.scheme() == "pinea-bridge" {
-                if u.host_str() == Some("key") {
-                    handle_key_bridge(&a_nav, &key_tok, u);
-                } else {
-                    handle_bridge(&a_nav, &id_nav, u);
-                }
-                false
-            } else {
-                true
-            }
-        })
-        .on_document_title_changed(move |_wv, title| on_title(&a_title, &id_title, &title))
-        .on_new_window(move |u, _features| {
-            let app = a_nw.clone();
-            let src = id_nw.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = open_url_internal(
-                    &app,
-                    u.as_str(),
-                    OpenOpts {
-                        parent_id: Some(src),
-                        force_new: false,
-                        group_id: None,
-                        workspace_id: None,
-                        incognito,
-                        force_normal: false,
-                    },
-                );
-            });
-            NewWindowResponse::Deny
-        })
-        .on_download(move |_wv, event| match event {
-            DownloadEvent::Requested { url, destination } => {
-                // WKWebView already resolves Content-Disposition / suggested filenames here.
-                let suggested = destination
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.to_string());
-                match prepare_download(&a_dl, &id_dl, url.as_str(), suggested.as_deref()) {
-                    Some(path) => {
-                        *destination = path;
-                        true
-                    }
-                    None => false,
-                }
-            }
-            DownloadEvent::Finished { url, success, .. } => {
-                finish_download(&a_dl2, &id_dl2, url.as_str(), success);
-                true
-            }
-            _ => true,
-        })
-        .on_permission_request(move |wv, kind| {
-            let kind = match kind {
-                PermissionKind::Camera => "camera",
-                PermissionKind::Microphone => "microphone",
-                PermissionKind::Geolocation => "geolocation",
-                // Notifications are always denied; every other kind defaults to deny.
-                _ => return PermissionResponse::Deny,
-            };
-            // WebKit only asks after the page-level shim got the user's answer;
-            // the grant is scoped to this document and cleared on navigation.
-            if perm::has_grant(&a_perm, wv.label(), kind) {
-                PermissionResponse::Allow
-            } else {
-                PermissionResponse::Deny
-            }
-        });
-
-    #[cfg(target_os = "macos")]
-    let builder = match make_mac_config(app, incognito) {
-        Some(cfg) => builder.with_webview_configuration(cfg),
-        None => builder,
+    let close_token = fresh_key_token();
+    let spec = TabSpec {
+        id: id.to_string(),
+        label: label.to_string(),
+        url: url.to_string(),
+        effective_zoom: effective_page_zoom(zoom, page_scale),
+        incognito,
+        key_token: key_token.clone(),
+        close_token: close_token.clone(),
+        script_opened,
+        bounds,
     };
-    window
-        .add_child(builder, pos, size)
-        .map_err(|e| e.to_string())?;
+    let build_label = label.to_string();
+    let a = shell.clone();
+    // tao/wry webviews may only be created on the main thread; the caller runs
+    // on a worker thread (IPC dispatch / event queue), so post and wait.
+    let res = match shell.run_on_main_sync(move |ms| -> Result<(), String> {
+        let crate::shell::MainState {
+            window,
+            webviews,
+            web_context,
+            ..
+        } = ms;
+        let window = window.as_ref().ok_or_else(|| "主窗口不存在".to_string())?;
+        let wv = webview::build_tab_webview(&a, window, spec, web_context)?;
+        if overlay {
+            // Keep background-created tabs hidden while the overlay is open.
+            let _ = wv.set_visible(false);
+        }
+        webviews.insert(build_label, wv);
+        Ok(())
+    }) {
+        Some(r) => r,
+        None => Err("主线程调度失败".to_string()),
+    };
+    res?;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if let Some(rt) = core.tabs.get_mut(id) {
             rt.key_token = Some(key_token);
+            rt.close_token = Some(close_token);
         }
-    }
-    if let Some(wv) = window.get_webview(label) {
-        let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
     }
     Ok(())
 }
-
-/// Chromium flags for Windows webviews. `--test-third-party-cookie-phaseout`
-/// blocks third-party cookies (WebView2's tracking prevention only filters
-/// known trackers); the disable-features list mirrors wry's default because
-/// `additional_browser_args` replaces it instead of appending.
-#[cfg(target_os = "windows")]
-const WIN_BROWSER_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --test-third-party-cookie-phaseout";
 
 #[derive(Deserialize, Default)]
 struct BridgeCtxMsg {
@@ -1111,11 +874,11 @@ struct BridgeCtxMsg {
 }
 
 /// Page-initiated bridge events arrive as blocked `pinea-bridge://` navigations.
-fn handle_bridge(app: &AppHandle, id: &str, u: &url::Url) {
+pub(crate) fn handle_bridge(shell: &Shell, id: &str, u: &url::Url) {
     match u.host_str() {
-        Some("ctx") => handle_ctx_bridge(app, id, u),
-        Some("perm") => perm::handle_bridge(app, id, u),
-        Some("geo") => perm::handle_geo_bridge(app, id, u),
+        Some("ctx") => handle_ctx_bridge(shell, id, u),
+        Some("perm") => perm::handle_bridge(shell, id, u),
+        Some("geo") => perm::handle_geo_bridge(shell, id, u),
         _ => {}
     }
 }
@@ -1136,7 +899,7 @@ struct BridgeKeyMsg {
 ///
 /// The token is generated per webview and only embedded in the injected
 /// script's closure, so page script cannot forge bridge navigations.
-fn handle_key_bridge(app: &AppHandle, expect_token: &str, u: &url::Url) {
+pub(crate) fn handle_key_bridge(shell: &Shell, expect_token: &str, u: &url::Url) {
     let raw = u
         .query_pairs()
         .find(|(k, _)| k == "d")
@@ -1146,11 +909,11 @@ fn handle_key_bridge(app: &AppHandle, expect_token: &str, u: &url::Url) {
     if msg.t != expect_token || msg.id.is_empty() {
         return;
     }
-    let a = app.clone();
-    let _ = app.run_on_main_thread(move || crate::handle_menu(&a, &msg.id));
+    let s = shell.clone();
+    crate::shell::runtime::spawn_blocking(move || crate::handle_menu(&s, &msg.id));
 }
 
-fn handle_ctx_bridge(app: &AppHandle, id: &str, u: &url::Url) {
+fn handle_ctx_bridge(shell: &Shell, id: &str, u: &url::Url) {
     let raw = u
         .query_pairs()
         .find(|(k, _)| k == "d")
@@ -1158,7 +921,7 @@ fn handle_ctx_bridge(app: &AppHandle, id: &str, u: &url::Url) {
         .unwrap_or_default();
     let msg: BridgeCtxMsg = serde_json::from_str(&raw).unwrap_or_default();
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         core.pending_ctx = Some(PageCtx {
             tab_id: id.to_string(),
@@ -1167,42 +930,68 @@ fn handle_ctx_bridge(app: &AppHandle, id: &str, u: &url::Url) {
             has_sel: msg.sel,
         });
     }
-    let a = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        crate::ctxmenu::show_page_menu(&a);
+    let s = shell.clone();
+    crate::shell::runtime::spawn_blocking(move || {
+        crate::ctxmenu::show_page_menu(&s);
     });
 }
 
+/// `pinea-bridge://close?d={"t"}` from the injected window.close shim.
+/// Only honoured for script-opened tabs whose per-webview token matches;
+/// closes through the normal tab-close path (never destroys the OS window).
+pub fn handle_close_bridge(shell: &Shell, label: &str, expect_token: &str, u: &url::Url) {
+    let raw = u
+        .query_pairs()
+        .find(|(k, _)| k == "d")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
+    let msg: BridgeKeyMsg = serde_json::from_str(&raw).unwrap_or_default();
+    if msg.t != expect_token {
+        return;
+    }
+    let tab_id = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        core.label_map.get(label).cloned().and_then(|id| {
+            let ok = core
+                .tabs
+                .get(&id)
+                .map(|rt| rt.script_opened && rt.label.as_deref() == Some(label))
+                .unwrap_or(false);
+            if ok { Some(id) } else { None }
+        })
+    };
+    if let Some(id) = tab_id {
+        let _ = close_tab_internal(shell, &id, false);
+    }
+}
+
 #[cfg(debug_assertions)]
-pub fn tab_label_of(app: &AppHandle, id: &str) -> Option<String> {
-    let st = app.state::<AppState>();
+pub fn tab_label_of(shell: &Shell, id: &str) -> Option<String> {
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     core.tabs.get(id).and_then(|r| r.label.clone())
 }
 
-pub fn eval_in_tab(app: &AppHandle, id: &str, js: &str) {
+pub fn eval_in_tab(shell: &Shell, id: &str, js: &str) {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(id).and_then(|r| r.label.clone())
     };
-    if let (Some(label), Some(window)) = (label, app.get_window("main")) {
-        if let Some(wv) = window.get_webview(&label) {
-            let _ = wv.eval(js);
-        }
+    if let Some(label) = label {
+        shell.eval(&label, js);
     }
 }
 
-pub fn print_tab(app: &AppHandle, id: &str) {
+pub fn print_tab(shell: &Shell, id: &str) {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(id).and_then(|r| r.label.clone())
     };
-    if let (Some(label), Some(window)) = (label, app.get_window("main")) {
-        if let Some(wv) = window.get_webview(&label) {
-            let _ = wv.print();
-        }
+    if let Some(label) = label {
+        shell.print(&label);
     }
 }
 
@@ -1210,13 +999,13 @@ pub fn print_tab(app: &AppHandle, id: &str) {
 /// `on_navigation` hook (WKWebView calls the policy delegate for iframes too),
 /// but only main-frame loads reach `on_page_load`, so tab state, history and
 /// document-scoped permission grants are updated here.
-fn on_load_started(app: &AppHandle, id: &str, url: &str) {
+pub(crate) fn on_load_started(shell: &Shell, id: &str, url: &str) {
     let now = now_ms();
     let mut changed = false;
     let mut blocked = false;
     let mut clear_grants: Option<String> = None;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let Some(rt) = core.tabs.get_mut(id) else {
             return;
@@ -1282,14 +1071,14 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
         }
     }
     if let Some(label) = clear_grants {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         st.0.lock().unwrap().perm_grants.remove(&label);
     }
     if blocked {
-        stop_tab(app, id);
-        emit_state(app);
+        stop_tab(shell, id);
+        emit_state(shell);
         emit_toast(
-            app,
+            shell,
             "info",
             "已停止循环跳转",
             "该页面在短时间内反复重定向，已暂停加载。",
@@ -1297,13 +1086,13 @@ fn on_load_started(app: &AppHandle, id: &str, url: &str) {
         return;
     }
     if changed {
-        emit_state(app);
+        emit_state(shell);
     }
 }
 
-fn on_load_finished(app: &AppHandle, id: &str) {
+pub(crate) fn on_load_finished(shell: &Shell, id: &str) {
     let (label, zoom, page_scale) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let incognito = core.is_incognito_tab(id);
         if let Some(rt) = core.tabs.get_mut(id) {
@@ -1331,24 +1120,19 @@ fn on_load_finished(app: &AppHandle, id: &str) {
     // NavigationStarting (the pinea-bridge key path) do NOT reach this hook
     // on WebView2 — zoom_internal handles that case with a delayed re-apply.
     if let Some(label) = label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                let eff = effective_page_zoom(zoom, page_scale);
-                let _ = wv.set_zoom(zoom_nudge(eff));
-                let _ = wv.set_zoom(eff);
-            }
-        }
+        let eff = effective_page_zoom(zoom, page_scale);
+        shell.zoom_twice(&label, zoom_nudge(eff), eff);
     }
-    emit_state(app);
+    emit_state(shell);
 }
 
-fn on_title(app: &AppHandle, id: &str, title: &str) {
+pub(crate) fn on_title(shell: &Shell, id: &str, title: &str) {
     let title = title.trim();
     if title.is_empty() {
         return;
     }
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if core.is_incognito_tab(id) {
             // Title lives in runtime only; nothing is backfilled anywhere.
@@ -1361,13 +1145,13 @@ fn on_title(app: &AppHandle, id: &str, title: &str) {
             };
             drop(core);
             if changed {
-                emit_state(app);
+                emit_state(shell);
             }
             return;
         }
     }
     let changed = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let old: Option<String> = core
             .db
@@ -1399,20 +1183,18 @@ fn on_title(app: &AppHandle, id: &str, title: &str) {
         }
     };
     if changed {
-        emit_state(app);
+        emit_state(shell);
     }
 }
 
-fn stop_tab(app: &AppHandle, id: &str) {
+fn stop_tab(shell: &Shell, id: &str) {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(id).and_then(|r| r.label.clone())
     };
-    if let (Some(label), Some(window)) = (label, app.get_window("main")) {
-        if let Some(wv) = window.get_webview(&label) {
-            let _ = wv.eval("try { window.stop(); } catch (e) {}");
-        }
+    if let Some(label) = label {
+        shell.eval(&label, "try { window.stop(); } catch (e) {}");
     }
 }
 
@@ -1434,11 +1216,15 @@ pub struct OpenOpts {
     /// current workspace is incognito (the "open in normal workspace" action).
     #[serde(default)]
     pub force_normal: bool,
+    /// True for tabs opened from a page (window.open / target=_blank); they
+    /// get the window.close bridge shim.
+    #[serde(default)]
+    pub script_opened: bool,
 }
 
-pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<Snapshot, String> {
+pub fn open_url_internal(shell: &Shell, raw: &str, opts: OpenOpts) -> Result<Snapshot, String> {
     let resolved = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
         resolve_input(raw, &engine).ok_or_else(|| "地址为空".to_string())?
@@ -1452,7 +1238,7 @@ pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<S
     } else if opts.incognito {
         true
     } else {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         opts.parent_id
             .as_deref()
@@ -1461,14 +1247,14 @@ pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<S
             || (opts.workspace_id.is_none() && core.in_incognito())
     };
     if want_incognito {
-        return open_incognito_url_internal(app, &resolved, &opts);
+        return open_incognito_url_internal(shell, &resolved, &opts);
     }
 
     let target_id: String;
     let mut existing: Option<String> = None;
     let now = now_ms();
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let ws = opts
             .workspace_id
@@ -1509,7 +1295,7 @@ pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<S
     if let Some(fid) = existing {
         // Existing node: restore if archived, then activate.
         {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let core = st.0.lock().unwrap();
             let stt: Option<String> = core
                 .db
@@ -1519,29 +1305,29 @@ pub fn open_url_internal(app: &AppHandle, raw: &str, opts: OpenOpts) -> Result<S
                 .flatten();
             drop(core);
             if stt.as_deref() == Some("archived") {
-                let st = app.state::<AppState>();
+                let st = shell.state();
                 let core = st.0.lock().unwrap();
                 restore_archived_locked(&core, &fid)?;
             }
         }
-        activate_tab_internal(app, &fid)?;
-        return Ok(snapshot_now(app));
+        activate_tab_internal(shell, &fid)?;
+        return Ok(snapshot_now(shell));
     }
 
-    activate_tab_internal(app, &target_id)?;
-    Ok(snapshot_now(app))
+    activate_tab_internal(shell, &target_id)?;
+    Ok(snapshot_now(shell))
 }
 
 /// Open a URL in the incognito session. Dedupe is scoped to the session: the
 /// same URL in a normal workspace is a different tab and is never reused.
 fn open_incognito_url_internal(
-    app: &AppHandle,
+    shell: &Shell,
     resolved: &str,
     opts: &OpenOpts,
 ) -> Result<Snapshot, String> {
     let now = now_ms();
     let target_id = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         core.ensure_incognito();
         if !core.in_incognito() {
@@ -1567,24 +1353,24 @@ fn open_incognito_url_internal(
             }
         }
     };
-    activate_tab_internal(app, &target_id)?;
-    Ok(snapshot_now(app))
+    activate_tab_internal(shell, &target_id)?;
+    Ok(snapshot_now(shell))
 }
 
 /// Enter the incognito workspace, starting the session if needed. With a URL,
 /// open it there; otherwise land on the session's active tab or its start
 /// page. The persisted active workspace is left pointing at the last normal
 /// workspace, so a restart never restores into incognito.
-pub fn enter_incognito_internal(app: &AppHandle, url: Option<&str>) -> Result<Snapshot, String> {
+pub fn enter_incognito_internal(shell: &Shell, url: Option<&str>) -> Result<Snapshot, String> {
     if let Some(url) = url {
         let resolved = {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let core = st.0.lock().unwrap();
             let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
             resolve_input(url, &engine).ok_or_else(|| "地址为空".to_string())?
         };
         return open_incognito_url_internal(
-            app,
+            shell,
             &resolved,
             &OpenOpts {
                 incognito: true,
@@ -1594,7 +1380,7 @@ pub fn enter_incognito_internal(app: &AppHandle, url: Option<&str>) -> Result<Sn
         );
     }
     let (fresh, active) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let fresh = core.incognito.is_none();
         core.ensure_incognito();
@@ -1605,43 +1391,43 @@ pub fn enter_incognito_internal(app: &AppHandle, url: Option<&str>) -> Result<Sn
         let active = core.active.get(INCOGNITO_WS).cloned().flatten();
         (fresh, active)
     };
-    hide_all_webviews(app);
+    hide_all_webviews(shell);
     match active {
         Some(tid) => {
             let valid = {
-                let st = app.state::<AppState>();
+                let st = shell.state();
                 let core = st.0.lock().unwrap();
                 core.is_incognito_tab(&tid)
             };
             if valid {
-                activate_tab_internal(app, &tid)?;
+                activate_tab_internal(shell, &tid)?;
             } else {
-                emit_state(app);
-                focus_shell(app);
+                emit_state(shell);
+                focus_shell(shell);
             }
         }
         None => {
-            emit_state(app);
-            focus_shell(app);
+            emit_state(shell);
+            focus_shell(shell);
         }
     }
     if fresh {
         emit_toast(
-            app,
+            shell,
             "info",
             "已进入无痕工作区",
             "不记历史、不留登录态；\n网站与网络仍可见。",
         );
     }
-    Ok(snapshot_now(app))
+    Ok(snapshot_now(shell))
 }
 
 /// Close the whole incognito session: every incognito webview is destroyed,
 /// session downloads/permissions are dropped, the shared data store is
 /// released, and the user returns to the previous normal workspace.
-pub fn close_incognito_internal(app: &AppHandle) -> Result<Snapshot, String> {
+pub fn close_incognito_internal(shell: &Shell) -> Result<Snapshot, String> {
     let (labels, back_ws, was_in_incognito, cancelled_perms) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let was_in_incognito = core.in_incognito();
         let ids = core.incognito_tab_ids();
@@ -1690,24 +1476,20 @@ pub fn close_incognito_internal(app: &AppHandle) -> Result<Snapshot, String> {
         }
         (labels, back, was_in_incognito, cancelled_perms)
     };
-    emit_permission_cancelled(app, cancelled_perms);
-    if let Some(window) = app.get_window("main") {
-        for l in labels {
-            if let Some(wv) = window.get_webview(&l) {
-                let _ = wv.close();
-            }
-        }
+    emit_permission_cancelled(shell, cancelled_perms);
+    for l in labels {
+        shell.close_webview(&l);
     }
-    drop_incognito_store(app);
+    webview::drop_incognito_store(shell);
     if !was_in_incognito {
         // Closing a background session must not disturb the normal page
         // currently on screen.
-        emit_state(app);
-        return Ok(snapshot_now(app));
+        emit_state(shell);
+        return Ok(snapshot_now(shell));
     }
     if let Some(ws) = back_ws {
         let target = {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let core = st.0.lock().unwrap();
             if core.workspace == ws {
                 core.active.get(&ws).cloned().flatten().filter(|tid| {
@@ -1721,22 +1503,22 @@ pub fn close_incognito_internal(app: &AppHandle) -> Result<Snapshot, String> {
         };
         match target {
             Some(tid) => {
-                if activate_tab_internal(app, &tid).is_err() {
-                    hide_all_webviews(app);
-                    emit_state(app);
-                    focus_shell(app);
+                if activate_tab_internal(shell, &tid).is_err() {
+                    hide_all_webviews(shell);
+                    emit_state(shell);
+                    focus_shell(shell);
                 }
             }
             None => {
-                hide_all_webviews(app);
-                emit_state(app);
-                focus_shell(app);
+                hide_all_webviews(shell);
+                emit_state(shell);
+                focus_shell(shell);
             }
         }
     } else {
-        emit_state(app);
+        emit_state(shell);
     }
-    Ok(snapshot_now(app))
+    Ok(snapshot_now(shell))
 }
 
 fn insert_node_locked(
@@ -1791,17 +1573,19 @@ fn insert_node_locked(
         )
         .map_err(|e| e.to_string())?;
     let row = get_node(&core.db, &id).ok_or_else(|| "节点写入失败".to_string())?;
-    core.tabs.insert(id.clone(), Runtime::from_node(&row));
+    let mut rt = Runtime::from_node(&row);
+    rt.script_opened = opts.script_opened;
+    core.tabs.insert(id.clone(), rt);
     // New tab becomes active in its workspace; UI switches workspace if needed.
     core.workspace = ws.to_string();
     let _ = set_setting(&core.db, "active_workspace", ws);
     Ok(id)
 }
 
-pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
     let now = now_ms();
     let (url, zoom, ws, need_create, label, incognito) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if core.is_incognito_tab(id) {
             let rt = core.tabs.get_mut(id).unwrap();
@@ -1845,9 +1629,9 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
     };
 
     if need_create {
-        if let Err(e) = create_webview(app, id, &url, &label, zoom) {
+        if let Err(e) = create_webview(shell, id, &url, &label, zoom) {
             // roll back runtime label state
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let mut core = st.0.lock().unwrap();
             if let Some(rt) = core.tabs.get_mut(id) {
                 rt.label = None;
@@ -1857,7 +1641,7 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
     }
 
     let (others, overlay, sidebar_w, ui_zoom, page_scale) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if let Some(rt) = core.tabs.get_mut(id) {
             rt.label = Some(label.clone());
@@ -1907,33 +1691,39 @@ pub fn activate_tab_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         )
     };
 
-    let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
-    for l in others {
-        if let Some(wv) = window.get_webview(&l) {
-            if wv.is_devtools_open() {
-                wv.close_devtools();
+    let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
+    let eff = effective_page_zoom(zoom, page_scale);
+    let show_label = label.clone();
+    shell.run_on_main(move |ms| {
+        for l in others {
+            if let Some(wv) = ms.webviews.get(&l) {
+                if wv.is_devtools_open() {
+                    wv.close_devtools();
+                }
+                let _ = wv.set_visible(false);
             }
-            let _ = wv.hide();
         }
-    }
-    if !overlay {
-        let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
-        if let Some(wv) = window.get_webview(&label) {
-            let _ = wv.set_position(pos);
-            let _ = wv.set_size(size);
-            let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
-            let _ = wv.show();
-            let _ = wv.set_focus();
+        if !overlay {
+            if let Some(wv) = ms.webviews.get(&show_label) {
+                let rect = wry::Rect {
+                    position: wry::dpi::LogicalPosition::new(bx, by).into(),
+                    size: wry::dpi::LogicalSize::new(bw, bh).into(),
+                };
+                let _ = wv.set_bounds(rect);
+                let _ = wv.zoom(eff);
+                let _ = wv.set_visible(true);
+                let _ = wv.focus();
+            }
         }
-    }
-    emit_state(app);
+    });
+    emit_state(shell);
     Ok(())
 }
 
-pub fn new_tab_internal(app: &AppHandle) -> Result<Snapshot, String> {
+pub fn new_tab_internal(shell: &Shell) -> Result<Snapshot, String> {
     let now = now_ms();
     let (hide, ws) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let ws = core.workspace.clone();
         let prev = core.active.get(&ws).cloned().flatten();
@@ -1954,43 +1744,39 @@ pub fn new_tab_internal(app: &AppHandle) -> Result<Snapshot, String> {
     };
     let _ = ws;
     if let Some(l) = hide {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&l) {
+        shell.run_on_main(move |ms| {
+            if let Some(wv) = ms.webviews.get(&l) {
                 if wv.is_devtools_open() {
                     wv.close_devtools();
                 }
-                let _ = wv.hide();
+                let _ = wv.set_visible(false);
             }
-        }
+        });
     }
     // The empty start page has no child webview; focus the shell so keyboard
     // shortcuts (Ctrl+1..9, Ctrl+W, ...) and text input keep working.
-    focus_shell(app);
-    emit_state(app);
-    Ok(snapshot_now(app))
+    focus_shell(shell);
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
 /// Put keyboard focus on the shell UI webview (used when no page webview is
 /// visible, e.g. the empty start page after Ctrl+T / closing the last tab).
-pub fn focus_shell(app: &AppHandle) {
-    if let Some(window) = app.get_window("main") {
-        if let Some(wv) = window.get_webview("main") {
-            let _ = wv.set_focus();
-        }
-    }
+pub fn focus_shell(shell: &Shell) {
+    shell.focus("main");
 }
 
-pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<(), String> {
+pub fn close_tab_internal(shell: &Shell, id: &str, permanent: bool) -> Result<(), String> {
     // Incognito tabs close without a trace: no closed_tabs row, no history
     // backfill, nothing to reopen. Closing the last one ends the session.
     let is_incognito = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.is_incognito_tab(id)
     };
     if is_incognito {
         let (label, next, last, cancelled_perms) = {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let mut core = st.0.lock().unwrap();
             core.remember_closed_incognito_tab(id);
             let was_active =
@@ -2022,38 +1808,34 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
                 core.forget_tab_ephemera(&[id.to_string()], &labels);
             (label, next, last, cancelled_perms)
         };
-        emit_permission_cancelled(app, cancelled_perms);
+        emit_permission_cancelled(shell, cancelled_perms);
         if let Some(l) = label {
-            if let Some(window) = app.get_window("main") {
-                if let Some(wv) = window.get_webview(&l) {
-                    let _ = wv.close();
-                }
-            }
+            shell.close_webview(&l);
         }
         if last {
-            close_incognito_internal(app)?;
+            close_incognito_internal(shell)?;
         } else if let Some(nid) = next {
             // Only follow to the next incognito tab when the user is
             // actually in the incognito workspace; closing a background
             // tab must not yank them out of a normal page.
             let in_incognito = {
-                let st = app.state::<AppState>();
+                let st = shell.state();
                 let core = st.0.lock().unwrap();
                 core.in_incognito()
             };
             if in_incognito {
-                activate_tab_internal(app, &nid)?;
+                activate_tab_internal(shell, &nid)?;
             } else {
-                emit_state(app);
+                emit_state(shell);
             }
         } else {
-            emit_state(app);
+            emit_state(shell);
         }
         return Ok(());
     }
     let now = now_ms();
     let (close_label, next_id, navigate, cancelled_perms) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let Some(node) = get_node(&core.db, id) else {
             return Ok(());
@@ -2131,22 +1913,18 @@ pub fn close_tab_internal(app: &AppHandle, id: &str, permanent: bool) -> Result<
         let cancelled_perms = core.forget_tab_ephemera(&[id.to_string()], &labels);
         (label, next, navigate, cancelled_perms)
     };
-    emit_permission_cancelled(app, cancelled_perms);
+    emit_permission_cancelled(shell, cancelled_perms);
 
     if let Some(l) = close_label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&l) {
-                let _ = wv.close();
-            }
-        }
+        shell.close_webview(&l);
     }
     match next_id {
-        Some(nid) if navigate => activate_tab_internal(app, &nid)?,
+        Some(nid) if navigate => activate_tab_internal(shell, &nid)?,
         _ => {
             if navigate {
-                focus_shell(app);
+                focus_shell(shell);
             }
-            emit_state(app);
+            emit_state(shell);
         }
     }
     Ok(())
@@ -2160,8 +1938,8 @@ struct ClosedRow {
     zoom: f64,
 }
 
-fn closed_row(app: &AppHandle, id: Option<i64>) -> Option<ClosedRow> {
-    let st = app.state::<AppState>();
+fn closed_row(shell: &Shell, id: Option<i64>) -> Option<ClosedRow> {
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     let sql = match id {
         Some(_) => "SELECT id, url, workspace_id, group_id, zoom FROM closed_tabs WHERE id = ?1",
@@ -2183,9 +1961,9 @@ fn closed_row(app: &AppHandle, id: Option<i64>) -> Option<ClosedRow> {
     }
 }
 
-fn restore_closed_row(app: &AppHandle, row: ClosedRow) -> Result<Snapshot, String> {
+fn restore_closed_row(shell: &Shell, row: ClosedRow) -> Result<Snapshot, String> {
     let snap = open_url_internal(
-        app,
+        shell,
         &row.url,
         OpenOpts {
             parent_id: None,
@@ -2194,10 +1972,11 @@ fn restore_closed_row(app: &AppHandle, row: ClosedRow) -> Result<Snapshot, Strin
             workspace_id: Some(row.workspace_id),
             incognito: false,
             force_normal: true,
+            script_opened: false,
         },
     )?;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let _ = core
             .db
@@ -2205,39 +1984,38 @@ fn restore_closed_row(app: &AppHandle, row: ClosedRow) -> Result<Snapshot, Strin
     }
     if let Some(active) = snap.active_tab.as_deref() {
         if (row.zoom - 1.0).abs() > 0.001 {
-            let _ = zoom_internal(app, active, row.zoom);
+            let _ = zoom_internal(shell, active, row.zoom);
         }
     }
-    Ok(snapshot_now(app))
+    Ok(snapshot_now(shell))
 }
 
-pub fn reopen_closed_internal(app: &AppHandle) -> Result<(), String> {
+pub fn reopen_closed_internal(shell: &Shell) -> Result<(), String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if core.in_incognito() {
             drop(core);
-            emit_toast(app, "info", "无痕模式不恢复标签", "无痕标签关闭后不留记录，无法重新打开。");
+            emit_toast(shell, "info", "无痕模式不恢复标签", "无痕标签关闭后不留记录，无法重新打开。");
             return Ok(());
         }
     }
-    let Some(row) = closed_row(app, None) else {
-        emit_toast(app, "info", "没有可重新打开的标签页", "关闭标签页后可以在这里找回。");
+    let Some(row) = closed_row(shell, None) else {
+        emit_toast(shell, "info", "没有可重新打开的标签页", "关闭标签页后可以在这里找回。");
         return Ok(());
     };
-    restore_closed_row(app, row)?;
+    restore_closed_row(shell, row)?;
     Ok(())
 }
 
-#[tauri::command]
-pub async fn restore_closed(app: AppHandle, id: i64) -> Result<Snapshot, String> {
-    let row = closed_row(&app, Some(id)).ok_or_else(|| "该记录已不存在".to_string())?;
-    restore_closed_row(&app, row)
+pub fn restore_closed(shell: &Shell, id: i64) -> Result<Snapshot, String> {
+    let row = closed_row(shell, Some(id)).ok_or_else(|| "该记录已不存在".to_string())?;
+    restore_closed_row(shell, row)
 }
 
-pub fn make_cold(app: &AppHandle, id: &str) -> bool {
+pub fn make_cold(shell: &Shell, id: &str) -> bool {
     let (label, cancelled_perms) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         // Windows: destroying the last InPrivate controller releases the
         // profile and would silently end the session's login state while
@@ -2269,35 +2047,32 @@ pub fn make_cold(app: &AppHandle, id: &str) -> bool {
             core.forget_tab_ephemera(&[id.to_string()], std::slice::from_ref(&label));
         (label, cancelled_perms)
     };
-    emit_permission_cancelled(app, cancelled_perms);
-    if let Some(window) = app.get_window("main") {
-        if let Some(wv) = window.get_webview(&label) {
-            let _ = wv.close();
-        }
-    }
-    emit_state(app);
+    emit_permission_cancelled(shell, cancelled_perms);
+    shell.close_webview(&label);
+    emit_state(shell);
     true
 }
 
-pub fn navigate_tab_internal(app: &AppHandle, id: &str, url: &str) -> Result<(), String> {
+pub fn navigate_tab_internal(shell: &Shell, id: &str, url: &str) -> Result<(), String> {
     let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(id).and_then(|r| r.label.clone())
     };
     if let Some(label) = label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                wv.navigate(parsed).map_err(|e| e.to_string())?;
-                let _ = wv.set_focus();
-                return Ok(());
-            }
+        let url_s = parsed.to_string();
+        if let Some(res) = shell
+            .with_webview_sync(&label, move |wv| wv.load_url(&url_s).map_err(|e| e.to_string()))
+        {
+            res?;
+            shell.focus(&label);
+            return Ok(());
         }
     }
     // Cold / missing webview: update descriptor and activate (will load the new url)
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if !core.is_incognito_tab(id) {
             let seq = serde_json::to_string(&vec![url.to_string()]).unwrap_or_else(|_| "[]".into());
@@ -2318,28 +2093,28 @@ pub fn navigate_tab_internal(app: &AppHandle, id: &str, url: &str) -> Result<(),
             core.tabs.insert(id.to_string(), rt);
         }
     }
-    activate_tab_internal(app, id)
+    activate_tab_internal(shell, id)
 }
 
-pub fn navigate_active_internal(app: &AppHandle, input: &str) -> Result<Snapshot, String> {
+pub fn navigate_active_internal(shell: &Shell, input: &str) -> Result<Snapshot, String> {
     let resolved = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
         resolve_input(input, &engine).ok_or_else(|| "地址为空".to_string())?
     };
     let active = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.active_id()
     };
     match active {
         Some(id) => {
-            navigate_tab_internal(app, &id, &resolved)?;
-            Ok(snapshot_now(app))
+            navigate_tab_internal(shell, &id, &resolved)?;
+            Ok(snapshot_now(shell))
         }
         None => open_url_internal(
-            app,
+            shell,
             &resolved,
             OpenOpts {
                 parent_id: None,
@@ -2348,14 +2123,15 @@ pub fn navigate_active_internal(app: &AppHandle, input: &str) -> Result<Snapshot
                 workspace_id: None,
                 incognito: false,
                 force_normal: false,
+                script_opened: false,
             },
         ),
     }
 }
 
-pub fn go_back_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn go_back_internal(shell: &Shell, id: &str) -> Result<(), String> {
     let plan = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let Some(rt) = core.tabs.get_mut(id) else {
             return Ok(());
@@ -2382,21 +2158,17 @@ pub fn go_back_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         (label, target)
     };
     if let Some(label) = plan.0 {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                let _ = wv.eval("history.back()");
-            }
-        }
-        emit_state(app);
+        shell.eval(&label, "history.back()");
+        emit_state(shell);
     } else {
-        activate_tab_internal(app, id)?;
+        activate_tab_internal(shell, id)?;
     }
     Ok(())
 }
 
-pub fn go_forward_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn go_forward_internal(shell: &Shell, id: &str) -> Result<(), String> {
     let plan = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let Some(rt) = core.tabs.get_mut(id) else {
             return Ok(());
@@ -2423,74 +2195,72 @@ pub fn go_forward_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         (label, target)
     };
     if let Some(label) = plan.0 {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                let _ = wv.eval("history.forward()");
-            }
-        }
-        emit_state(app);
+        shell.eval(&label, "history.forward()");
+        emit_state(shell);
     } else {
-        activate_tab_internal(app, id)?;
+        activate_tab_internal(shell, id)?;
     }
     Ok(())
 }
 
-pub fn reload_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn reload_internal(shell: &Shell, id: &str) -> Result<(), String> {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(id).and_then(|r| r.label.clone())
     };
     if let Some(label) = label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                wv.reload().map_err(|e| e.to_string())?;
-            }
+        if let Some(res) = shell.with_webview_sync(&label, |wv| wv.reload().map_err(|e| e.to_string())) {
+            res?;
         }
         Ok(())
     } else {
-        activate_tab_internal(app, id)
+        activate_tab_internal(shell, id)
     }
 }
 
 /// Hard reload: revalidate through the network bypassing the web cache.
 /// Uses WKWebView's `reloadFromOrigin` on macOS; falls back to a normal reload.
-pub fn reload_hard_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn reload_hard_internal(shell: &Shell, id: &str) -> Result<(), String> {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(id).and_then(|r| r.label.clone())
     };
     if let Some(label) = label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                #[cfg(target_os = "macos")]
-                {
-                    let hooked = wv.with_webview(|pw| unsafe {
-                        let obj = pw.inner() as *mut objc2::runtime::AnyObject;
-                        if !obj.is_null() {
-                            // reloadFromOrigin returns void; declaring a pointer
-                            // return type here was undefined behaviour.
-                            let _: () = objc2::msg_send![obj, reloadFromOrigin];
-                        }
-                    });
-                    if hooked.is_ok() {
-                        return Ok(());
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let done = shell
+                .with_webview_sync(&label, |wv| unsafe {
+                    let view = wv.webview();
+                    let obj = &*view as *const _ as *mut objc2::runtime::AnyObject;
+                    if obj.is_null() {
+                        return false;
                     }
-                }
-                wv.reload().map_err(|e| e.to_string())?;
+                    // reloadFromOrigin returns void; declaring a pointer
+                    // return type here was undefined behaviour.
+                    let _: () = objc2::msg_send![obj, reloadFromOrigin];
+                    true
+                })
+                .unwrap_or(false);
+            if done {
+                return Ok(());
             }
+        }
+        if let Some(res) = shell.with_webview_sync(&label, |wv| wv.reload().map_err(|e| e.to_string())) {
+            res?;
         }
         Ok(())
     } else {
-        activate_tab_internal(app, id)
+        activate_tab_internal(shell, id)
     }
 }
 
-pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String> {
+pub fn zoom_internal(shell: &Shell, id: &str, zoom: f64) -> Result<f64, String> {
     let zoom = ((zoom * 100.0).round() / 100.0).clamp(0.5, 2.5);
     let (label, page_scale) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if core.is_incognito_tab(id) {
             if let Some(rt) = core.tabs.get_mut(id) {
@@ -2507,11 +2277,7 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
         )
     };
     if let Some(label) = label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
-            }
-        }
+        shell.set_zoom(&label, effective_page_zoom(zoom, page_scale));
     }
     // WebView2 (Windows page-shortcut path): page-focused zoom keys are
     // forwarded as `pinea-bridge://key` navigations that on_navigation cancels.
@@ -2525,45 +2291,37 @@ pub fn zoom_internal(app: &AppHandle, id: &str, zoom: f64) -> Result<f64, String
     // monitor without any navigation and does not need this re-application.
     #[cfg(not(target_os = "macos"))]
     {
-        let a = app.clone();
+        let s = shell.clone();
         let tab_id = id.to_string();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
-            let a2 = a.clone();
-            let _ = a.run_on_main_thread(move || {
-                let (label, zoom, page_scale) = {
-                    let st = a2.state::<AppState>();
-                    let core = st.0.lock().unwrap();
-                    let label = core.tabs.get(&tab_id).and_then(|r| r.label.clone());
-                    let zoom = core.tab_zoom(&tab_id);
-                    (label, zoom, page_scale_of(&core))
-                };
-                if let Some(label) = label {
-                    if let Some(window) = a2.get_window("main") {
-                        if let Some(wv) = window.get_webview(&label) {
-                            let eff = effective_page_zoom(zoom, page_scale);
-                            let _ = wv.set_zoom(zoom_nudge(eff));
-                            let _ = wv.set_zoom(eff);
-                        }
-                    }
-                }
-            });
+            let (label, zoom, page_scale) = {
+                let st = s.state();
+                let core = st.0.lock().unwrap();
+                let label = core.tabs.get(&tab_id).and_then(|r| r.label.clone());
+                let zoom = core.tab_zoom(&tab_id);
+                (label, zoom, page_scale_of(&core))
+            };
+            if let Some(label) = label {
+                let eff = effective_page_zoom(zoom, page_scale);
+                s.zoom_twice(&label, zoom_nudge(eff), eff);
+            }
         });
     }
-    emit_state(app);
+    emit_state(shell);
     Ok(zoom)
 }
 
 /// Zoom the shell UI when there is no active tab. Without this, the zoom
 /// shortcuts advertised on the start page are a no-op there. The user shell
 /// zoom is multiplied by the font-size tier factor so both settings compose.
-pub fn zoom_shell_internal(app: &AppHandle, delta: f64) -> Result<f64, String> {
+pub fn zoom_shell_internal(shell: &Shell, delta: f64) -> Result<f64, String> {
     let cur = SHELL_ZOOM.load(Ordering::Relaxed) as f64 / 100.0;
     let raw = if delta == 0.0 { 1.0 } else { cur + delta };
     let target = ((raw * 100.0).round() / 100.0).clamp(0.5, 2.5);
     SHELL_ZOOM.store((target * 100.0).round() as u64, Ordering::Relaxed);
     let zoom = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let font_size = load_settings(&core.db).font_size;
         let zoom = shell_effective_zoom(&font_size);
@@ -2574,26 +2332,20 @@ pub fn zoom_shell_internal(app: &AppHandle, delta: f64) -> Result<f64, String> {
         }
         zoom
     };
-    if let Some(window) = app.get_window("main") {
-        if let Some(wv) = window.get_webview("main") {
-            let _ = wv.set_zoom(zoom);
-        }
-    }
-    apply_layout(app);
+    shell.set_zoom("main", zoom);
+    apply_layout(shell);
     Ok(target)
 }
 
-#[tauri::command]
-pub async fn zoom_shell(app: AppHandle, delta: f64) -> Result<f64, String> {
-    zoom_shell_internal(&app, delta)
+pub fn zoom_shell(shell: &Shell, delta: f64) -> Result<f64, String> {
+    zoom_shell_internal(shell, delta)
 }
 
 /// Called by the shell UI once its document is ready: applying the font-tier
 /// zoom from the frontend avoids touching the WebView2 controller during the
 /// native setup phase, where set_zoom can block before the controller exists.
-#[tauri::command]
-pub async fn sync_shell_zoom(app: AppHandle) -> Result<(), String> {
-    apply_shell_zoom(&app);
+pub fn sync_shell_zoom(shell: &Shell) -> Result<(), String> {
+    apply_shell_zoom(shell);
     Ok(())
 }
 
@@ -2612,33 +2364,33 @@ fn restore_archived_locked(core: &Core, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn restore_archived_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn restore_archived_internal(shell: &Shell, id: &str) -> Result<(), String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         restore_archived_locked(&core, id)?;
     }
-    emit_state(app);
+    emit_state(shell);
     Ok(())
 }
 
-pub fn open_archived_internal(app: &AppHandle, id: &str) -> Result<Snapshot, String> {
+pub fn open_archived_internal(shell: &Shell, id: &str) -> Result<Snapshot, String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         restore_archived_locked(&core, id)?;
     }
-    activate_tab_internal(app, id)?;
-    Ok(snapshot_now(app))
+    activate_tab_internal(shell, id)?;
+    Ok(snapshot_now(shell))
 }
 
 // ---------------------------------------------------------------------------
 // Overlay / layout
 // ---------------------------------------------------------------------------
 
-pub fn set_overlay_internal(app: &AppHandle, open: bool) {
+pub fn set_overlay_internal(shell: &Shell, open: bool) {
     let (label, zoom, sidebar_w, ui_zoom, page_scale) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         core.overlay = open;
         let id = core.active_id();
@@ -2652,30 +2404,34 @@ pub fn set_overlay_internal(app: &AppHandle, open: bool) {
             page_scale_of(&core),
         )
     };
-    let Some(window) = app.get_window("main") else {
+    let Some(label) = label else {
         return;
     };
-    if let Some(label) = label {
-        if let Some(wv) = window.get_webview(&label) {
+    let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
+    let eff = effective_page_zoom(zoom, page_scale);
+    shell.run_on_main(move |ms| {
+        if let Some(wv) = ms.webviews.get(&label) {
             if open {
-                let _ = wv.hide();
+                let _ = wv.set_visible(false);
             } else {
-                let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
-                let _ = wv.set_position(pos);
-                let _ = wv.set_size(size);
+                let rect = wry::Rect {
+                    position: wry::dpi::LogicalPosition::new(bx, by).into(),
+                    size: wry::dpi::LogicalSize::new(bw, bh).into(),
+                };
+                let _ = wv.set_bounds(rect);
                 // Re-apply zoom when the webview becomes visible again: a zoom
                 // set while hidden may not have been painted.
-                let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
-                let _ = wv.show();
-                let _ = wv.set_focus();
+                let _ = wv.zoom(eff);
+                let _ = wv.set_visible(true);
+                let _ = wv.focus();
             }
         }
-    }
+    });
 }
 
-pub fn apply_layout(app: &AppHandle) {
+pub fn apply_layout(shell: &Shell) {
     let (label, zoom, overlay, sidebar_w, ui_zoom, page_scale, was_fs) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let id = core.active_id();
         let label = id.as_ref().and_then(|i| core.tabs.get(i).and_then(|r| r.label.clone()));
@@ -2690,42 +2446,46 @@ pub fn apply_layout(app: &AppHandle) {
             core.fullscreen,
         )
     };
-    let Some(window) = app.get_window("main") else {
-        return;
-    };
-    let fs = window.is_fullscreen().unwrap_or(false);
+    let fs = shell.window_info().fullscreen;
     if fs != was_fs {
         {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let mut core = st.0.lock().unwrap();
             core.fullscreen = fs;
         }
-        let _ = app.emit("fullscreen-changed", fs);
+        shell.emit("fullscreen-changed", fs);
     }
-    if let Some(label) = label {
-        if let Some(wv) = window.get_webview(&label) {
-            let (pos, size) = bounds_for(&window, sidebar_w, ui_zoom);
-            let _ = wv.set_position(pos);
-            let _ = wv.set_size(size);
+    let Some(label) = label else {
+        return;
+    };
+    let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
+    let eff = effective_page_zoom(zoom, page_scale);
+    shell.run_on_main(move |ms| {
+        if let Some(wv) = ms.webviews.get(&label) {
+            let rect = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(bx, by).into(),
+                size: wry::dpi::LogicalSize::new(bw, bh).into(),
+            };
+            let _ = wv.set_bounds(rect);
             // Bounds changes must keep the tab's persisted zoom in sync.
-            let _ = wv.set_zoom(effective_page_zoom(zoom, page_scale));
+            let _ = wv.zoom(eff);
             if overlay {
-                let _ = wv.hide();
+                let _ = wv.set_visible(false);
             }
         }
-    }
+    });
 }
 
-pub fn set_sidebar_internal(app: &AppHandle, collapsed: bool) -> Result<(), String> {
+pub fn set_sidebar_internal(shell: &Shell, collapsed: bool) -> Result<(), String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let sidebar_w = if collapsed { 0.0 } else { SIDEBAR_W * core.ui_zoom };
         core.sidebar_w = sidebar_w;
         let _ = set_setting(&core.db, "sidebar_collapsed", if collapsed { "1" } else { "0" });
     }
-    apply_layout(app);
-    emit_state(app);
+    apply_layout(shell);
+    emit_state(shell);
     Ok(())
 }
 
@@ -2733,12 +2493,12 @@ pub fn set_sidebar_internal(app: &AppHandle, collapsed: bool) -> Result<(), Stri
 // Groups / workspaces / pinning
 // ---------------------------------------------------------------------------
 
-fn create_group_internal(app: &AppHandle, workspace_id: &str, name: &str) -> Result<(), String> {
+fn create_group_internal(shell: &Shell, workspace_id: &str, name: &str) -> Result<(), String> {
     if workspace_id == INCOGNITO_WS {
         return Err("无痕工作区不支持分组".into());
     }
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let sort: i64 = core
             .db
@@ -2756,16 +2516,16 @@ fn create_group_internal(app: &AppHandle, workspace_id: &str, name: &str) -> Res
             )
             .map_err(|e| e.to_string())?;
     }
-    emit_state(app);
+    emit_state(shell);
     Ok(())
 }
 
-fn delete_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+fn delete_group_internal(shell: &Shell, group_id: &str) -> Result<(), String> {
     if group_id == INCOGNITO_GROUP {
         return Err("无痕分组不能删除，关闭无痕工作区即可销毁会话".into());
     }
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let row: Option<(String, String)> = core
             .db
@@ -2791,17 +2551,17 @@ fn delete_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> 
         }
         let _ = core.db.execute("DELETE FROM groups WHERE id = ?1", params![group_id]);
     }
-    emit_state(app);
+    emit_state(shell);
     Ok(())
 }
 
-fn archive_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+fn archive_group_internal(shell: &Shell, group_id: &str) -> Result<(), String> {
     if group_id == INCOGNITO_GROUP {
         return Err("无痕标签不能归档，关闭即销毁".into());
     }
     let now = now_ms();
     let labels: Vec<String> = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let Some(ws) = core
             .db
@@ -2852,20 +2612,16 @@ fn archive_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String>
         }
         labels
     };
-    if let Some(window) = app.get_window("main") {
-        for l in labels {
-            if let Some(wv) = window.get_webview(&l) {
-                let _ = wv.close();
-            }
-        }
+    for l in labels {
+        shell.close_webview(&l);
     }
-    emit_state(app);
+    emit_state(shell);
     Ok(())
 }
 
-fn cold_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
+fn cold_group_internal(shell: &Shell, group_id: &str) -> Result<(), String> {
     let ids: Vec<String> = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let active = core.active_id();
         core.tabs
@@ -2885,17 +2641,17 @@ fn cold_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
             .collect()
     };
     for id in ids {
-        make_cold(app, &id);
+        make_cold(shell, &id);
     }
     if cfg!(target_os = "windows") && group_id == INCOGNITO_GROUP {
         let still_loaded = {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let core = st.0.lock().unwrap();
             !core.loaded_incognito_ids().is_empty()
         };
         if still_loaded {
             emit_toast(
-                app,
+                shell,
                 "info",
                 "已保留一个无痕标签温存",
                 "Windows 上销毁最后一个无痕 WebView 会清除会话登录态；关闭无痕工作区才会销毁会话。",
@@ -2907,9 +2663,9 @@ fn cold_group_internal(app: &AppHandle, group_id: &str) -> Result<(), String> {
 
 /// Move a tab directly into the archive group: stop its webview, mark it archived
 /// (same shape as closing a retained tab) and hand focus to the next remaining tab.
-fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+fn archive_node_internal(shell: &Shell, id: &str) -> Result<(), String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if core.is_incognito_tab(id) {
             return Err("无痕标签不能归档，关闭即销毁".into());
@@ -2917,7 +2673,7 @@ fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
     }
     let now = now_ms();
     let (label, next, navigate, cancelled_perms) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let Some(node) = get_node(&core.db, id) else {
             return Ok(());
@@ -2967,36 +2723,32 @@ fn archive_node_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         let cancelled_perms = core.forget_tab_ephemera(&[id.to_string()], &labels);
         (label, next, navigate, cancelled_perms)
     };
-    emit_permission_cancelled(app, cancelled_perms);
+    emit_permission_cancelled(shell, cancelled_perms);
     if let Some(l) = label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&l) {
-                let _ = wv.close();
-            }
-        }
+        shell.close_webview(&l);
     }
     match next {
-        Some(nid) if navigate => activate_tab_internal(app, &nid)?,
-        _ => emit_state(app),
+        Some(nid) if navigate => activate_tab_internal(shell, &nid)?,
+        _ => emit_state(shell),
     }
     Ok(())
 }
 
 fn move_tab_internal(
-    app: &AppHandle,
+    shell: &Shell,
     id: &str,
     group_id: &str,
     parent_id: Option<String>,
 ) -> Result<(), String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if core.is_incognito_tab(id) || group_id == INCOGNITO_GROUP {
             return Err("无痕标签不能移出无痕工作区".into());
         }
     }
     let target_is_archive = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let Some(node) = get_node(&core.db, id) else {
             return Ok(());
@@ -3018,10 +2770,10 @@ fn move_tab_internal(
         }
     };
     if target_is_archive {
-        return archive_node_internal(app, id);
+        return archive_node_internal(shell, id);
     }
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if get_node(&core.db, id).is_none() {
             return Ok(());
@@ -3038,13 +2790,13 @@ fn move_tab_internal(
             params![group_id, parent, id, now],
         );
     }
-    emit_state(app);
+    emit_state(shell);
     Ok(())
 }
 
-fn create_workspace_internal(app: &AppHandle, name: &str) -> Result<(), String> {
+fn create_workspace_internal(shell: &Shell, name: &str) -> Result<(), String> {
     let id = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let sort: i64 = core
             .db
@@ -3068,34 +2820,34 @@ fn create_workspace_internal(app: &AppHandle, name: &str) -> Result<(), String> 
     };
     let _ = id;
     // hide every loaded webview; new workspace has no active tab yet
-    hide_all_webviews(app);
-    emit_state(app);
+    hide_all_webviews(shell);
+    emit_state(shell);
     Ok(())
 }
 
-fn hide_all_webviews(app: &AppHandle) {
+fn hide_all_webviews(shell: &Shell) {
     let labels: Vec<String> = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.values().filter_map(|r| r.label.clone()).collect()
     };
-    if let Some(window) = app.get_window("main") {
+    shell.run_on_main(move |ms| {
         for l in labels {
-            if let Some(wv) = window.get_webview(&l) {
-                let _ = wv.hide();
+            if let Some(wv) = ms.webviews.get(&l) {
+                let _ = wv.set_visible(false);
             }
         }
-    }
+    });
 }
 
-fn switch_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+fn switch_workspace_internal(shell: &Shell, id: &str) -> Result<(), String> {
     if id == INCOGNITO_WS {
-        enter_incognito_internal(app, None)?;
+        enter_incognito_internal(shell, None)?;
         return Ok(());
     }
     let target_active: Option<String>;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let exists: bool = core
             .db
@@ -3117,10 +2869,10 @@ fn switch_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         let _ = set_setting(&core.db, "active_workspace", id);
         target_active = core.active.get(id).cloned().flatten();
     }
-    hide_all_webviews(app);
+    hide_all_webviews(shell);
     match target_active {
         Some(tid) => {
-            let st = app.state::<AppState>();
+            let st = shell.state();
             let valid = {
                 let core = st.0.lock().unwrap();
                 get_node(&core.db, &tid)
@@ -3128,27 +2880,27 @@ fn switch_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
                     .unwrap_or(false)
             };
             if valid {
-                let _ = activate_tab_internal(app, &tid);
+                let _ = activate_tab_internal(shell, &tid);
             } else {
-                let st = app.state::<AppState>();
+                let st = shell.state();
                 let mut core = st.0.lock().unwrap();
                 core.active.insert(id.to_string(), None);
                 drop(core);
-                emit_state(app);
+                emit_state(shell);
             }
         }
-        None => emit_state(app),
+        None => emit_state(shell),
     }
     Ok(())
 }
 
-fn delete_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
+fn delete_workspace_internal(shell: &Shell, id: &str) -> Result<(), String> {
     if id == INCOGNITO_WS {
-        close_incognito_internal(app)?;
+        close_incognito_internal(shell)?;
         return Ok(());
     }
     let (labels, next_ws, cancelled_perms) = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let total: i64 = core
             .db
@@ -3211,18 +2963,14 @@ fn delete_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         let cancelled_perms = core.forget_tab_ephemera(&ids, &labels);
         (labels, next_ws, cancelled_perms)
     };
-    emit_permission_cancelled(app, cancelled_perms);
-    if let Some(window) = app.get_window("main") {
-        for l in labels {
-            if let Some(wv) = window.get_webview(&l) {
-                let _ = wv.close();
-            }
-        }
+    emit_permission_cancelled(shell, cancelled_perms);
+    for l in labels {
+        shell.close_webview(&l);
     }
     if let Some(ws) = next_ws {
-        let _ = switch_workspace_internal(app, &ws);
+        let _ = switch_workspace_internal(shell, &ws);
     } else {
-        emit_state(app);
+        emit_state(shell);
     }
     Ok(())
 }
@@ -3231,12 +2979,64 @@ fn delete_workspace_internal(app: &AppHandle, id: &str) -> Result<(), String> {
 // Downloads
 // ---------------------------------------------------------------------------
 
-fn downloads_dir(app: &AppHandle) -> PathBuf {
-    let base = app
-        .path()
-        .download_dir()
-        .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("Pinea")
+fn downloads_dir(_shell: &Shell) -> PathBuf {
+    default_download_dir().join("Pinea")
+}
+
+/// Platform default download directory (dirs::download_dir /
+/// SHGetKnownFolderPath).
+fn default_download_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Downloads};
+        unsafe {
+            let mut ptr: *mut u16 = std::ptr::null_mut();
+            let hr = SHGetKnownFolderPath(
+                &FOLDERID_Downloads,
+                0,
+                std::ptr::null_mut(),
+                &mut ptr,
+            );
+            if hr == 0 && !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let s = std::ffi::OsString::from_wide(std::slice::from_raw_parts(ptr, len));
+                CoTaskMemFree(ptr as *const c_void);
+                return PathBuf::from(s);
+            }
+            if !ptr.is_null() {
+                CoTaskMemFree(ptr as *const c_void);
+            }
+        }
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            return PathBuf::from(p).join("Downloads");
+        }
+        std::env::temp_dir()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Downloads");
+        }
+        std::env::temp_dir()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DOWNLOAD_DIR") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Downloads");
+        }
+        std::env::temp_dir()
+    }
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -3321,13 +3121,13 @@ fn download_risk(filename: &str, url: &str) -> (&'static str, String) {
     (level, notes.join("；"))
 }
 
-fn prepare_download(
-    app: &AppHandle,
+pub(crate) fn prepare_download(
+    shell: &Shell,
     tab_id: &str,
     url: &str,
     suggested: Option<&str>,
 ) -> Option<PathBuf> {
-    let dir = downloads_dir(app);
+    let dir = downloads_dir(shell);
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
@@ -3347,7 +3147,7 @@ fn prepare_download(
     let path = unique_path(&dir, &filename);
     let now = now_ms();
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if !core.tabs.contains_key(tab_id) {
             // Late callback from a closed tab/session: never fall through
@@ -3383,11 +3183,11 @@ fn prepare_download(
             rt.downloading = true;
         }
     }
-    emit_state(app);
+    emit_state(shell);
     let (risk, reason) = download_risk(&filename, url);
     if risk == "high" {
         emit_toast(
-            app,
+            shell,
             "warn",
             "下载风险提示",
             &format!("{}：{}，打开前请确认来源", filename, reason),
@@ -3396,11 +3196,11 @@ fn prepare_download(
     Some(path)
 }
 
-fn finish_download(app: &AppHandle, tab_id: &str, url: &str, success: bool) {
+pub(crate) fn finish_download(shell: &Shell, tab_id: &str, url: &str, success: bool) {
     let filename: String;
     let mut incognito_download = false;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let state = if success { "done" } else { "failed" };
         let session_match = core
@@ -3471,18 +3271,18 @@ fn finish_download(app: &AppHandle, tab_id: &str, url: &str, success: bool) {
     // A late finish for a closed incognito session stays silent: naming
     // the file in a normal-workspace toast would leak it after close.
     let session_gone = incognito_download && {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.incognito.is_none()
     };
     if !session_gone {
         if success {
-            emit_toast(app, "success", "下载完成", &format!("{} 已保存到 下载/Pinea", filename));
+            emit_toast(shell, "success", "下载完成", &format!("{} 已保存到 下载/Pinea", filename));
         } else {
-            emit_toast(app, "error", "下载失败", &filename);
+            emit_toast(shell, "error", "下载失败", &filename);
         }
     }
-    emit_state(app);
+    emit_state(shell);
 }
 
 // ---------------------------------------------------------------------------
@@ -3491,9 +3291,9 @@ fn finish_download(app: &AppHandle, tab_id: &str, url: &str, success: bool) {
 
 /// Called once after the window exists. All persisted live/warm tabs are cold
 /// now; re-open the last active tab so the user lands where they left off.
-pub fn restore_session(app: &AppHandle) {
+pub fn restore_session(shell: &Shell) {
     let target: Option<String> = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let _ = core
             .db
@@ -3511,137 +3311,120 @@ pub fn restore_session(app: &AppHandle) {
         }
     };
     if let Some(id) = target {
-        let app2 = app.clone();
+        let app2 = shell.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             let _ = activate_tab_internal(&app2, &id);
         });
     } else {
-        emit_state(app);
+        emit_state(shell);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Tauri commands
+// IPC command handlers
 // ---------------------------------------------------------------------------
-// Keep every command `async`. On Windows the IPC request is handled on the UI
-// thread inside wry's WebView2 custom-protocol callback; creating a child
-// webview (`Window::add_child`) from there deadlocks (wry#583). Async commands
-// run on Tauri's runtime threads, so webview creation is posted to the event
-// loop and finishes once the IPC response has been released.
+// Every command here runs on a worker thread (`runtime::spawn_blocking` from
+// the shell's `pinea-bridge://` IPC handler), never on the tao/wry main
+// thread; webview creation and other main-thread work is posted through the
+// `Shell` handle, so the IPC response is not blocked by wry's main thread.
 
-#[tauri::command]
-pub async fn get_snapshot(app: AppHandle) -> Snapshot {
-    snapshot_now(&app)
+pub fn get_snapshot(shell: &Shell) -> Snapshot {
+    snapshot_now(shell)
 }
 
-#[tauri::command]
-pub async fn open_url(app: AppHandle, url: String, opts: Option<OpenOpts>) -> Result<Snapshot, String> {
-    open_url_internal(&app, &url, opts.unwrap_or_default())
+pub fn open_url(shell: &Shell, url: String, opts: Option<OpenOpts>) -> Result<Snapshot, String> {
+    open_url_internal(shell, &url, opts.unwrap_or_default())
 }
 
-#[tauri::command]
-pub async fn navigate(app: AppHandle, input: String) -> Result<Snapshot, String> {
-    navigate_active_internal(&app, &input)
+pub fn navigate(shell: &Shell, input: String) -> Result<Snapshot, String> {
+    navigate_active_internal(shell, &input)
 }
 
-#[tauri::command]
-pub async fn new_tab(app: AppHandle) -> Result<Snapshot, String> {
-    new_tab_internal(&app)
+pub fn new_tab(shell: &Shell) -> Result<Snapshot, String> {
+    new_tab_internal(shell)
 }
 
-#[tauri::command]
-pub async fn activate_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    activate_tab_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn activate_tab(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    activate_tab_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn close_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    close_tab_internal(&app, &id, false)?;
-    Ok(snapshot_now(&app))
+pub fn close_tab(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    close_tab_internal(shell, &id, false)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn delete_node(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    close_tab_internal(&app, &id, true)?;
-    Ok(snapshot_now(&app))
+pub fn delete_node(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    close_tab_internal(shell, &id, true)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn cold_tab(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub fn cold_tab(shell: &Shell, id: String) -> Result<Snapshot, String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if core.active_id().as_deref() == Some(id.as_str()) {
             return Ok(build_snapshot(&core));
         }
     }
-    if !make_cold(&app, &id) {
+    if !make_cold(shell, &id) {
         emit_toast(
-            &app,
+            shell,
             "info",
             "已保留最后一个无痕标签温存",
             "Windows 上销毁它会清除会话登录态；关闭无痕工作区才会销毁会话。",
         );
     }
-    Ok(snapshot_now(&app))
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn go_back(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    go_back_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn go_back(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    go_back_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn go_forward(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    go_forward_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn go_forward(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    go_forward_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn toggle_devtools(app: AppHandle) {
-    crate::toggle_devtools(&app, None);
+pub fn toggle_devtools(shell: &Shell) {
+    crate::toggle_devtools(shell, None);
 }
 
-#[tauri::command]
-pub async fn open_console(app: AppHandle) {
-    crate::open_console(&app, None);
+pub fn open_console(shell: &Shell) {
+    crate::open_console(shell, None);
 }
 
-#[tauri::command]
-pub async fn reload_hard(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    reload_hard_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn reload_hard(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    reload_hard_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn reload(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    reload_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn reload(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    reload_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn zoom_step(app: AppHandle, id: String, delta: f64) -> Result<f64, String> {
+pub fn zoom_step(shell: &Shell, id: String, delta: f64) -> Result<f64, String> {
     let cur = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tab_zoom(&id)
     };
     let target = if delta == 0.0 { 1.0 } else { cur + delta };
-    zoom_internal(&app, &id, target)
+    zoom_internal(shell, &id, target)
 }
 
-#[tauri::command]
-pub async fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub fn toggle_pin(shell: &Shell, id: String) -> Result<Snapshot, String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if core.is_incognito_tab(&id) {
             drop(core);
-            emit_toast(&app, "info", "无痕标签不能固定", "固定会持久保存，与无痕语义冲突。");
-            return Ok(snapshot_now(&app));
+            emit_toast(shell, "info", "无痕标签不能固定", "固定会持久保存，与无痕语义冲突。");
+            return Ok(snapshot_now(shell));
         }
         if let Some(n) = get_node(&core.db, &id) {
             if n.state != "archived" {
@@ -3651,18 +3434,18 @@ pub async fn toggle_pin(app: AppHandle, id: String) -> Result<Snapshot, String> 
             }
         }
     }
-    emit_state(&app);
-    Ok(snapshot_now(&app))
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
 /// Toggle the "retained" bookmark flag. Sync so `handle_menu` (menu items and
 /// shortcuts) can call it directly; the async command wrapper is for the UI.
-pub fn toggle_retained_internal(app: &AppHandle, id: &str) -> Result<Snapshot, String> {
+pub fn toggle_retained_internal(shell: &Shell, id: &str) -> Result<Snapshot, String> {
     // Explicit bookmark from incognito is the one deliberate persistence
     // exception (Chrome semantics): save a retained node into the previous
     // normal workspace's archive group and say so.
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if core.is_incognito_tab(id) {
             let (url, title) = {
@@ -3708,8 +3491,8 @@ pub fn toggle_retained_internal(app: &AppHandle, id: &str) -> Result<Snapshot, S
                 .is_some();
             if exists {
                 drop(core);
-                emit_toast(app, "info", "已在收藏中", &title);
-                return Ok(snapshot_now(app));
+                emit_toast(shell, "info", "已在收藏中", &title);
+                return Ok(snapshot_now(shell));
             }
             let arch = archive_group_id(&core.db, &ws)
                 .or_else(|| inbox_group_id(&core.db, &ws))
@@ -3724,19 +3507,19 @@ pub fn toggle_retained_internal(app: &AppHandle, id: &str) -> Result<Snapshot, S
                 )
                 .map_err(|e| e.to_string())?;
             drop(core);
-            emit_state(app);
+            emit_state(shell);
             emit_toast(
-                app,
+                shell,
                 "success",
                 "已收藏到普通工作区",
                 "这是显式保存，会持久保留；无痕会话本身仍不留记录。",
             );
-            return Ok(snapshot_now(app));
+            return Ok(snapshot_now(shell));
         }
     }
     let mut toast: Option<(bool, String)> = None;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         if let Some(n) = get_node(&core.db, id) {
             let next = !n.retained;
@@ -3748,148 +3531,132 @@ pub fn toggle_retained_internal(app: &AppHandle, id: &str) -> Result<Snapshot, S
             toast = Some((next, label));
         }
     }
-    emit_state(app);
+    emit_state(shell);
     if let Some((on, label)) = toast {
         if on {
-            emit_toast(app, "success", "已收藏", &format!("{} · 关闭后归档保留", label));
+            emit_toast(shell, "success", "已收藏", &format!("{} · 关闭后归档保留", label));
         } else {
-            emit_toast(app, "info", "已取消收藏", &label);
+            emit_toast(shell, "info", "已取消收藏", &label);
         }
     }
-    Ok(snapshot_now(app))
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn toggle_retained(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    toggle_retained_internal(&app, &id)
+pub fn toggle_retained(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    toggle_retained_internal(shell, &id)
 }
 
-#[tauri::command]
-pub async fn create_group(app: AppHandle, name: String) -> Result<Snapshot, String> {
+pub fn create_group(shell: &Shell, name: String) -> Result<Snapshot, String> {
     let ws = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.workspace.clone()
     };
     let name = name.trim();
     let name = if name.is_empty() { "新分组" } else { name };
-    create_group_internal(&app, &ws, name)?;
-    Ok(snapshot_now(&app))
+    create_group_internal(shell, &ws, name)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn rename_group(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
+pub fn rename_group(shell: &Shell, id: String, name: String) -> Result<Snapshot, String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let _ = core.db.execute(
             "UPDATE groups SET name = ?1 WHERE id = ?2 AND kind = 'custom'",
             params![name.trim(), id],
         );
     }
-    emit_state(&app);
-    Ok(snapshot_now(&app))
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn delete_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    delete_group_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn delete_group(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    delete_group_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn toggle_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
+pub fn toggle_group(shell: &Shell, id: String) -> Result<Snapshot, String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let _ = core.db.execute(
             "UPDATE groups SET collapsed = 1 - collapsed WHERE id = ?1",
             params![id],
         );
     }
-    emit_state(&app);
-    Ok(snapshot_now(&app))
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn archive_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    archive_group_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn archive_group(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    archive_group_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn cold_group(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    cold_group_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn cold_group(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    cold_group_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn move_tab(
-    app: AppHandle,
+pub fn move_tab(
+    shell: &Shell,
     id: String,
     group_id: String,
     parent_id: Option<String>,
 ) -> Result<Snapshot, String> {
-    move_tab_internal(&app, &id, &group_id, parent_id)?;
-    Ok(snapshot_now(&app))
+    move_tab_internal(shell, &id, &group_id, parent_id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn restore_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    restore_archived_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn restore_archived(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    restore_archived_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn open_archived(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    open_archived_internal(&app, &id)
+pub fn open_archived(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    open_archived_internal(shell, &id)
 }
 
-#[tauri::command]
-pub async fn create_workspace(app: AppHandle, name: String) -> Result<Snapshot, String> {
+pub fn create_workspace(shell: &Shell, name: String) -> Result<Snapshot, String> {
     let name = name.trim();
     let name = if name.is_empty() { "新工作区" } else { name };
-    create_workspace_internal(&app, name)?;
-    Ok(snapshot_now(&app))
+    create_workspace_internal(shell, name)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn switch_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    switch_workspace_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn switch_workspace(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    switch_workspace_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn rename_workspace(app: AppHandle, id: String, name: String) -> Result<Snapshot, String> {
+pub fn rename_workspace(shell: &Shell, id: String, name: String) -> Result<Snapshot, String> {
     if id == INCOGNITO_WS {
         return Err("无痕工作区不能重命名".into());
     }
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let _ = core.db.execute(
             "UPDATE workspaces SET name = ?1 WHERE id = ?2",
             params![name.trim(), id],
         );
     }
-    emit_state(&app);
-    Ok(snapshot_now(&app))
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn delete_workspace(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    delete_workspace_internal(&app, &id)?;
-    Ok(snapshot_now(&app))
+pub fn delete_workspace(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    delete_workspace_internal(shell, &id)?;
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn open_incognito(app: AppHandle, url: Option<String>) -> Result<Snapshot, String> {
-    enter_incognito_internal(&app, url.as_deref())
+pub fn open_incognito(shell: &Shell, url: Option<String>) -> Result<Snapshot, String> {
+    enter_incognito_internal(shell, url.as_deref())
 }
 
-#[tauri::command]
-pub async fn close_incognito(app: AppHandle) -> Result<Snapshot, String> {
-    close_incognito_internal(&app)
+pub fn close_incognito(shell: &Shell) -> Result<Snapshot, String> {
+    close_incognito_internal(shell)
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -3904,11 +3671,10 @@ pub struct SettingsPatch {
     pub font_size: Option<String>,
 }
 
-#[tauri::command]
-pub async fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Snapshot, String> {
+pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, String> {
     let font_changed;
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let mut core = st.0.lock().unwrap();
         let cur = load_settings(&core.db);
         let loaded_cap = patch.loaded_cap.unwrap_or(cur.loaded_cap).clamp(2, 24);
@@ -3947,16 +3713,15 @@ pub async fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Sna
         prune_history(&core.db, history_days);
     }
     if font_changed {
-        apply_shell_zoom(&app);
-        reapply_all_page_zooms(&app);
-        apply_layout(&app);
+        apply_shell_zoom(shell);
+        reapply_all_page_zooms(shell);
+        apply_layout(shell);
     }
-    emit_state(&app);
-    Ok(snapshot_now(&app))
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn add_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
+pub fn add_whitelist(shell: &Shell, domain: String) -> Result<Snapshot, String> {
     let d = domain
         .trim()
         .trim_start_matches("https://")
@@ -3966,7 +3731,7 @@ pub async fn add_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, S
         .unwrap_or("")
         .to_lowercase();
     if !d.is_empty() {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let mut list = load_settings(&core.db).whitelist;
         if !list.contains(&d) {
@@ -3974,41 +3739,37 @@ pub async fn add_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, S
         }
         let _ = set_setting(&core.db, "whitelist", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
     }
-    emit_state(&app);
-    Ok(snapshot_now(&app))
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn remove_whitelist(app: AppHandle, domain: String) -> Result<Snapshot, String> {
+pub fn remove_whitelist(shell: &Shell, domain: String) -> Result<Snapshot, String> {
     {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         let mut list = load_settings(&core.db).whitelist;
         list.retain(|d| d != &domain);
         let _ = set_setting(&core.db, "whitelist", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
     }
-    emit_state(&app);
-    Ok(snapshot_now(&app))
+    emit_state(shell);
+    Ok(snapshot_now(shell))
 }
 
-#[tauri::command]
-pub async fn set_sidebar(app: AppHandle, collapsed: bool) -> Result<(), String> {
-    set_sidebar_internal(&app, collapsed)
+pub fn set_sidebar(shell: &Shell, collapsed: bool) -> Result<(), String> {
+    set_sidebar_internal(shell, collapsed)
 }
 
-#[tauri::command]
-pub async fn set_overlay(app: AppHandle, open: bool) {
-    set_overlay_internal(&app, open);
+pub fn set_overlay(shell: &Shell, open: bool) {
+    set_overlay_internal(shell, open);
 }
 
-#[tauri::command]
-pub async fn history_list(
-    app: AppHandle,
+pub fn history_list(
+    shell: &Shell,
     query: Option<String>,
     offset: Option<i64>,
     limit: Option<i64>,
 ) -> Result<HistoryPage, String> {
-    let st = app.state::<AppState>();
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     if core.in_incognito() {
         // Normal history is not shown inside incognito.
@@ -4070,9 +3831,8 @@ pub async fn history_list(
     Ok(HistoryPage { items, total })
 }
 
-#[tauri::command]
-pub async fn history_delete(app: AppHandle, ids: Vec<i64>) -> Result<(), String> {
-    let st = app.state::<AppState>();
+pub fn history_delete(shell: &Shell, ids: Vec<i64>) -> Result<(), String> {
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     if let Ok(mut stmt) = core.db.prepare("DELETE FROM history WHERE id = ?1") {
         for id in ids {
@@ -4082,9 +3842,8 @@ pub async fn history_delete(app: AppHandle, ids: Vec<i64>) -> Result<(), String>
     Ok(())
 }
 
-#[tauri::command]
-pub async fn history_clear(app: AppHandle) -> Result<(), String> {
-    let st = app.state::<AppState>();
+pub fn history_clear(shell: &Shell) -> Result<(), String> {
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     core.db
         .execute("DELETE FROM history", [])
@@ -4092,9 +3851,8 @@ pub async fn history_clear(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-pub async fn search(app: AppHandle, query: String) -> SearchResults {
-    let st = app.state::<AppState>();
+pub fn search(shell: &Shell, query: String) -> SearchResults {
+    let st = shell.state();
     let core = st.0.lock().unwrap();
     if core.in_incognito() {
         // No history or normal-tab suggestions inside incognito; the shell
@@ -4175,37 +3933,28 @@ pub struct FindResult {
     pub index: i64,
 }
 
-#[tauri::command]
-pub async fn find_in_page(
-    app: AppHandle,
+pub fn find_in_page(
+    shell: &Shell,
     id: String,
     query: String,
     forward: bool,
 ) -> Result<FindResult, String> {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs
             .get(&id)
             .and_then(|r| r.label.clone())
             .ok_or_else(|| "标签未加载".to_string())?
     };
-    let window = app.get_window("main").ok_or("no window")?;
-    let wv = window.get_webview(&label).ok_or("webview missing")?;
     let q = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".into());
     let js = format!(
         "window.__qz && window.__qz.find ? window.__qz.find({}, {}) : JSON.stringify({{count:0,index:-1}})",
         q, forward
     );
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    wv.eval_with_callback(js, move |v| {
-        let _ = tx.send(v);
-    })
-    .map_err(|e| e.to_string())?;
-    let raw = tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_millis(700)))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let raw = shell
+        .eval_sync(&label, &js, Duration::from_millis(700))
+        .ok_or_else(|| "webview missing or timeout".to_string())?;
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
     // The eval result is JSON-serialized once more (our JS returns a JSON string).
     let v = match v {
@@ -4218,19 +3967,14 @@ pub async fn find_in_page(
     })
 }
 
-#[tauri::command]
-pub async fn clear_find(app: AppHandle, id: String) -> Result<(), String> {
+pub fn clear_find(shell: &Shell, id: String) -> Result<(), String> {
     let label = {
-        let st = app.state::<AppState>();
+        let st = shell.state();
         let core = st.0.lock().unwrap();
         core.tabs.get(&id).and_then(|r| r.label.clone())
     };
     if let Some(label) = label {
-        if let Some(window) = app.get_window("main") {
-            if let Some(wv) = window.get_webview(&label) {
-                let _ = wv.eval("window.__qz && window.__qz.clearFind && window.__qz.clearFind()");
-            }
-        }
+        shell.eval(&label, "window.__qz && window.__qz.clearFind && window.__qz.clearFind()");
     }
     Ok(())
 }
@@ -4418,7 +4162,7 @@ mod tests {
         assert_eq!(download_risk("setup.exe", "https://a.com/setup.exe").0, "high");
         assert_eq!(download_risk("run.PS1", "https://a.com/run.ps1").0, "high");
         assert_eq!(download_risk("Tool.dmg", "https://a.com/Tool.dmg").0, "high");
-        assert_eq!(download_risk("app.jar", "https://a.com/app.jar").0, "high");
+        assert_eq!(download_risk("app.jar", "https://a.com/shell.jar").0, "high");
     }
 
     #[test]
