@@ -682,19 +682,19 @@ function updateTopbar() {
 /* ------------------------------------------------------------------ */
 function branchArt() {
   return `<svg class="sp-art" viewBox="0 0 420 420" fill="none" aria-hidden="true">
-    <path d="M360 410C320 340 296 280 250 200C228 160 204 122 170 66" stroke="#2f6b4f" stroke-width="2.4" stroke-linecap="round" opacity=".45"/>
-    <path d="M292 300C258 286 226 288 196 308" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
-    <path d="M232 172C202 164 172 168 146 186" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
-    <path d="M188 92C212 78 240 74 268 82" stroke="#2f6b4f" stroke-width="2" stroke-linecap="round" opacity=".35"/>
-    <ellipse cx="250" cy="200" rx="34" ry="13" transform="rotate(-38 250 200)" fill="#2f6b4f" opacity=".16"/>
-    <ellipse cx="204" cy="126" rx="30" ry="11" transform="rotate(24 204 126)" fill="#2f6b4f" opacity=".13"/>
-    <ellipse cx="300" cy="262" rx="30" ry="11" transform="rotate(-22 300 262)" fill="#2f6b4f" opacity=".14"/>
-    <ellipse cx="170" cy="182" rx="26" ry="10" transform="rotate(-34 170 182)" fill="#2f6b4f" opacity=".12"/>
-    <ellipse cx="150" cy="64" rx="24" ry="9" transform="rotate(30 150 64)" fill="#2f6b4f" opacity=".13"/>
-    <ellipse cx="292" cy="118" rx="22" ry="8.5" transform="rotate(-14 292 118)" fill="#b0771c" opacity=".14"/>
-    <ellipse cx="118" cy="242" rx="24" ry="9" transform="rotate(18 118 242)" fill="#b0771c" opacity=".12"/>
-    <circle cx="334" cy="168" r="4" fill="#b0771c" opacity=".3"/>
-    <circle cx="128" cy="140" r="3" fill="#2f6b4f" opacity=".3"/>
+    <path class="branch" d="M360 410C320 340 296 280 250 200C228 160 204 122 170 66" stroke-width="2.4" stroke-linecap="round" opacity=".45"/>
+    <path class="branch" d="M292 300C258 286 226 288 196 308" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <path class="branch" d="M232 172C202 164 172 168 146 186" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <path class="branch" d="M188 92C212 78 240 74 268 82" stroke-width="2" stroke-linecap="round" opacity=".35"/>
+    <ellipse class="leaf" cx="250" cy="200" rx="34" ry="13" transform="rotate(-38 250 200)" opacity=".16"/>
+    <ellipse class="leaf" cx="204" cy="126" rx="30" ry="11" transform="rotate(24 204 126)" opacity=".13"/>
+    <ellipse class="leaf" cx="300" cy="262" rx="30" ry="11" transform="rotate(-22 300 262)" opacity=".14"/>
+    <ellipse class="leaf" cx="170" cy="182" rx="26" ry="10" transform="rotate(-34 170 182)" opacity=".12"/>
+    <ellipse class="leaf" cx="150" cy="64" rx="24" ry="9" transform="rotate(30 150 64)" opacity=".13"/>
+    <ellipse class="leaf amber" cx="292" cy="118" rx="22" ry="8.5" transform="rotate(-14 292 118)" opacity=".14"/>
+    <ellipse class="leaf amber" cx="118" cy="242" rx="24" ry="9" transform="rotate(18 118 242)" opacity=".12"/>
+    <circle class="dot amber" cx="334" cy="168" r="4" opacity=".3"/>
+    <circle class="dot" cx="128" cy="140" r="3" opacity=".3"/>
   </svg>`;
 }
 
