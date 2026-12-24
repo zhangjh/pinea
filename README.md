@@ -77,6 +77,6 @@ Secret `PINEA_SITE_TOKEN`（对 `zhangjh/pinea-site` 有写权限的 GitHub toke
 
 需要重新构建已发布的版本时，可在 GitHub Actions 中手动运行本仓库的 Release 工作流并填入对应 tag。
 
-覆盖已有版本重新发布：`npm run release -- -u`（`-u` 会把本地 tag 移动到当前提交并强制推送；工作流会更新 pinea-site 中已有的 Release 并替换同名产物）。
+覆盖已有版本重新发布：`npm run release:update`（把本地 tag 移动到当前提交并强制推送；工作流会更新 pinea-site 中已有的 Release 并替换同名产物）。等价于脚本参数 `-u`：bash/zsh 下也可写 `npm run release -- -u`，但 `--` 的参数转发在不同终端 / npm 组合下并不可靠，优先使用不依赖参数转发的 `npm run release:update`。
 
 状态：桌面壳为 tao + wry + muda 薄壳（Windows 实机回归通过；macOS 未实机验证，见 docs/migration-wry.md）。

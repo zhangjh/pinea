@@ -85,12 +85,12 @@ const remoteTagExists = remoteTag.status === 0;
 if (!update) {
   if (localTagExists) {
     fail(
-      `本地已存在 tag ${tag}。\n如需重新发布，请添加 -u 覆盖：npm run release -- -u\n或手动删除：git tag -d ${tag}`
+      `本地已存在 tag ${tag}。\n如需重新发布，请运行 npm run release:update（等价于 -u，不依赖 shell 转发参数）\n或 bash：npm run release -- -u\n或手动删除：git tag -d ${tag}`
     );
   }
   if (remoteTagExists) {
     fail(
-      `远程已存在 tag ${tag}。\n如需重新发布，请添加 -u 覆盖：npm run release -- -u\n或手动删除：git push origin :refs/tags/${tag}`
+      `远程已存在 tag ${tag}。\n如需重新发布，请运行 npm run release:update（等价于 -u，不依赖 shell 转发参数）\n或 bash：npm run release -- -u\n或手动删除：git push origin :refs/tags/${tag}`
     );
   }
 } else {
