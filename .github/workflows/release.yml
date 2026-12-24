@@ -120,7 +120,7 @@ jobs:
 
       # cargo build 只产出裸可执行文件；安装包（NSIS/dmg）、签名与公证流水线尚未重建。
       - name: 构建可执行文件
-        run: cargo build --release --locked
+        run: cargo build --release --locked --manifest-path src/Cargo.toml
 
       - name: 上传安装包到 pinea-site Release
         shell: bash
@@ -135,11 +135,11 @@ jobs:
           files=()
           if [ "${PLATFORM}" = "windows-latest" ]; then
             out="dist/pinea-${TAG}-windows-x64.exe"
-            cp target/release/pinea.exe "${out}"
+            cp src/target/release/pinea.exe "${out}"
             files+=("${out}")
           else
             out="dist/pinea-${TAG}-macos-${RUNNER_ARCH}"
-            cp target/release/pinea "${out}"
+            cp src/target/release/pinea "${out}"
             files+=("${out}")
           fi
           printf '待上传：%s\n' "${files[@]}"
