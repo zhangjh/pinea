@@ -21,7 +21,7 @@ test.describe('命令面板', () => {
     await page.keyboard.press('Control+k');
     await page.locator('#pal-input').fill('设置');
 
-    const cmd = page.locator('#pal-list .list-item', { hasText: '字号、默认搜索引擎与历史保留' });
+    const cmd = page.locator('#pal-list .list-item', { hasText: '字号、搜索引擎、历史与默认浏览器' });
     await expect(cmd).toBeVisible();
     await expect(page.locator('#pal-list .list-item')).toHaveCount(2);
     await cmd.click();

@@ -350,6 +350,54 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   Ctrl+B 侧栏、Ctrl+T 新建、Ctrl+D 收藏均触发。
 - **外部衔接**：外部协议链接（mailto、会议软件唤起）逐个确认；
   是否设为系统默认浏览器由用户决定。
+- **默认浏览器**：设置页「默认浏览器」卡片（IPC `default_browser_status` /
+  `set_default_browser`），三平台都做。**系统浏览器身份来自安装包形态**，
+  裸二进制无法注册：
+  - Windows：`shell::defaultbrowser` 把当前可执行文件登记进 HKCU：
+    `Software\Pinea\Capabilities`（ApplicationName/Icon、`.htm/.html`
+    文件关联、http/https URL 关联）、`RegisteredApplications` 以及
+    `PineaHTML` / `PineaURL` 两个 ProgID 的 `shell\open\command`；不写 HKLM、
+    不请求提权。系统不允许应用静默接管，所以登记后用 `ShellExecuteW` 打开
+    `ms-settings:defaultapps?registeredAppUser=Pinea` 定位到松针条目，由用户
+    点「设为默认值」完成；状态读 `UrlAssociations\{http,https}\UserChoice`
+    的 `ProgId`。
+  - macOS：身份来自 `.app` 的 `Info.plist`（`CFBundleIdentifier` =
+    `cn.zhangjh.pinea`、`CFBundleURLTypes` 声明 http/https、
+    `CFBundleDocumentTypes` 声明 HTML）。设置时用 LaunchServices 的
+    `LSSetDefaultHandlerForURLScheme`，系统要求确认时退回打开「桌面与程序坞」
+    设置页；状态用 `LSCopyDefaultHandlerForURLScheme` 比对 bundle id。
+    不在 `.app` 里运行时 `supported=false`。
+  - Linux：身份来自用户级 `~/.local/share/applications/pinea.desktop`
+    （`MimeType` 含 `x-scheme-handler/http(s)`、`Exec=<exe> %u`），图标写到
+    `~/.local/share/icons/hicolor/256x256/apps/pinea.png`；设置走
+    `xdg-settings set default-web-browser`（缺 xdg-settings 时退回
+    `xdg-mime default`），状态用 `xdg-mime query default` 读回。全部用户级
+    文件，不需要 root。
+  卡片在窗口重新获得焦点时重查状态，以反映用户在系统设置里的改动。
+  **静默程度由系统决定**：macOS（`LSSetDefaultHandlerForURLScheme`）和 Linux
+  （`xdg-settings`）点一下即生效；Windows 自 10 起 `UserChoice` 带哈希校验、
+  微软明确禁止应用改写（Chrome/Edge 也是同样两步），所以只能"登记 + 深链定位
+  到松针条目"，用户再点一次「设为默认值」，不做哈希绕过（Win11 22H2+ 对
+  http/https 已封堵且属非文档化行为）。
+  启动时
+  若"能设置 + 当前不是默认 + 用户没选过不再提醒"，首屏渲染完（700ms）后在
+  **侧栏底部**（toast / 预算条同一块区域）出现一张提示卡片
+  （`default_browser_nag`）：不铺遮罩、不占页面、不打断浏览；「去设置」复用
+  `set_default_browser`，「不再提醒」把 `default_browser_prompt_dismissed = 1`
+  写进 settings 表，之后启动不再弹；侧栏收起时（没有可放卡片的位置）本次跳过。发布形态
+  随之一并调整：macOS 由 `scripts/package-macos.mjs` 组装 `Pinea.app`
+  （ad-hoc 签名）后打 dmg，Linux 由 `scripts/package-linux.mjs` 产出带
+  `.desktop` / `install.sh` 的 tar.gz，Windows 仍是单个 exe。
+  成为默认浏览器后系统会为每次点击新起进程（`pinea.exe <url>` /
+  `.desktop` 的 `%u` / macOS 的 GetURL Apple Event）：`shell::single_instance`
+  解析 http/https 链接与本地 .htm/.html 路径（转 `file://`），第二个进程经
+  命名管道（Windows）或数据目录里的 unix socket（macOS / Linux）把链接交给
+  已运行实例后立即退出；常驻实例的泵线程（`spawn_launch_pump`）在默认工作区
+  新标签打开并前置窗口，避免两份 GC 同时写一份 SQLite。macOS 的链接走
+  Apple Event 而非 argv，由 `AEInstallEventHandler(kAEGetURL)` 收下后进同一队列
+  （Windows/Linux 的主流程已实测；macOS 分支只做了针对 darwin 目标的类型
+  检查，未在真机验证）。
+
 - 开发者工具（内嵌停靠，Edge 风格）：WebView2 / WebKit 均无跨平台停靠 API，
   分平台处理：
   - Windows：`OpenDevToolsWindow` 总会新建独立顶层窗口（`Chrome_WidgetWin_1`，

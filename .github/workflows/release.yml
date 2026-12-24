@@ -91,6 +91,7 @@ jobs:
         include:
           - platform: windows-latest
           - platform: macos-latest
+          - platform: ubuntu-latest
     runs-on: ${{ matrix.platform }}
     steps:
       - name: 检出代码
@@ -108,6 +109,14 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
+      # wry/tao 在 Linux 上链接 WebKitGTK / GTK3（与 ci.yml 保持同一份依赖）。
+      - name: 安装 Linux 构建依赖
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
       - name: 安装 Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -118,29 +127,45 @@ jobs:
         with:
           workspaces: src -> target
 
-      # cargo build 只产出裸可执行文件；安装包（NSIS/dmg）、签名与公证流水线尚未重建。
       - name: 构建可执行文件
         run: cargo build --release --locked --manifest-path src/Cargo.toml
+
+      # 安装包形态就是"系统浏览器身份"：macOS 需要 .app（Info.plist 声明
+      # http/https），Linux 需要 .desktop 入口，Windows 直接用 exe 注册 HKCU。
+      - name: 打包 Windows exe
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp src/target/release/pinea.exe "dist/pinea-${TAG}-windows-x64.exe"
+
+      - name: 打包 macOS dmg
+        if: matrix.platform == 'macos-latest'
+        env:
+          PINEA_TAG: ${{ needs.prepare.outputs.tag }}
+        run: node scripts/package-macos.mjs
+
+      - name: 打包 Linux tar.gz
+        if: matrix.platform == 'ubuntu-latest'
+        env:
+          PINEA_TAG: ${{ needs.prepare.outputs.tag }}
+        run: node scripts/package-linux.mjs
 
       - name: 上传安装包到 pinea-site Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.PINEA_SITE_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          mkdir -p dist
-          files=()
-          if [ "${PLATFORM}" = "windows-latest" ]; then
-            out="dist/pinea-${TAG}-windows-x64.exe"
-            cp src/target/release/pinea.exe "${out}"
-            files+=("${out}")
-          else
-            out="dist/pinea-${TAG}-macos-${RUNNER_ARCH}"
-            cp src/target/release/pinea "${out}"
-            files+=("${out}")
+          files=(dist/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::没有找到安装包产物"
+            exit 1
           fi
           printf '待上传：%s\n' "${files[@]}"
           gh release upload "${TAG}" "${files[@]}" --repo "${SITE_REPO}" --clobber

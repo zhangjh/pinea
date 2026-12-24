@@ -141,8 +141,9 @@ fn json<T: Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
-/// Command table: the 50 command names and argument shapes used by `ui/app.js`
-/// (the original 49 plus `report_ua_hints`, a shell-only state report).
+/// Command table: the 54 command names and argument shapes used by `ui/app.js`
+/// (the original 49 plus `report_ua_hints`, the default-browser integration
+/// commands and the startup "set me as default" prompt pair).
 pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
     let a = if a.is_null() { &Value::Null } else { a };
     match cmd {
@@ -214,6 +215,15 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         "update_settings" => {
             let patch: SettingsPatch = arg(a, "patch")?;
             json(browser::update_settings(shell, patch)?)
+        }
+        "default_browser_status" => json(super::defaultbrowser::status()),
+        "set_default_browser" => json(super::defaultbrowser::set_default()?),
+        "default_browser_nag" => json(serde_json::json!({
+            "show": super::defaultbrowser::nag_pending(shell)
+        })),
+        "dismiss_default_browser_nag" => {
+            super::defaultbrowser::dismiss_nag(shell);
+            json(())
         }
         "add_whitelist" => json(browser::add_whitelist(shell, arg(a, "domain")?)?),
         "remove_whitelist" => json(browser::remove_whitelist(shell, arg(a, "domain")?)?),

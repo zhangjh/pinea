@@ -77,4 +77,53 @@ test.describe('设置页', () => {
     await expect(page.locator('#settings-sheet')).toHaveCount(0);
     expect(await lastCall(page, 'set_overlay')).toEqual({ open: false });
   });
+
+  test('默认浏览器卡片在未设默认时提交 set_default_browser', async ({ page }) => {
+    await boot(page);
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-default-card');
+    await expect(card.locator('.b-card-title')).toHaveText('默认浏览器');
+    const btn = card.locator('[data-action="set-default-browser"]');
+    await expect(btn).toHaveText('设为默认');
+
+    await btn.click();
+    await expect.poll(async () => callsOf(page, 'set_default_browser')).toHaveLength(1);
+    await expect(card.locator('.b-card-title')).toHaveText('默认浏览器 待系统确认');
+  });
+
+  test('已是默认浏览器时只展示状态，不再提供设置按钮', async ({ page }) => {
+    await boot(page, h.makeSnapshot(), {
+      defaultBrowser: { supported: true, isDefault: true, registered: true },
+    });
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-default-card');
+    await expect(card.locator('.b-card-title')).toHaveText('默认浏览器 已设为默认');
+    await expect(card.locator('[data-action="set-default-browser"]')).toHaveCount(0);
+  });
+
+  test('平台不支持时说明原因且不给按钮', async ({ page }) => {
+    await boot(page, h.makeSnapshot(), {
+      defaultBrowser: { supported: false, isDefault: false, registered: false },
+    });
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-default-card');
+    await expect(card.locator('.sl')).toHaveText('当前运行形式不支持');
+    await expect(card.locator('[data-action="set-default-browser"]')).toHaveCount(0);
+  });
+
+  test('macOS 拷贝给出系统设置里的确认路径', async ({ page }) => {
+    await boot(
+      page,
+      h.makeSnapshot({ platform: 'macos' }),
+      { defaultBrowser: { supported: true, isDefault: false, registered: true } }
+    );
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-default-card');
+    await expect(card.locator('.b-note')).toContainText('系统可能弹一次确认框');
+    await expect(card.locator('[data-action="set-default-browser"]')).toHaveText('设为默认');
+  });
 });

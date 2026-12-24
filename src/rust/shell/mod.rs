@@ -7,10 +7,12 @@
 //! in a cache so worker threads never block on the main loop.
 
 pub mod assets;
+pub mod defaultbrowser;
 pub mod devtools;
 pub mod ipc;
 pub mod menu;
 pub mod runtime;
+pub mod single_instance;
 pub mod webview;
 pub mod window;
 
@@ -393,10 +395,53 @@ fn read_window_info(window: &tao::window::Window) -> WindowInfo {
     }
 }
 
+/// Open links the OS handed us (startup argv + later handoffs from a second
+/// process) as new tabs in the current workspace.
+///
+/// A poll thread rather than a direct call from the pipe thread: at launch time
+/// the window/webviews may not exist yet, and every link has to go through the
+/// same path that the UI's `open_url` command uses.
+fn spawn_launch_pump(shell: Shell) {
+    std::thread::spawn(move || loop {
+        let urls = single_instance::take();
+        if !urls.is_empty() {
+            for url in urls {
+                let opts = browser::OpenOpts {
+                    force_new: true,
+                    ..Default::default()
+                };
+                if let Err(e) = browser::open_url_internal(&shell, &url, opts) {
+                    eprintln!("pinea: cannot open launch url {url}: {e}");
+                }
+            }
+            // The user clicked a link in another app: bring Pinea forward.
+            shell.run_on_main(|ms| {
+                if let Some(w) = ms.window.as_ref() {
+                    w.set_minimized(false);
+                    w.set_focus();
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    });
+}
+
 /// Entry point called from lib.rs. Builds the tao event loop, opens the
 /// existing DB, creates the main window + shell webview and runs the loop.
 pub fn run() {
     crate::gc::capture_baseline();
+
+    // Default-browser launches (`pinea.exe <url>`): hand the links to a running
+    // instance and exit, so a link click never produces a second window with a
+    // second GC on the same database.
+    let launch = single_instance::launch_urls();
+    if single_instance::handoff(&launch) {
+        return;
+    }
+    for url in launch {
+        single_instance::queue(url);
+    }
+    single_instance::serve();
 
     let data_dir = app_data_dir();
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -489,6 +534,10 @@ pub fn run() {
 
                 crate::gc::spawn_gc(shell.clone());
                 browser::restore_session(&shell);
+                // macOS: links from other apps arrive as GetURL Apple Events,
+                // not argv (Windows/Linux are handled by the launcher path).
+                single_instance::install_url_events();
+                spawn_launch_pump(shell.clone());
                 browser::emit_state(&shell);
                 #[cfg(debug_assertions)]
                 crate::e2e::maybe_spawn(shell.clone());

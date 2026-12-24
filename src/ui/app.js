@@ -176,6 +176,10 @@ const S = {
   ctxItems: [],
   dragId: null,
   wlDraft: '',
+  // Default-browser integration state; null until the first status read.
+  defaultBrowser: null,
+  // 启动提示（侧栏底部卡片）是否正在显示。
+  dbPrompt: false,
   toasts: [],
   toastSeq: 0,
 };
@@ -407,6 +411,7 @@ function renderSidebar() {
         ${inIncognito() ? '' : `<button class="new-group-btn" data-action="new-group">${ICONS.plus}新建分组</button>
         ${recentClosedHtml()}`}
       </div>
+      ${defaultPromptCardHtml()}
       <div class="toasts" id="toasts"></div>
       ${budgetChipHtml(s)}`;
   sidebar.className = 'sidebar';
@@ -796,7 +801,7 @@ const COMMANDS = [
   { id: 'close-incognito', title: '关闭无痕工作区', sub: '销毁无痕会话的全部标签与登录态', icon: 'eyeOff', keywords: 'incognito close wuhen guanbi 无痕 关闭', run: async () => { await closeOverlay(); confirmCloseIncognito(); } },
   { id: 'new-tab', title: '新建标签页', sub: '回到起始页，开始新的浏览', kbd: () => `${MOD()}T`, icon: 'plus', keywords: 'new tab xinjian xinbiaoqian', run: async () => { await closeOverlayThen(() => invoke('new_tab')); } },
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
-  { id: 'settings', title: '设置', sub: '字号、默认搜索引擎与历史保留', icon: 'gear', keywords: 'settings shezhi zihao ziti font search engine sousuo lishi', run: async () => { await openOverlay('settings'); } },
+  { id: 'settings', title: '设置', sub: '字号、搜索引擎、历史与默认浏览器', icon: 'gear', keywords: 'settings shezhi zihao ziti font search engine sousuo lishi moren liulanqi', run: async () => { await openOverlay('settings'); } },
   { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
   { id: 'history', title: '历史记录', sub: '按天浏览访问历史，可搜索、删除', kbd: () => HIST_KEY(), icon: 'clock', keywords: 'history lishi lishijilu fangwen jilu', run: async () => { await openHistory(); } },
   { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
@@ -1659,10 +1664,13 @@ function renderSettings() {
       <div class="sheet-body" id="settings-body">
         <div class="b-card" id="s-appearance-card"></div>
         <div class="b-card" id="s-search-card"></div>
+        <div class="b-card" id="s-default-card"></div>
       </div>
     </aside>`;
   $('#s-appearance-card').innerHTML = appearanceCardHtml();
   $('#s-search-card').innerHTML = searchCardHtml();
+  $('#s-default-card').innerHTML = defaultCardHtml();
+  refreshDefaultBrowser();
 }
 
 function appearanceCardHtml() {
@@ -1690,6 +1698,162 @@ function searchCardHtml() {
       <div><div class="sl">历史保留</div><div class="sd">超期记录由后台自动清理</div></div>
       <select class="sel" id="set-history-days">${historyOptionsHtml(st.history_days)}</select>
     </div>`;
+}
+
+/* --- default browser --- */
+/** 三平台系统集成的差异只体现在提示文案上，状态仍由 Rust 统一给出。 */
+function defaultBrowserPlatform() {
+  const p = S.snap && S.snap.platform;
+  return p === 'macos' ? 'macos' : p === 'windows' ? 'windows' : 'linux';
+}
+
+function defaultCardHtml() {
+  const db = S.defaultBrowser;
+  const plat = defaultBrowserPlatform();
+  const title = (extra) => `<div class="b-card-title">默认浏览器${extra ? ` <span class="extra">${extra}</span>` : ''}</div>`;
+  if (!db) {
+    return `${title()}
+      <div class="b-set-row">
+        <div><div class="sl">正在读取系统设置</div><div class="sd">检查松针是否是当前的默认浏览器</div></div>
+      </div>`;
+  }
+  if (!db.supported) {
+    const sd =
+      plat === 'macos'
+        ? 'macOS 只能把 .app 安装包识别为浏览器；当前是从命令行或裸二进制启动的，先用 dmg 安装后再设置。'
+        : '当前运行形式没有系统浏览器身份，请使用安装包版本。';
+    return `${title()}
+      <div class="b-set-row">
+        <div><div class="sl">当前运行形式不支持</div><div class="sd">${sd}</div></div>
+      </div>`;
+  }
+  if (db.isDefault) {
+    const note =
+      plat === 'macos'
+        ? '想换回其他浏览器时，在「系统设置 → 桌面与程序坞 → 默认网页浏览器」里修改即可。'
+        : plat === 'linux'
+          ? '想换回其他浏览器时，在桌面环境的默认应用设置里修改即可。'
+          : '想换回其他浏览器时，在系统设置的「默认应用」里修改即可。';
+    return `${title('已设为默认')}
+      <div class="b-set-row">
+        <div><div class="sl">链接已交给松针打开</div><div class="sd">其他应用里的 http/https 链接会在松针中新标签打开</div></div>
+      </div>
+      <div class="b-note">${ICONS.info}<span>${note}</span></div>`;
+  }
+  const note =
+    plat === 'macos'
+      ? '点击后调用系统接口直接切换，无需在设置里再确认（系统可能弹一次确认框）。'
+      : plat === 'linux'
+        ? '点击后写入用户级 .desktop 入口并调用 xdg-settings，直接生效，无需管理员权限。'
+        : 'Windows 不允许应用自己改默认浏览器：已把松针登记好并定位到条目，点「设为默认值」即可。';
+  return `${title(db.registered ? '待系统确认' : '')}
+    <div class="b-set-row">
+      <div><div class="sl">用松针打开链接</div><div class="sd">设为默认后，其他应用里的链接会直接在松针中新标签打开</div></div>
+      <button class="btn primary" data-action="set-default-browser">设为默认</button>
+    </div>
+    <div class="b-note">${ICONS.info}<span>${note}</span></div>`;
+}
+
+async function refreshDefaultBrowser() {
+  let db = null;
+  try {
+    db = await invoke('default_browser_status');
+  } catch (e) {
+    db = null;
+  }
+  S.defaultBrowser = db || { supported: false, isDefault: false, registered: false };
+  const card = $('#s-default-card');
+  if (card) card.innerHTML = defaultCardHtml();
+}
+
+async function setDefaultBrowser() {
+  const plat = defaultBrowserPlatform();
+  try {
+    const db = await invoke('set_default_browser');
+    if (db) S.defaultBrowser = db;
+    // macOS / Linux 是静默生效的；Windows 由系统强制要求用户在设置里点一次。
+    if (db && db.isDefault) {
+      toast('success', '已设为默认浏览器', '其他应用里的链接现在会在松针中打开');
+    } else if (plat === 'macos') {
+      toast('success', '已请求设为默认浏览器', '若系统弹出确认框，选择「使用松针」即可');
+    } else if (plat === 'linux') {
+      toast('success', '已写入桌面入口', '还差一步：在桌面环境的默认应用里选择松针');
+    } else {
+      toast('success', '已在系统设置里定位到松针', '点一下「设为默认值」即可（Windows 不允许应用自己修改）');
+    }
+  } catch (e) {
+    toast('error', '设置失败', String(e && e.message ? e.message : e));
+    return;
+  }
+  const card = $('#s-default-card');
+  if (card) card.innerHTML = defaultCardHtml();
+}
+
+/* --- default browser startup prompt ---
+ * 做成侧栏底部的一张卡片（和 toast、预算条同一块区域），不铺遮罩、不占页面，
+ * 用户不选也不影响继续浏览。
+ */
+let dbPromptDone = false;
+let dbPromptTries = 0;
+
+/** 启动时提醒一次"把松针设为默认浏览器"；用户选过不再提醒就不再问。 */
+async function maybePromptDefaultBrowser() {
+  if (dbPromptDone) return;
+  let res = null;
+  try {
+    res = await invoke('default_browser_nag');
+  } catch (e) {
+    dbPromptDone = true;
+    return;
+  }
+  if (!res || !res.show) {
+    dbPromptDone = true;
+    return;
+  }
+  // 侧栏收起时没有可放卡片的地方，本次不打扰（下次启动还会提醒）。
+  if (document.body.classList.contains('collapsed')) {
+    dbPromptDone = true;
+    return;
+  }
+  // 用户正在别的面板/权限提示里：稍后再试，别打断当前操作。
+  if (S.overlay || S.permCurrent) {
+    if (++dbPromptTries <= 5) setTimeout(maybePromptDefaultBrowser, 2000);
+    else dbPromptDone = true;
+    return;
+  }
+  dbPromptDone = true;
+  S.dbPrompt = true;
+  renderSidebar();
+}
+
+function defaultPromptCardHtml() {
+  if (!S.dbPrompt) return '';
+  const plat = defaultBrowserPlatform();
+  const hint =
+    plat === 'macos'
+      ? '其他应用里的链接会直接在松针中打开；系统弹确认框时选「使用松针」。'
+      : plat === 'linux'
+        ? '其他应用里的链接会直接在松针中打开；只改你自己的用户设置。'
+        : '其他应用里的链接会直接在松针中打开；在系统设置里点一下「设为默认值」即可。';
+  return `<div class="db-prompt" id="db-prompt">
+    <div class="db-prompt-title">${ICONS.gear}<span>把松针设为默认浏览器？</span></div>
+    <div class="db-prompt-text">${esc(hint)}</div>
+    <div class="db-prompt-actions">
+      <button class="btn" data-action="default-prompt-dismiss">不再提醒</button>
+      <button class="btn primary" data-action="default-prompt-set">去设置</button>
+    </div>
+  </div>`;
+}
+
+function hideDefaultPrompt() {
+  if (!S.dbPrompt) return;
+  S.dbPrompt = false;
+  renderSidebar();
+}
+
+async function dismissDefaultPrompt() {
+  hideDefaultPrompt();
+  await invoke('dismiss_default_browser_nag').catch(() => {});
 }
 
 /** Reflect the persisted snapshot without rebuilding the form (keeps focus and
@@ -2429,6 +2593,16 @@ async function handleAction(action, el, e) {
         updateSettings({ fontSize: el.dataset.value });
       }
       break;
+    case 'set-default-browser':
+      await setDefaultBrowser();
+      break;
+    case 'default-prompt-set':
+      hideDefaultPrompt();
+      await setDefaultBrowser();
+      break;
+    case 'default-prompt-dismiss':
+      await dismissDefaultPrompt();
+      break;
     case 'open-downloads':
       openOverlay('downloads');
       break;
@@ -2538,6 +2712,12 @@ document.addEventListener('click', (e) => {
     return;
   }
   handleAction(el.dataset.action, el, e);
+});
+
+/* The user completes the default-browser switch inside the system settings app;
+ * re-read the OS state when the Pinea window comes back to the foreground. */
+window.addEventListener('focus', () => {
+  if (S.overlay === 'settings') refreshDefaultBrowser();
 });
 
 document.addEventListener('mousedown', (e) => {
@@ -2946,6 +3126,9 @@ async function boot() {
   } catch (e) {
     console.error('snapshot failed', e);
   }
+
+  // 首屏渲染完再提醒，避免在窗口还没出现时弹窗。
+  setTimeout(maybePromptDefaultBrowser, 700);
 }
 
 boot();

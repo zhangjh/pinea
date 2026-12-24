@@ -14,6 +14,10 @@ function installMock(page, snapshot, opts = {}) {
         history: clone(opts.history || []),
         search: clone(opts.search || { tabs: [], history: [] }),
         find: clone(opts.find || { count: 0, index: -1 }),
+        defaultBrowser: clone(
+          opts.defaultBrowser || { supported: true, isDefault: false, registered: false }
+        ),
+        defaultBrowserNag: !!opts.defaultBrowserNag,
         seq: 0,
         normalSnapshot: null,
       };
@@ -340,6 +344,16 @@ function installMock(page, snapshot, opts = {}) {
           if (patch.historyDays != null) st.history_days = patch.historyDays;
           if (patch.fontSize != null) st.font_size = patch.fontSize;
           return clone(state.snapshot);
+        },
+        default_browser_status: () => clone(state.defaultBrowser),
+        default_browser_nag: () => ({ show: !!state.defaultBrowserNag }),
+        dismiss_default_browser_nag: () => {
+          state.defaultBrowserNag = false;
+          return null;
+        },
+        set_default_browser: () => {
+          state.defaultBrowser = { supported: true, isDefault: false, registered: true };
+          return clone(state.defaultBrowser);
         },
         add_whitelist: ({ domain }) => {
           const wl = state.snapshot.settings.whitelist;

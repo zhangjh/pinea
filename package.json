@@ -7,6 +7,8 @@
     "dev": "cargo run --manifest-path src/Cargo.toml",
     "build": "node scripts/sync-version.mjs && cargo build --release --manifest-path src/Cargo.toml && node scripts/collect-installers.mjs release",
     "build:debug": "node scripts/sync-version.mjs && cargo build --manifest-path src/Cargo.toml && node scripts/collect-installers.mjs debug",
+    "package:macos": "node scripts/package-macos.mjs",
+    "package:linux": "node scripts/package-linux.mjs",
     "release": "node scripts/release.mjs",
     "release:update": "node scripts/release.mjs -u",
     "check": "cargo check --manifest-path src/Cargo.toml",
