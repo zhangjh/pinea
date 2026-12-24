@@ -359,6 +359,7 @@ mod popups {
                 return NewWindowResponse::Allow;
             }
         };
+        crate::shell::window::apply_app_icon(&window);
         if let Some(pos) = features.position {
             // WebView2 reports the position relative to the work area and
             // WebKit relative to the screen; both are usable as-is.

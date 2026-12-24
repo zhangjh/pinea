@@ -4,9 +4,83 @@
 use super::{Shell, UserEvent};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event_loop::EventLoopWindowTarget;
-use tao::window::{Fullscreen, Window, WindowBuilder};
+use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
 
 pub const TITLE: &str = "松针 Pinea";
+
+/// 256px asset (128x128@2x.png): Windows ICON_BIG (taskbar button), Linux
+/// single window icon, macOS Dock icon.
+const ICON_PNG_LARGE: &[u8] = include_bytes!("../../../resources/icons/128x128@2x.png");
+/// 32px asset: Windows ICON_SMALL (title bar / Alt-Tab entry).
+#[cfg(target_os = "windows")]
+const ICON_PNG_SMALL: &[u8] = include_bytes!("../../../resources/icons/32x32.png");
+
+/// tao takes icons as raw RGBA; the repo's PNGs are 16-bit RGBA, so decode
+/// and normalise them to 8-bit RGBA first.
+#[cfg(not(target_os = "macos"))]
+fn decode_png_icon(png_bytes: &[u8]) -> Option<Icon> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
+/// Apply the embedded Pinea icon to a built window (main window and popups).
+///
+/// - Windows: `set_window_icon` only sets ICON_SMALL; the taskbar button and
+///   Alt-Tab use ICON_BIG, which needs `WindowExtWindows::set_taskbar_icon`.
+///   Without both, the taskbar button shows the generic blank executable icon.
+/// - Linux (GTK): single window icon from the 256px asset.
+/// - macOS: tao ignores window icons; the Dock icon is set via
+///   `set_dock_icon` (NSApplication) instead.
+pub fn apply_app_icon(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        if let Some(icon) = decode_png_icon(ICON_PNG_SMALL) {
+            window.set_window_icon(Some(icon));
+        }
+        if let Some(icon) = decode_png_icon(ICON_PNG_LARGE) {
+            window.set_taskbar_icon(Some(icon));
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(icon) = decode_png_icon(ICON_PNG_LARGE) {
+            window.set_window_icon(Some(icon));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = window;
+}
+
+/// Set the macOS Dock / Cmd-Tab icon from the embedded PNG. Must run on the
+/// main thread (call from inside the event loop). Only needed when the
+/// executable runs outside a .app bundle (cargo run, bare binary); harmless
+/// inside a bundle as well.
+#[cfg(target_os = "macos")]
+pub fn set_dock_icon() {
+    use objc2::AllocAnyThread;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let data = NSData::with_bytes(ICON_PNG_LARGE);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    unsafe { app.setApplicationIconImage(Some(&image)) };
+}
+
 /// Default 1440×900 inner size, min 1040×660 (WINDOW_MIN_W/H in browser.rs).
 pub const DEFAULT_W: f64 = 1440.0;
 pub const DEFAULT_H: f64 = 900.0;
@@ -36,6 +110,7 @@ pub fn build_main_window(elwt: &EventLoopWindowTarget<UserEvent>) -> Result<Wind
     }
 
     let window = builder.build(elwt).map_err(|e| e.to_string())?;
+    apply_app_icon(&window);
     center_window(&window);
     // Start maximized; maximizing after centering keeps the restored
     // (non-maximized) position centered.
@@ -257,4 +332,16 @@ pub fn set_min_inner_size(shell: &Shell, width: f64, height: f64) {
             w.set_maximized(true);
         }
     });
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn embedded_app_icon_decodes() {
+        assert!(super::decode_png_icon(super::ICON_PNG_LARGE).is_some());
+        #[cfg(target_os = "windows")]
+        assert!(super::decode_png_icon(super::ICON_PNG_SMALL).is_some());
+    }
 }

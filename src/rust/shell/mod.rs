@@ -417,6 +417,8 @@ pub fn run() {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 webview::set_event_loop_target(elwt);
+                #[cfg(target_os = "macos")]
+                window::set_dock_icon();
                 let window = match window::build_main_window(elwt) {
                     Ok(w) => w,
                     Err(e) => {

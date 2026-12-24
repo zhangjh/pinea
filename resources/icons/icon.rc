@@ -1,0 +1,3 @@
+// 松针 Pinea 可执行文件图标资源（Windows）。RC.EXE 以本文件所在目录为
+// 相对路径基准，因此 icon.ico 不需要写路径前缀。
+1 ICON "icon.ico"

@@ -2,6 +2,7 @@
 name = "pinea"
 version = "1.0.1"
 edition = "2021"
+build = "build.rs"
 
 [lib]
 name = "pinea_lib"
@@ -23,12 +24,18 @@ url = "2"
 tokio = { version = "1", features = ["rt"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
+# Decode the embedded 16-bit PNG app icon to 8-bit RGBA for tao's Icon (already
+# pulled in transitively by wry; used directly by shell::window).
+png = "0.18"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSPasteboard", "block2"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSPasteboard", "block2", "NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebViewConfiguration"] }
 
 [target.'cfg(windows)'.dependencies]
