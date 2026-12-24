@@ -350,7 +350,37 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   Ctrl+B 侧栏、Ctrl+T 新建、Ctrl+D 收藏均触发。
 - **外部衔接**：外部协议链接（mailto、会议软件唤起）逐个确认；
   是否设为系统默认浏览器由用户决定。
-- 开发者工具：WebView 自带，留开关（release 版需开 feature）。
+- 开发者工具（内嵌停靠，Edge 风格）：WebView2 / WebKit 均无跨平台停靠 API，
+  分平台处理：
+  - Windows：`OpenDevToolsWindow` 总会新建独立顶层窗口（`Chrome_WidgetWin_1`，
+    属 msedgewebview2.exe 进程）。`shell::devtools` 在 `open_devtools` 后由
+    工作线程轮询找新增的 DevTools 窗口，回主线程把它 `SetParent` 进主窗口内
+    底部的裁剪容器 `PineaDevtoolsDock`（去掉 popup/caption 样式，`WS_CHILD`）；
+    Chromium 自绘标题栏去除 `WS_CAPTION` 不会消失，故按 DevTools 的
+    `Chrome_RenderWidgetHostHWND` 实测 inset 把窗口整体上移/左移、由容器裁掉
+    标题栏与不可见 resize 边框。页面 webview 通过 `bounds_for` 扣掉面板高度
+    （`DOCK_RATIO = 0.45`，按物理像素量化使 Win32 与 wry 边界一致），与面板
+    上下分栏。窗口 resize / 侧栏折叠 / UI 缩放走 `apply_layout` →
+    `devtools::layout_with` 重新锚定；切换标签、新建标签、关闭标签/webview
+    与退出都会收起面板并恢复页面；用户点 DevTools 自带关闭按钮（或其内部
+    `Ctrl+W`）时由 `EVENT_OBJECT_DESTROY` WinEvent 钩子发现并清理。壳 UI
+    （`main`）webview 没有页面内容区，仍用独立 DevTools 窗口；
+    `show_console` 只打开面板，不能自动切到 Console 页签（WebView2 无此 API）。
+    默认永远是内嵌；用户按 **F12** 可把面板弹出为 WebView2 原生独立窗口，
+    再按一次收回（关闭旧窗口重新打开再停靠，因同一窗口重新 `SetParent` 会让
+    Chromium 合成器留白）。WebView2 自带 F12 / Ctrl+Shift+I 被
+    `with_browser_accelerator_keys(false)` 禁用，故 F12 走 `src/ui/shortcuts.js`
+    → `handle_menu("devtools_separate")` → `devtools::toggle_separate`；
+    未启用引擎全部加速器（否则 F5/Ctrl+P 等会与共享快捷键表冲突），
+    也不为低频场景增加命令面板/菜单入口。
+  - macOS：WKInspector 原生停靠在标签 webview 内（`_inspector show`，不再
+    `detach` 到独立窗口），`showConsole` 沿用；**未做 Mac 实机验证**，若
+    WebKit 行为异常，恢复 `detach` 即退回原独立窗口方案。F12 映射到同一动作
+    id（`shortcuts.rs` 原生 NSEvent 表），但 macOS 分支只打开引擎自带
+    inspector、不实现「弹出独立窗口」降级为原生停靠布局（WKInspector 无公开
+    dock-side/detach 开关，未实机验证）。
+  - Linux：WebKitGTK 只提供独立 inspector 窗口，未内嵌；F12 同样只打开引擎
+    自带 inspector（本来就是独立窗口）。
 - 后置：分屏双页、画中画、阅读模式、翻译、手势（部分进模块第二批）。
 
 ### 6.1 无痕工作区（隐私模式）

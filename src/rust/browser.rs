@@ -481,11 +481,20 @@ pub fn bounds_for(shell: &Shell, sidebar_w: f64, ui_zoom: f64) -> (f64, f64, f64
     let w = info.width;
     let h = info.height;
     let top_h = TOPBAR_H * ui_zoom;
+    let content_h = (h - top_h).max(120.0);
+    // Windows: a docked DevTools panel (bottom of the content area) takes its
+    // share of the height, so the page webview tiles with it instead of being
+    // covered. No dock on other platforms (macOS docks inside the page
+    // webview itself; Linux opens a separate inspector window).
+    let dock_h = match shell.devtools_dock() {
+        Some(d) => crate::shell::devtools::dock_height(content_h, info.scale, d.ratio),
+        None => 0.0,
+    };
     (
         sidebar_w,
         top_h,
         (w - sidebar_w).max(120.0),
-        (h - top_h).max(120.0),
+        (content_h - dock_h).max(120.0),
     )
 }
 
@@ -1694,12 +1703,14 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
     let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
     let eff = effective_page_zoom(zoom, page_scale);
     let show_label = label.clone();
+    let dev_shell = shell.clone();
     shell.run_on_main(move |ms| {
-        for l in others {
-            if let Some(wv) = ms.webviews.get(&l) {
-                if wv.is_devtools_open() {
-                    wv.close_devtools();
-                }
+        for l in &others {
+            // Close the previous tab's inspector (docked DevTools panel on
+            // Windows; WKInspector on macOS) instead of leaving it attached
+            // to a hidden webview.
+            crate::shell::devtools::close(&dev_shell, ms, l);
+            if let Some(wv) = ms.webviews.get(l) {
                 let _ = wv.set_visible(false);
             }
         }
@@ -1744,11 +1755,10 @@ pub fn new_tab_internal(shell: &Shell) -> Result<Snapshot, String> {
     };
     let _ = ws;
     if let Some(l) = hide {
+        let dev_shell = shell.clone();
         shell.run_on_main(move |ms| {
+            crate::shell::devtools::close(&dev_shell, ms, &l);
             if let Some(wv) = ms.webviews.get(&l) {
-                if wv.is_devtools_open() {
-                    wv.close_devtools();
-                }
                 let _ = wv.set_visible(false);
             }
         });
@@ -2460,7 +2470,11 @@ pub fn apply_layout(shell: &Shell) {
     };
     let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
     let eff = effective_page_zoom(zoom, page_scale);
+    let layout_shell = shell.clone();
     shell.run_on_main(move |ms| {
+        // Keep a docked DevTools panel anchored to the content area on every
+        // layout pass (window resize, sidebar toggle, UI zoom).
+        crate::shell::devtools::layout_with(&layout_shell, sidebar_w, ui_zoom);
         if let Some(wv) = ms.webviews.get(&label) {
             let rect = wry::Rect {
                 position: wry::dpi::LogicalPosition::new(bx, by).into(),

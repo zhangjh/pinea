@@ -24,8 +24,9 @@
     const code = (...xs) => xs.indexOf(c) !== -1;
     const key = (...xs) => xs.indexOf(k) !== -1;
 
-    // F11 toggles fullscreen with no modifiers.
+    // F11 toggles fullscreen; F12 pops DevTools out (or docks it back).
     if (!ctrl && !alt && !meta && !shift && (code('F11') || key('f11'))) return 'toggle_fullscreen';
+    if (!ctrl && !alt && !meta && !shift && (code('F12') || key('f12'))) return 'devtools_separate';
 
     // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs.
     if (ctrl && !alt && !meta && (code('Tab') || key('tab'))) return shift ? 'prev_tab' : 'next_tab';

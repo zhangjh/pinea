@@ -7,6 +7,7 @@
 //! in a cache so worker threads never block on the main loop.
 
 pub mod assets;
+pub mod devtools;
 pub mod ipc;
 pub mod menu;
 pub mod runtime;
@@ -76,6 +77,10 @@ pub struct Shell {
     proxy: EventLoopProxy<UserEvent>,
     state: Arc<AppState>,
     win: Arc<Mutex<WindowInfo>>,
+    /// Docked DevTools panel (Windows). Read by worker threads in
+    /// `browser::bounds_for` to shrink the page webview, written on the main
+    /// thread by `shell::devtools`.
+    dock: Arc<Mutex<Option<devtools::DockInfo>>>,
     main_thread: ThreadId,
     exited: Arc<AtomicBool>,
 }
@@ -86,9 +91,18 @@ impl Shell {
             proxy,
             state,
             win: Arc::new(Mutex::new(WindowInfo::default())),
+            dock: Arc::new(Mutex::new(None)),
             main_thread: std::thread::current().id(),
             exited: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn devtools_dock(&self) -> Option<devtools::DockInfo> {
+        self.dock.lock().unwrap().clone()
+    }
+
+    pub fn set_devtools_dock(&self, dock: Option<devtools::DockInfo>) {
+        *self.dock.lock().unwrap() = dock;
     }
 
     pub fn state(&self) -> &AppState {
@@ -261,9 +275,12 @@ impl Shell {
 
     /// Remove the webview from MainState and drop it on the main thread
     /// (Windows: closes the WebView2 controller; macOS: removes the subview).
+    /// Any inspector attached to it (docked DevTools panel) is closed first.
     pub fn close_webview(&self, label: &str) {
         let label = label.to_string();
+        let shell = self.clone();
         self.run_on_main(move |ms| {
+            devtools::close(&shell, ms, &label);
             let _ = ms.webviews.remove(&label);
         });
     }
@@ -277,33 +294,41 @@ impl Shell {
         });
     }
 
+    /// Open (or focus) the embedded inspector for `label`. On Windows the
+    /// WebView2 DevTools window is re-parented into the main window as a
+    /// docked panel (see `devtools`); other platforms defer to wry.
     pub fn open_devtools(&self, label: &str) {
         let label = label.to_string();
+        let shell = self.clone();
         self.run_on_main(move |ms| {
-            if let Some(wv) = ms.webviews.get(&label) {
-                wv.open_devtools();
-            }
+            devtools::open(&shell, ms, &label);
         });
     }
 
+    /// Close the inspector for `label` (docked panel on Windows; wry's own
+    /// devtools elsewhere). The page re-expands to the full content area.
     pub fn close_devtools(&self, label: &str) {
         let label = label.to_string();
+        let shell = self.clone();
         self.run_on_main(move |ms| {
-            if let Some(wv) = ms.webviews.get(&label) {
-                wv.close_devtools();
-            }
+            devtools::close(&shell, ms, &label);
         });
     }
 
     pub fn is_devtools_open(&self, label: &str) -> bool {
         let label = label.to_string();
-        self.run_on_main_sync(move |ms| {
-            ms.webviews
-                .get(&label)
-                .map(|wv| wv.is_devtools_open())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
+        self.run_on_main_sync(move |ms| devtools::is_open(ms, &label))
+            .unwrap_or(false)
+    }
+
+    /// F12: switch the inspector between the embedded panel and WebView2's
+    /// native separate window (see `devtools::toggle_separate`).
+    pub fn toggle_devtools_separate(&self, label: &str) {
+        let label = label.to_string();
+        let shell = self.clone();
+        self.run_on_main(move |ms| {
+            devtools::toggle_separate(&shell, ms, &label);
+        });
     }
 
     pub fn quit(&self) {
@@ -479,6 +504,7 @@ pub fn run() {
             }
             Event::UserEvent(UserEvent::Quit) => {
                 webview::close_all_popups();
+                devtools::shutdown(&shell);
                 if let Some(ms) = main_state.as_mut() {
                     ms.webviews.clear();
                     ms.window = None;
@@ -491,6 +517,7 @@ pub fn run() {
                 WindowEvent::CloseRequested => {
                     if main_window_id == Some(window_id) {
                         webview::close_all_popups();
+                        devtools::shutdown(&shell);
                         if let Some(ms) = main_state.as_mut() {
                             ms.webviews.clear();
                             ms.window = None;
@@ -505,6 +532,7 @@ pub fn run() {
                 WindowEvent::Destroyed => {
                     if main_window_id == Some(window_id) {
                         webview::close_all_popups();
+                        devtools::shutdown(&shell);
                         *control_flow = ControlFlow::Exit;
                     } else {
                         webview::close_popup_by_window(window_id);

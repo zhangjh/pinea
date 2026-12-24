@@ -78,12 +78,22 @@ fn devtools_label(shell: &Shell, tab_id: Option<&str>) -> String {
         .unwrap_or_else(|| "main".to_string())
 }
 
-/// Show Web Inspector and (on macOS) detach it into its own window.
+/// Show Web Inspector (embedded in the window).
 ///
-/// WKInspector docks by default, and docking resets the inspected child webview's
-/// frame to the full window, which would cover our sidebar and topbar. `detach`
-/// only works after the frontend page exists and is visible, so retry briefly on
-/// the main thread until it lands, then stop.
+/// macOS: WKWebView's inspector docks inside the tab webview itself (an
+/// embedded split view, like Edge's docked DevTools) — `_inspector show` is
+/// WKInspector's dock request, while `detach` would move it into a separate
+/// window, which is what we no longer want. Docking may make WebKit reset the
+/// inspected child webview's frame to the full window, so the loop below
+/// re-applies Pinea's layout while the docked inspector settles.
+/// NOTE: the docked macOS path is not verified on real Mac hardware (this
+/// change was verified on Windows only); if WebKit misbehaves there, adding
+/// `detach` back before `showConsole`/after the visibility check restores the
+/// previous separate-window behavior.
+///
+/// Windows/Linux: `shell.open_devtools` — on Windows `shell::devtools`
+/// re-parents WebView2's DevTools window into the main window as a docked
+/// panel below the page (Edge-style); Linux keeps WebKitGTK's inspector window.
 fn show_devtools(shell: &Shell, label: &str, console: bool) {
     #[cfg(target_os = "macos")]
     {
@@ -113,32 +123,37 @@ fn show_devtools(shell: &Shell, label: &str, console: bool) {
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 let console_sent = shown_console.clone();
                 let l = label.clone();
-                let ok = s
-                    .with_webview_sync(&l, move |wv| unsafe {
-                        let view = wv.webview();
-                        let obj = &*view as *const _ as *mut objc2::runtime::AnyObject;
-                        if obj.is_null() {
-                            return true;
-                        }
-                        let inspector: *mut objc2::runtime::AnyObject =
-                            objc2::msg_send![obj, _inspector];
-                        if inspector.is_null() {
-                            return true;
-                        }
-                        let visible: bool = objc2::msg_send![inspector, isVisible];
-                        if !visible {
-                            return true;
-                        }
-                        if console && !console_sent.swap(true, Ordering::Relaxed) {
-                            let _: () = objc2::msg_send![inspector, showConsole];
-                        }
-                        let _: () = objc2::msg_send![inspector, detach];
-                        true
-                    })
-                    .unwrap_or(false);
-                if ok {
-                    // Docking temporarily resets the child webview frame; put it back.
-                    crate::browser::apply_layout(&s);
+                let r = s.with_webview_sync(&l, move |wv| unsafe {
+                    let view = wv.webview();
+                    let obj = &*view as *const _ as *mut objc2::runtime::AnyObject;
+                    if obj.is_null() {
+                        return true;
+                    }
+                    let inspector: *mut objc2::runtime::AnyObject =
+                        objc2::msg_send![obj, _inspector];
+                    if inspector.is_null() {
+                        return true;
+                    }
+                    let visible: bool = objc2::msg_send![inspector, isVisible];
+                    if !visible {
+                        return true;
+                    }
+                    if console && !console_sent.swap(true, Ordering::Relaxed) {
+                        let _: () = objc2::msg_send![inspector, showConsole];
+                    }
+                    // Keep the inspector docked inside the tab webview (no
+                    // `detach`): it stays embedded in the page area.
+                    true
+                });
+                match r {
+                    Some(true) => {
+                        // Docking temporarily resets the child webview frame;
+                        // put it back.
+                        crate::browser::apply_layout(&s);
+                    }
+                    Some(false) => {}
+                    // Tab webview is gone: stop retrying.
+                    None => break,
                 }
             }
         });
@@ -292,6 +307,13 @@ pub(crate) fn handle_menu(shell: &Shell, id: &str) {
         }
         "show_console" => {
             open_console(shell, None);
+        }
+        // F12: WebView2's own F12 / Ctrl+Shift+I are disabled by
+        // `with_browser_accelerator_keys(false)`, so the shared shortcut
+        // table routes F12 here to pop DevTools out (or dock it back).
+        "devtools_separate" => {
+            let label = devtools_label(shell, None);
+            shell.toggle_devtools_separate(&label);
         }
         _ => {}
     }

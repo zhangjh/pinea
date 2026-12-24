@@ -47,9 +47,12 @@ enum Shortcut {
 fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) -> Option<Shortcut> {
     use Shortcut::*;
 
-    // F11
+    // F11 / F12 (macOS virtual key codes 103 / 111).
     if !cmd && !ctrl && !alt && !shift && code == 103 {
         return Some(Fullscreen);
+    }
+    if !cmd && !ctrl && !alt && !shift && code == 111 {
+        return Some(Menu("devtools_separate"));
     }
     // Control + Tab / Control + Shift + Tab
     if ctrl && !cmd && !alt && code == 48 {
@@ -170,6 +173,12 @@ fn handle_key(shell: &crate::shell::Shell, ev: &objc2_app_kit::NSEvent) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f12_pops_devtools_out() {
+        assert_eq!(map_key(111, false, false, false, false, ""), Some(Shortcut::Menu("devtools_separate")));
+        assert_eq!(map_key(103, false, false, false, false, ""), Some(Shortcut::Fullscreen));
+    }
 
     #[test]
     fn zoom_family() {
