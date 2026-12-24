@@ -27,6 +27,11 @@ uuid = { version = "1", features = ["v4"] }
 # Decode the embedded 16-bit PNG app icon to 8-bit RGBA for tao's Icon (already
 # pulled in transitively by wry; used directly by shell::window).
 png = "0.18"
+# 应用内更新：拉取 Releases feed 并下载安装包。release 资产域名不带 CORS
+# 头，页面里的 fetch 读不到，所以下载放在 Rust 侧。
+# 锁在 3.1.4：更新版本的默认 rustls 特性改用 aws-lc-rs（依赖 cmake/NASM，
+# 编译时间翻数倍），这里要的是基于 ring 的默认 TLS。
+ureq = { version = "=3.1.4", default-features = false, features = ["rustls", "gzip"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"

@@ -141,9 +141,10 @@ fn json<T: Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
-/// Command table: the 54 command names and argument shapes used by `ui/app.js`
+/// Command table: the 57 command names and argument shapes used by `ui/app.js`
 /// (the original 49 plus `report_ua_hints`, the default-browser integration
-/// commands and the startup "set me as default" prompt pair).
+/// commands, the startup "set me as default" prompt pair and the three
+/// in-app update commands).
 pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
     let a = if a.is_null() { &Value::Null } else { a };
     match cmd {
@@ -223,6 +224,13 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         })),
         "dismiss_default_browser_nag" => {
             super::defaultbrowser::dismiss_nag(shell);
+            json(())
+        }
+        // 应用内更新：检查 / 当前状态 / 重启并替换安装包。
+        "update_status" => json(crate::update::status()),
+        "update_check" => json(crate::update::check(shell)?),
+        "update_apply" => {
+            crate::update::apply_and_restart(shell)?;
             json(())
         }
         "add_whitelist" => json(browser::add_whitelist(shell, arg(a, "domain")?)?),

@@ -8,6 +8,7 @@ mod inject;
 mod perm;
 mod shell;
 mod shortcuts;
+mod update;
 
 use browser::{
     activate_tab_internal, close_tab_internal, go_back_internal, go_forward_internal,

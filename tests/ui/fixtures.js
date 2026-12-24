@@ -178,6 +178,7 @@ function makeSnapshot(over = {}) {
       { id: 11, url: 'https://news.example.com/a', title: '旧闻', domain: 'news.example.com', closed_at: NOW - 600_000 },
     ],
     platform: 'windows',
+    version: '1.0.2',
     counts: { live: 3, warm: 1, cold: 1, archived: 1 },
     incognito_active: false,
   };

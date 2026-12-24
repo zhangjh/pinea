@@ -156,6 +156,7 @@ body.mac .side-head { padding-left: 82px; }
   height: 28px;
   display: grid;
   place-items: center;
+  position: relative;
   border: none;
   background: transparent;
   color: var(--ink-2);
@@ -168,6 +169,19 @@ body.mac .side-head { padding-left: 82px; }
 .icon-btn:active { transform: scale(0.94); }
 .icon-btn:disabled { opacity: 0.3; cursor: default; pointer-events: none; }
 .icon-btn svg { width: 16px; height: 16px; }
+
+/* 设置入口的更新角标：有可用/已就绪的新版本时显示。 */
+.update-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pine);
+  box-shadow: 0 0 0 2px var(--paper);
+  pointer-events: none;
+}
 
 .ws-switch { position: relative; flex: none; padding: 0 10px 6px; }
 .ws-pill {
@@ -1174,6 +1188,18 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .b-bar { height: 6px; border-radius: 99px; background: rgba(27, 33, 29, 0.07); overflow: hidden; margin-top: 10px; }
 .b-bar i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, #4b8f6f, var(--pine)); transition: width 0.3s ease; }
 .b-bar.warn i { background: linear-gradient(90deg, #d29b3c, #b4453a); }
+/* 关于卡片：品牌头 + 扫码支持占位 */
+.about-head { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.about-logo { width: 34px; height: 34px; border-radius: 10px; background: var(--pine-tint); color: var(--pine); display: grid; place-items: center; flex: none; }
+.about-logo svg { width: 20px; height: 20px; }
+.about-brand { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.about-brand b { font-size: 13.5px; font-weight: 650; letter-spacing: -0.01em; }
+.about-brand span { font-size: 11px; color: var(--muted); }
+.about-qr-title { margin: 14px 0 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; color: var(--faint); }
+.about-qr { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+.qr-card { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 12px 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
+.qr-img { width: 112px; height: 112px; display: block; border-radius: 8px; background: #fff; }
+.qr-label { font-size: 11.5px; font-weight: 560; color: var(--ink-2); }
 .b-note { display: flex; gap: 7px; align-items: flex-start; margin-top: 10px; font-size: 11.5px; color: var(--muted); line-height: 1.55; }
 .b-note svg { width: 13px; height: 13px; flex: none; margin-top: 2px; color: var(--faint); }
 .b-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
@@ -1202,6 +1228,7 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .b-set-row:first-of-type { border-top: none; padding-top: 0; }
 .b-set-row .sl { font-size: 12.5px; color: var(--ink); font-weight: 560; }
 .b-set-row .sd { font-size: 11px; color: var(--muted); margin-top: 1px; }
+.b-set-row .b-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .b-set-row.stack { flex-direction: column; align-items: stretch; gap: 10px; }
 .seg-pick {
   display: grid;

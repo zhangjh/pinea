@@ -180,6 +180,9 @@ const S = {
   defaultBrowser: null,
   // 启动提示（侧栏底部卡片）是否正在显示。
   dbPrompt: false,
+  // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
+  update: null,
+  updateReadyToasted: false,
   toasts: [],
   toastSeq: 0,
 };
@@ -476,7 +479,7 @@ function initTopbar() {
       <button class="icon-btn" data-action="open-find" title="页内查找 (${MOD()}F)">${ICONS.find}</button>
       <button class="icon-btn" data-action="open-downloads" title="下载内容 (${MOD()}J)">${ICONS.download}</button>
       <button class="mem-pill" id="mem-pill" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)"><span class="pip"></span><span class="mem-text">— MB</span></button>
-      <button class="icon-btn" data-action="open-settings" title="设置">${ICONS.gear}</button>
+      <button class="icon-btn" id="btn-settings" data-action="open-settings" title="设置">${ICONS.gear}<span class="update-dot" id="update-dot" hidden></span></button>
       <button class="icon-btn" data-action="open-palette" title="命令面板 (${MOD()}K)">${ICONS.command}</button>
     </div>
     ${IS_MAC ? '' : `<div class="win-ctrls" id="win-ctrls">
@@ -1665,11 +1668,13 @@ function renderSettings() {
         <div class="b-card" id="s-appearance-card"></div>
         <div class="b-card" id="s-search-card"></div>
         <div class="b-card" id="s-default-card"></div>
+        <div class="b-card" id="s-about-card"></div>
       </div>
     </aside>`;
   $('#s-appearance-card').innerHTML = appearanceCardHtml();
   $('#s-search-card').innerHTML = searchCardHtml();
   $('#s-default-card').innerHTML = defaultCardHtml();
+  $('#s-about-card').innerHTML = aboutCardHtml();
   refreshDefaultBrowser();
 }
 
@@ -1906,6 +1911,157 @@ async function addWhitelist() {
 async function removeWhitelist(domain) {
   const res = await runCmd('remove_whitelist', { domain });
   if (res && S.overlay === 'budget') renderBudget(true);
+}
+
+/* --- in-app update ---
+ * 检查由 UI 定时触发：启动后一次 + 每天 14:00 一次，静默进行。
+ * 网络请求、下载与「重启后替换安装包」都在 Rust 侧完成
+ * （Release 资产域名不带 CORS 头，页面里的 fetch 读不到）。
+ */
+const UPDATE_CHECK_HOUR = 14;
+const UPDATE_RELEASES_URL = 'https://github.com/zhangjh/pinea-site/releases';
+
+function updatePending() {
+  const u = S.update;
+  return !!u && (u.state === 'checking' || u.state === 'downloading');
+}
+
+function syncUpdateBadge() {
+  const btn = $('#btn-settings');
+  const u = S.update;
+  const on = !!u && (u.state === 'downloading' || u.state === 'ready');
+  if (btn) {
+    btn.title = on && u.latest
+      ? `设置 · 新版本 v${u.latest}${u.state === 'ready' ? ' 已就绪，重启后更新' : ' 正在下载'}`
+      : '设置';
+  }
+  const dot = $('#update-dot');
+  if (dot) dot.hidden = !on;
+}
+
+function setUpdateState(st) {
+  S.update = st || null;
+  syncUpdateBadge();
+  if (S.overlay === 'settings') {
+    const card = $('#s-about-card');
+    if (card) card.innerHTML = aboutCardHtml();
+  }
+  if (st && st.state === 'ready' && !S.updateReadyToasted) {
+    S.updateReadyToasted = true;
+    toast('info', `新版本 v${st.latest} 已下载`, '打开设置点「重启并更新」即可完成升级。');
+  }
+}
+
+async function checkForUpdate(manual) {
+  if (updatePending()) return;
+  try {
+    const st = await invoke('update_check');
+    if (st) setUpdateState(st);
+  } catch (e) {
+    // 静默检查失败不打扰：状态由 Rust 的 update-status 事件落到设置卡片里。
+    if (manual) toast('error', '检查更新失败', String(e && e.message ? e.message : e));
+  }
+}
+
+function nextUpdateCheckDelay() {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate(), UPDATE_CHECK_HOUR, 0, 0, 0);
+  if (next <= now) next.setDate(next.getDate() + 1);
+  return next.getTime() - now.getTime();
+}
+
+function scheduleDailyUpdateCheck() {
+  setTimeout(async () => {
+    await checkForUpdate(false);
+    scheduleDailyUpdateCheck();
+  }, nextUpdateCheckDelay());
+}
+
+const ABOUT_SITE_URL = 'https://pinea.zhangjh.cn';
+
+function aboutQrHtml() {
+  return [
+    ['about-wechat.png', '微信公众号'],
+    ['about-sponsor.png', '赞赏码'],
+  ]
+    .map(
+      ([file, label]) => `<div class="qr-card">
+        <img class="qr-img" src="/assets/${file}" alt="${label}" draggable="false" />
+        <div class="qr-label">${label}</div>
+      </div>`
+    )
+    .join('');
+}
+
+/** 关于卡片里的版本 / 更新状态行：按钮随更新状态切换。 */
+function aboutVersionRow() {
+  const u = S.update;
+  const cur = (u && u.current) || (S.snap && S.snap.version) || '';
+  const curText = cur ? `v${cur}` : '未知版本';
+  const hint = `启动时与每天 ${UPDATE_CHECK_HOUR}:00 自动检查`;
+  let sd = hint;
+  let action = `<button class="btn" data-action="update-check">检查更新</button>`;
+  let extra = '';
+  if (u) {
+    if (u.state === 'checking') {
+      sd = '正在检查更新…';
+      action = '';
+    } else if (u.state === 'downloading') {
+      const pct = Math.max(0, Math.min(100, u.progress || 0));
+      sd = `正在后台下载 v${u.latest || ''}，完成后提示重启更新`;
+      action = `<span class="sd">${pct}%</span>`;
+      extra = `<div class="b-bar"><i style="width:${pct}%"></i></div>`;
+    } else if (u.state === 'ready') {
+      sd = `新版本 v${u.latest || ''} 已下载，重启后自动替换当前版本`;
+      action = `<button class="btn primary" data-action="update-apply">重启并更新</button>`;
+      extra = `<div class="b-note">${ICONS.info}<span>升级会重启应用；打开的标签、分组与历史都会保留。</span></div>`;
+    } else if (u.state === 'error') {
+      sd = `检查失败：${u.error || '暂时无法连接更新服务'}`;
+      action = `<div class="b-row-actions"><button class="btn" data-action="update-releases">发布页</button><button class="btn" data-action="update-check">重试</button></div>`;
+    } else {
+      sd = `已是最新 · ${hint}`;
+    }
+  }
+  return `<div class="b-set-row">
+      <div><div class="sl">当前版本 ${esc(curText)}</div><div class="sd">${esc(sd)}</div></div>
+      ${action}
+    </div>${extra}`;
+}
+
+function aboutCardHtml() {
+  return `<div class="b-card-title">关于</div>
+    <div class="about-head">
+      <span class="about-logo">${ICONS.logo}</span>
+      <div class="about-brand">
+        <b>松针 Pinea</b>
+        <span>轻量、AI 原生的桌面浏览器</span>
+      </div>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">网站</div><div class="sd">pinea.zhangjh.cn</div></div>
+      <button class="btn" data-action="about-site">打开</button>
+    </div>
+    ${aboutVersionRow()}
+    <div class="about-qr-title">扫码支持</div>
+    <div class="about-qr">${aboutQrHtml()}</div>`;
+}
+
+function applyUpdate() {
+  const u = S.update;
+  if (!u || u.state !== 'ready') return;
+  confirmAction(
+    '重启并更新',
+    `松针将立即退出，替换为 v${u.latest} 后自动重启。未提交的页面输入会丢失，其余标签与历史保留。`,
+    '立即更新',
+    false,
+    async () => {
+      try {
+        await invoke('update_apply');
+      } catch (e) {
+        toast('error', '更新失败', String(e && e.message ? e.message : e));
+      }
+    }
+  );
 }
 
 /* --- downloads --- */
@@ -2603,6 +2759,22 @@ async function handleAction(action, el, e) {
     case 'default-prompt-dismiss':
       await dismissDefaultPrompt();
       break;
+    case 'update-check':
+      await checkForUpdate(true);
+      break;
+    case 'update-apply':
+      applyUpdate();
+      break;
+    case 'update-releases':
+      await closeOverlayThen(() =>
+        invoke('open_url', { url: UPDATE_RELEASES_URL, opts: { forceNew: true } })
+      );
+      break;
+    case 'about-site':
+      await closeOverlayThen(() =>
+        invoke('open_url', { url: ABOUT_SITE_URL, opts: { forceNew: true } })
+      );
+      break;
     case 'open-downloads':
       openOverlay('downloads');
       break;
@@ -3106,6 +3278,7 @@ async function boot() {
     const p = e.payload || {};
     toast(p.kind || 'info', p.title || '', p.text || '');
   });
+  await listen('update-status', (e) => setUpdateState(e.payload));
   await listen('permission-request', (e) => enqueuePermission(e.payload));
   await listen('permission-cancelled', (e) => {
     const tokens = new Set(Array.isArray(e.payload) ? e.payload : []);
@@ -3129,6 +3302,15 @@ async function boot() {
 
   // 首屏渲染完再提醒，避免在窗口还没出现时弹窗。
   setTimeout(maybePromptDefaultBrowser, 700);
+
+  // 更新检查：先恢复「已下载待重启」的角标，再静默检查一次；之后每天 14:00 再查。
+  try {
+    setUpdateState(await invoke('update_status'));
+  } catch (e) {
+    // 取不到状态就不显示角标，等首次检查完成后由 update-status 事件补齐。
+  }
+  setTimeout(() => checkForUpdate(false), 8000);
+  scheduleDailyUpdateCheck();
 }
 
 boot();

@@ -203,6 +203,9 @@ pub struct Snapshot {
     pub downloads: Vec<DownloadView>,
     pub closed_tabs: Vec<ClosedTabView>,
     pub platform: String,
+    /// 当前应用版本（Cargo.toml 的 [package] version，构建前由
+    /// scripts/sync-version.mjs 从 package.json 同步）。
+    pub version: String,
     pub counts: Counts,
     /// An incognito session exists (its workspace may not be the active one).
     pub incognito_active: bool,
