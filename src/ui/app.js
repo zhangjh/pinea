@@ -1718,8 +1718,8 @@ function memCardHtml(b) {
     ${over ? `<div class="b-note">${ICONS.info}<span>已超过内存上限：按回收评分优先冷存最久未用的非 Root 标签，每 15 秒最多 1 个，避免引擎回收滞后时连续误清。</span></div>` : ''}
     <div class="b-note">${ICONS.info}<span>${
       b.reclaim_lag
-        ? 'macOS 冷存后引擎进程池回收有滞后，内存不会立刻下降；面板按进程组实际占用呈现。'
-        : 'Windows 销毁 WebView 即回收对应渲染进程，冷存后内存随之回落。'
+        ? 'macOS 冷存后引擎进程池回收有滞后，内存不会立刻下降；面板按进程组私有占用呈现，共享页不重复计算。'
+        : '销毁 WebView 即回收对应渲染进程，冷存后内存随之回落；面板按进程组私有占用呈现，共享页不重复计算。'
     }</span></div>`;
 }
 
