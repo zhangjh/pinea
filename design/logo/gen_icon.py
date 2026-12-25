@@ -45,8 +45,9 @@ def needle_path(base, tip, width, bend=0.0):
 def icon(mode="dark", rx=230):
     ring, ndl = ring_tail_path(), needle_path((450, 550), (646, 398), 54, bend=-4)
     if mode == "mark":
-        # 透明底版：去掉底与圆角，主形按外接框放大到约 94% 画布并居中
-        P = (f'<g transform="translate(512,512) scale(1.7438) translate(-512,-494)">'
+        # 透明底版：去掉底与圆角，主形按外接框放大到约 88% 画布并居中
+        # （与系统里其他应用图标的可视体量对齐，94% 会显得偏大）
+        P = (f'<g transform="translate(512,512) scale(1.62) translate(-512,-494)">'
              f'<path d="{ring}" fill="url(#rib)"/><path d="{ndl}" fill="url(#nd)"/></g>')
     else:
         # 有底版：外接框缩到画布约 76%，留出图标边距

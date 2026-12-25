@@ -1845,7 +1845,7 @@ function importCardHtml() {
         <div><div class="sl">无法读取 Chrome 数据</div><div class="sd">系统拒绝了目录访问，需要先授予松针「完全磁盘访问权限」。</div></div>
         ${isMacShell() ? '<button class="btn" data-action="recheck-import">重新检测</button><button class="btn primary" data-action="open-full-disk-access">打开系统设置</button>' : ''}
       </div>
-      <div class="b-note">${ICONS.info}<span>在「隐私与安全性 → 完全磁盘访问权限」中勾选松针，然后重启松针。若已勾选仍提示无权限，说明那条授权还绑在旧版本上（旧包每次打包签名都会变）：松针启动时已自动清除失效授权，这里只需重新添加一次——用「−」移除残留的松针条目，再点「+」添加当前安装的 Pinea.app，最后点「重新检测」。当前版本已改用固定签名，之后更新一般无需重复授权。</span></div>
+      <div class="b-note">${ICONS.info}<span>在「隐私与安全性 → 完全磁盘访问权限」中勾选松针，然后重启松针。松针已改用固定签名，之后更新无需重新授权；若仍读不到数据，点「+」添加当前安装的 Pinea.app，再点「重新检测」。</span></div>
       ${BOOKMARK_FILE_ROW}`;
   }
   if (!p.found) {
