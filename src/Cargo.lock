@@ -1755,7 +1755,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinea"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "block2",
  "embed-resource",

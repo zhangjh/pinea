@@ -1,7 +1,7 @@
 {
   "name": "pinea",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "松针 Pinea — 轻量、AI 原生的桌面浏览器",
   "scripts": {
     "dev": "cargo run --manifest-path src/Cargo.toml",
