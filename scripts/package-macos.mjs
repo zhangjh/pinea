@@ -69,17 +69,21 @@ writeFileSync(
 // 松针启动时会清掉失效授权，用户需重新添加一次）。
 // CI 见 `.github/workflows/release.yml`：从 secrets 里的 p12 导入同一张证书。
 const signId = process.env.PINEA_CODESIGN_ID || 'Pinea Local Signing';
+// CI 会显式给出 PINEA_CODESIGN_ID：此时签名失败必须让发布失败，而不是悄悄
+// 退回 ad-hoc（那样用户更新后又要重新授权一次磁盘访问）。
+const signStrict = !!process.env.PINEA_CODESIGN_ID;
 const ids = spawnSync('security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' });
 const hasSignId = ids.status === 0 && (ids.stdout || '').includes(`"${signId}"`);
-let signedWith = signId;
+let signedWith = hasSignId ? signId : null;
 if (hasSignId) {
   const r = spawnSync('codesign', ['--force', '--sign', signId, appDir], { stdio: 'inherit' });
   if (r.status !== 0) {
+    if (signStrict) throw new Error(`用「${signId}」签名失败`);
     console.warn(`  ! 用「${signId}」签名失败，退回 ad-hoc 签名（更新后需重新授予磁盘权限）`);
     signedWith = null;
   }
-} else {
-  signedWith = null;
+} else if (signStrict) {
+  throw new Error(`找不到签名身份「${signId}」，请检查证书是否导入并被信任`);
 }
 if (!signedWith) {
   run('codesign', ['--force', '--sign', '-', appDir]);
