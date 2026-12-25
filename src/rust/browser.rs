@@ -123,9 +123,15 @@ pub struct Runtime {
     pub url_idx: usize,
     pub loading: bool,
     pub media: bool,
+    /// Page holds an active camera/microphone capture (video calls): a GC root
+    /// while true, so a meeting never loses its device stream to a reload.
+    pub capture: bool,
     pub dirty: bool,
     pub scroll_y: i64,
     pub downloading: bool,
+    /// When the tab was last rebuilt from its cold descriptor. The GC keeps a
+    /// restored tab alive for a grace period so it is not reaped immediately.
+    pub restored_at: i64,
     pub suppress_push_until: i64,
     pub nav_streak: u32,
     pub nav_streak_at: i64,
@@ -168,9 +174,11 @@ impl Runtime {
             url_idx: idx,
             loading: false,
             media: false,
+            capture: false,
             dirty: false,
             scroll_y: n.scroll_y,
             downloading: false,
+            restored_at: 0,
             suppress_push_until: 0,
             nav_streak: 0,
             nav_streak_at: 0,
@@ -199,9 +207,11 @@ impl Runtime {
             url_idx: 0,
             loading: false,
             media: false,
+            capture: false,
             dirty: false,
             scroll_y: 0,
             downloading: false,
+            restored_at: 0,
             suppress_push_until: 0,
             nav_streak: 0,
             nav_streak_at: 0,
@@ -1671,6 +1681,10 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
             rt.hidden_since = None;
             if need_create {
                 rt.loading = true;
+                rt.restored_at = now;
+                // Capture state is probed from the new document; the previous
+                // one's device stream died with the old webview.
+                rt.capture = false;
             }
         }
         core.label_map.insert(label.clone(), id.to_string());

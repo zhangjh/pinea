@@ -1,6 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const h = require('./helpers');
-const { boot, makeSnapshot, lastCall, callsOf } = h;
+const { boot, makeSnapshot, emptySnapshot, lastCall, callsOf } = h;
 
 async function openBudget(page, snapshot) {
   await boot(page, snapshot);
@@ -28,6 +28,7 @@ test.describe('资源与预算页', () => {
     await expect(page.locator('#b-count-card .b-card-title .extra')).toHaveText('已加载 4 / 7');
     await expect(page.locator('#b-count-card .b-stat .n')).toHaveText(['3', '1', '1', '1']);
     await expect(page.locator('#b-count-card .b-breakdown')).toContainText('隐藏 3 分钟温存，15 分钟冷存');
+    await expect(page.locator('#b-count-card .b-breakdown')).toContainText('刚恢复的标签 10 分钟内也不会被回收');
 
     const rows = page.locator('#b-loaded-card .b-loaded-row');
     await expect(rows).toHaveCount(4);
@@ -42,6 +43,38 @@ test.describe('资源与预算页', () => {
     await expect(rows.nth(0).locator('.cold-mini')).toHaveCount(0);
     await expect(rows.nth(1).locator('.cold-mini')).toHaveCount(1);
     await expect(page.locator('#b-loaded-card .cold-mini')).toHaveCount(3);
+  });
+
+  test('分组内存估算按已加载标签均摊', async ({ page }) => {
+    await openBudget(page);
+
+    const rows = page.locator('#b-group-card .b-split-row');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText('默认分组');
+    await expect(rows.nth(0)).toContainText('3 / 4 已加载');
+    await expect(rows.nth(0)).toContainText('294 MB');
+    await expect(rows.nth(1)).toContainText('研究');
+    await expect(rows.nth(1)).toContainText('98 MB');
+    await expect(page.locator('#b-group-card .b-note')).toContainText('相对参考');
+  });
+
+  test('无痕分组在普通工作区只显示估算与数量', async ({ page }) => {
+    const s = makeSnapshot();
+    s.budget.group_mem = [
+      { id: '__incognito__', name: '无痕标签', kind: 'incognito', tabs: 1, loaded: 1, est_mb: 98, incognito: true },
+    ];
+    await openBudget(page, s);
+
+    const row = page.locator('#b-group-card .b-split-row').first();
+    await expect(row.locator('.incognito-badge')).toHaveText('无痕');
+    await expect(row).toContainText('无痕标签');
+    await expect(row).toContainText('1 / 1 已加载');
+    await expect(row).toContainText('98 MB');
+  });
+
+  test('没有已加载标签时分组估算显示空态', async ({ page }) => {
+    await openBudget(page, emptySnapshot());
+    await expect(page.locator('#b-group-card .b-empty')).toHaveText('当前没有已加载的标签页。');
   });
 
   test('点击冷存按钮调用 cold_tab', async ({ page }) => {

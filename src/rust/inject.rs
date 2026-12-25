@@ -3,7 +3,33 @@
 pub const PROBE_JS: &str = r##"
 (() => {
   if (window.__qz) return;
-  const q = window.__qz = { media: false, dirty: false, _fq: '', _fi: -1, _ranges: [] };
+  const q = window.__qz = { media: false, capture: false, dirty: false, _fq: '', _fi: -1, _ranges: [] };
+
+  // Camera/microphone capture (video calls) is a GC root: a reload would drop
+  // the device stream mid-meeting. Track live tracks opened through
+  // getUserMedia; PERM_JS wraps this wrapper, so permission prompts still run.
+  (() => {
+    try {
+      const md = navigator.mediaDevices;
+      if (!md || !md.getUserMedia) return;
+      const orig = md.getUserMedia.bind(md);
+      let liveTracks = 0;
+      md.getUserMedia = async (constraints) => {
+        const stream = await orig(constraints);
+        try {
+          for (const t of stream.getTracks()) {
+            liveTracks += 1;
+            t.addEventListener('ended', () => {
+              liveTracks = Math.max(0, liveTracks - 1);
+              q.capture = liveTracks > 0;
+            });
+          }
+          q.capture = liveTracks > 0;
+        } catch (e) {}
+        return stream;
+      };
+    } catch (e) {}
+  })();
 
   const check = () => {
     try {
@@ -24,7 +50,7 @@ pub const PROBE_JS: &str = r##"
     } catch (e) {}
   };
   q.probe = () => JSON.stringify({
-    media: !!q.media, dirty: !!q.dirty,
+    media: !!q.media, capture: !!q.capture, dirty: !!q.dirty,
     scrollY: Math.round(window.scrollY || 0),
     url: location.href, title: document.title
   });

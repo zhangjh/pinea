@@ -162,6 +162,22 @@ pub struct LoadedTabView {
     pub incognito: bool,
 }
 
+/// 单个标签组的内存估算。引擎不提供按标签精确记账，这里把标签渲染进程
+/// 总占用按已加载标签数均摊后再按组求和，只能用于相对比较（见 design.md 4.3）。
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct GroupMemView {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    /// 组内标签节点数（不含目录节点与已归档节点）。
+    pub tabs: usize,
+    /// 组内已加载（活跃 + 温存）标签数。
+    pub loaded: usize,
+    pub est_mb: f64,
+    /// 无痕标签的合成分组：普通工作区里只暴露数量与估算值。
+    pub incognito: bool,
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct BudgetView {
     pub total_mb: f64,
@@ -182,9 +198,13 @@ pub struct BudgetView {
     pub cap: u32,
     pub warm_min: u32,
     pub cold_min: u32,
+    /// Grace window (minutes) after a cold/archived tab is restored, during
+    /// which the GC will not reap it again.
+    pub restore_grace_min: u32,
     pub cache_quota_mb: u32,
     pub reclaim_lag: bool,
     pub loaded_tabs: Vec<LoadedTabView>,
+    pub group_mem: Vec<GroupMemView>,
 }
 
 #[derive(Serialize, Clone, Debug)]

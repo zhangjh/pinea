@@ -1619,6 +1619,7 @@ function renderBudget(full) {
         </div>
         <div class="sheet-body" id="budget-body">
           <div class="b-card" id="b-mem-card"></div>
+          <div class="b-card" id="b-group-card"></div>
           <div class="b-card" id="b-count-card"></div>
           <div class="b-card" id="b-loaded-card"></div>
           <div class="b-card" id="b-policy-card"></div>
@@ -1631,6 +1632,8 @@ function renderBudget(full) {
   const b = S.snap.budget;
   const mem = $('#b-mem-card');
   if (mem) mem.innerHTML = memCardHtml(b);
+  const grp = $('#b-group-card');
+  if (grp) grp.innerHTML = groupMemCardHtml(b);
   const cnt = $('#b-count-card');
   if (cnt) cnt.innerHTML = countCardHtml(b);
   const loaded = $('#b-loaded-card');
@@ -1660,6 +1663,20 @@ function memCardHtml(b) {
     }</span></div>`;
 }
 
+function groupMemCardHtml(b) {
+  const rows = b.group_mem || [];
+  const title = `<div class="b-card-title">分组内存估算 <span class="extra">渲染进程总量按已加载标签均摊</span></div>`;
+  if (!rows.length) return `${title}<div class="b-empty">当前没有已加载的标签页。</div>`;
+  const items = rows
+    .map((g) => `<div class="b-split-row">
+        <span class="b-split-label">${g.incognito ? '<span class="incognito-badge sm">无痕</span> ' : ''}${esc(g.name)}<span class="b-grp-sub">${g.loaded} / ${g.tabs} 已加载</span></span>
+        <span class="b-split-val"><b>${Math.round(g.est_mb)} MB</b></span>
+      </div>`)
+    .join('');
+  return `${title}<div class="b-split">${items}</div>
+    <div class="b-note">${ICONS.info}<span>引擎不提供按标签精确记账（同一渲染进程可能服务同一站点的多个标签），组内数字只做相对参考，与上方「标签页占用」同口径。</span></div>`;
+}
+
 function countCardHtml(b) {
   const liveW = b.cap ? Math.min(100, (b.live / b.cap) * 100) : 0;
   const warmW = b.cap ? Math.min(100 - liveW, (b.warm / b.cap) * 100) : 0;
@@ -1671,7 +1688,7 @@ function countCardHtml(b) {
       <div class="b-stat"><div class="n">${b.archived}</div><div class="l">归档</div></div>
     </div>
     <div class="b-seg"><i class="s-live" style="width:${liveW}%"></i><i class="s-warm" style="width:${warmW}%"></i><i class="s-free" style="flex:1"></i></div>
-    <div class="b-breakdown">隐藏 <b>${b.warm_min} 分钟</b>温存，<b>${b.cold_min} 分钟</b>冷存；固定标签、播放中、未提交输入等 GC Roots 不自动回收。</div>`;
+    <div class="b-breakdown">隐藏 <b>${b.warm_min} 分钟</b>温存，<b>${b.cold_min} 分钟</b>冷存；固定标签、播放中、会议占用、未提交输入等 GC Roots 不自动回收，刚恢复的标签 ${b.restore_grace_min || 10} 分钟内也不会被回收。</div>`;
 }
 
 function loadedCardHtml(b) {

@@ -1,6 +1,6 @@
-use crate::browser::{emit_state, make_cold, Core, Runtime};
+use crate::browser::{emit_state, make_cold, Core, Runtime, INCOGNITO_GROUP, INCOGNITO_WS};
 use crate::db::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -153,6 +153,98 @@ fn whitelist_match(url: &str, list: &[String]) -> bool {
     list.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d)))
 }
 
+/// Protection window after a tab is rebuilt from its cold descriptor, so the
+/// GC cannot immediately reap the tab the user just reopened.
+pub const RESTORE_GRACE_MS: i64 = 10 * 60_000;
+
+/// Payment/checkout pages hold transient state (card forms, 3-D Secure
+/// redirects) that a reload would lose. Heuristic on host + path; only applies
+/// while the tab was used recently, so an abandoned checkout can still be
+/// reaped after the flow window (see `PAYMENT_WINDOW_MS`).
+fn is_payment_flow(url: &str) -> bool {
+    const PAY_HOSTS: [&str; 5] = [
+        "paypal.com",
+        "stripe.com",
+        "alipay.com",
+        "paypal.me",
+        "pay.weixin.qq.com",
+    ];
+    let host = domain_of(url);
+    if PAY_HOSTS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+    {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    // Exact path segments only: `/payment-methods-explained` (docs) is not a
+    // checkout, `/checkout/step-2` is.
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let has = |set: &[&str]| segs.iter().any(|s| set.contains(s));
+    has(&["checkout", "payment", "pay"]) || (has(&["order"]) && has(&["confirm"]))
+}
+
+const PAYMENT_WINDOW_MS: i64 = 30 * 60_000;
+
+/// Effective idle time used by the GC: raw hidden time minus a protection bonus
+/// built from revisit probability (visit count + last access) and reload cost
+/// (rebuilt back-stack + saved scroll position). Larger = better reap candidate.
+///
+/// Per-tab memory is not attributable (see design.md 4.3), so unlike the design
+/// sketch the score omits a memory term; the budget panel carries that part.
+pub fn effective_idle(core: &Core, id: &str, rt: &Runtime, now: i64) -> i64 {
+    let idle = now - rt.hidden_since.unwrap_or(now);
+    if idle <= 0 {
+        return idle;
+    }
+    let mut keep = 0i64;
+    if rt.restored_at > 0 {
+        let since = now - rt.restored_at;
+        if since < RESTORE_GRACE_MS {
+            keep += RESTORE_GRACE_MS - since;
+        }
+    }
+    let node = if rt.incognito { None } else { get_node(&core.db, id) };
+    let (visits, accessed) = node
+        .as_ref()
+        .map(|n| (n.visit_count.max(1), n.accessed_at))
+        .unwrap_or((1, rt.accessed_at));
+    // log2 growth: 1 visit → 0, 10 → ~6.6 min, 100 → ~13.3 min (capped 15).
+    let visit_bonus = ((visits as f64).log2() * 2.0 * 60_000.0) as i64;
+    keep += visit_bonus.min(15 * 60_000);
+    if accessed > 0 {
+        let since_access = now - accessed;
+        keep += if since_access <= 3600_000 {
+            5 * 60_000
+        } else if since_access <= 24 * 3600_000 {
+            2 * 60_000
+        } else {
+            0
+        };
+    }
+    // Reload cost: a rebuilt back-stack and a deep scroll position both lose
+    // work that the descriptor can only approximate.
+    if rt.url_seq.len() > 1 {
+        keep += 3 * 60_000;
+    }
+    if rt.scroll_y > 0 {
+        keep += 2 * 60_000;
+    }
+    idle - keep
+}
+
+fn recently_used(core: &Core, id: &str, rt: &Runtime, now: i64, window: i64) -> bool {
+    let accessed = if rt.incognito {
+        rt.accessed_at
+    } else {
+        get_node(&core.db, id)
+            .map(|n| n.accessed_at)
+            .unwrap_or(rt.accessed_at)
+    };
+    accessed > 0 && now - accessed <= window
+}
+
 pub fn root_reason(core: &Core, id: &str, rt: &Runtime, active: Option<&str>, wl: &[String]) -> Option<String> {
     if active == Some(id) {
         return Some("当前标签".into());
@@ -174,6 +266,17 @@ pub fn root_reason(core: &Core, id: &str, rt: &Runtime, active: Option<&str>, wl
             return Some("白名单站点".into());
         }
     }
+    if rt.capture {
+        return Some("会议/摄像头占用".into());
+    }
+    let url = if rt.incognito {
+        rt.current_url.clone()
+    } else {
+        get_node(&core.db, id).map(|n| n.url).unwrap_or_default()
+    };
+    if is_payment_flow(&url) && recently_used(core, id, rt, now_ms(), PAYMENT_WINDOW_MS) {
+        return Some("支付流程".into());
+    }
     if rt.media {
         return Some("播放音视频".into());
     }
@@ -184,6 +287,100 @@ pub fn root_reason(core: &Core, id: &str, rt: &Runtime, active: Option<&str>, wl
         return Some("下载中".into());
     }
     None
+}
+
+/// Group-level memory estimate. The engine never reports per-tab memory, so the
+/// tab renderer total is split evenly across loaded tabs and summed per group.
+/// `loaded_total` is the number of live + warm tabs the share was split over.
+fn group_estimates(core: &Core, loaded_total: usize) -> Vec<GroupMemView> {
+    let per_tab = if loaded_total > 0 {
+        core.mem.tab_mb / loaded_total as f64
+    } else {
+        0.0
+    };
+    let mut loaded_by_group: HashMap<String, usize> = HashMap::new();
+    let mut incognito_tabs = 0usize;
+    let mut incognito_loaded = 0usize;
+    for (id, rt) in core.tabs.iter() {
+        if rt.incognito {
+            incognito_tabs += 1;
+            if rt.label.is_some() {
+                incognito_loaded += 1;
+            }
+            continue;
+        }
+        if rt.label.is_none() {
+            continue;
+        }
+        if let Some(n) = get_node(&core.db, id) {
+            *loaded_by_group.entry(n.group_id).or_insert(0) += 1;
+        }
+    }
+
+    let incognito_row = |incognito: bool| GroupMemView {
+        id: if incognito { INCOGNITO_GROUP } else { INCOGNITO_WS }.into(),
+        name: "无痕标签".into(),
+        kind: "incognito".into(),
+        tabs: incognito_tabs,
+        loaded: incognito_loaded,
+        est_mb: per_tab * incognito_loaded as f64,
+        incognito: true,
+    };
+
+    let mut rows: Vec<GroupMemView> = Vec::new();
+    if core.in_incognito() {
+        rows.push(incognito_row(true));
+    } else {
+        let mut stmt = core
+            .db
+            .prepare(
+                "SELECT g.id, g.name, g.kind,
+                        SUM(CASE WHEN n.kind != 'folder' AND n.state != 'archived' THEN 1 ELSE 0 END)
+                 FROM groups g LEFT JOIN nodes n ON n.group_id = g.id
+                 WHERE g.workspace_id = ?1
+                 GROUP BY g.id ORDER BY g.sort ASC, g.created_at ASC",
+            )
+            .unwrap();
+        let groups: Vec<(String, String, String, usize)> = stmt
+            .query_map(rusqlite::params![core.workspace], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3).unwrap_or(0).max(0) as usize,
+                ))
+            })
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        for (id, name, kind, tabs) in groups {
+            let loaded = loaded_by_group.get(&id).copied().unwrap_or(0);
+            if loaded == 0 {
+                continue;
+            }
+            rows.push(GroupMemView {
+                id,
+                name,
+                kind,
+                tabs,
+                loaded,
+                est_mb: per_tab * loaded as f64,
+                incognito: false,
+            });
+        }
+        // An incognito session can run while a normal workspace is shown: only
+        // its share and counts surface, never tab titles (same masking as the
+        // loaded-tab list).
+        if incognito_loaded > 0 {
+            rows.push(incognito_row(false));
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.est_mb
+            .total_cmp(&a.est_mb)
+            .then_with(|| b.loaded.cmp(&a.loaded))
+    });
+    rows
 }
 
 pub fn build_budget(core: &Core) -> BudgetView {
@@ -253,6 +450,7 @@ pub fn build_budget(core: &Core) -> BudgetView {
     }
     // active first, then most recently used
     loaded_tabs.sort_by(|a, b| b.is_active.cmp(&a.is_active));
+    let group_mem = group_estimates(core, live + warm);
 
     let cold_db: usize = core
         .db
@@ -304,9 +502,11 @@ pub fn build_budget(core: &Core) -> BudgetView {
         cap: settings.loaded_cap,
         warm_min: settings.warm_min,
         cold_min: settings.cold_min,
+        restore_grace_min: (RESTORE_GRACE_MS / 60_000) as u32,
         cache_quota_mb: settings.cache_quota_mb,
         reclaim_lag: cfg!(target_os = "macos"),
         loaded_tabs,
+        group_mem,
     }
 }
 
@@ -387,6 +587,7 @@ fn gc_tick(shell: &Shell) {
                 // ignore if tab was re-activated while probing
                 if rt.hidden_since == Some(hidden_since) {
                     rt.media = v.get("media").and_then(|x| x.as_bool()).unwrap_or(false);
+                    rt.capture = v.get("capture").and_then(|x| x.as_bool()).unwrap_or(false);
                     rt.dirty = v.get("dirty").and_then(|x| x.as_bool()).unwrap_or(false);
                     if let Some(sy) = v.get("scrollY").and_then(|x| x.as_i64()) {
                         rt.scroll_y = sy;
@@ -434,11 +635,12 @@ fn gc_tick(shell: &Shell) {
                     rt.hidden_since = Some(now);
                 }
             }
-            let (state_now, idle, root) = {
+            let (state_now, idle, eff, root) = {
                 let rt = core.tabs.get(id).unwrap();
                 let idle = now - rt.hidden_since.unwrap_or(now);
+                let eff = effective_idle(&core, id, rt, now);
                 let root = root_reason(&core, id, rt, active.as_deref(), &wl).is_some();
-                (rt.state.clone(), idle, root)
+                (rt.state.clone(), idle, eff, root)
             };
             let mut warmed_now = false;
             if state_now == "live" && idle >= warm_ms {
@@ -454,7 +656,7 @@ fn gc_tick(shell: &Shell) {
                 warmed_now = true;
                 changed = true;
             }
-            if (state_now == "warm" || warmed_now) && idle >= cold_ms && !root {
+            if (state_now == "warm" || warmed_now) && eff >= cold_ms && !root {
                 to_cold.push(id.clone());
             }
         }
@@ -477,16 +679,13 @@ fn gc_tick(shell: &Shell) {
                             .unwrap_or(false)
                 })
                 .map(|id| {
-                    (
-                        core.tabs
-                            .get(id)
-                            .and_then(|rt| rt.hidden_since)
-                            .unwrap_or(now),
-                        id.clone(),
-                    )
+                    let rt = core.tabs.get(id).unwrap();
+                    (effective_idle(&core, id, rt, now), id.clone())
                 })
                 .collect();
-            candidates.sort_by_key(|(t, _)| *t);
+            // Largest effective idle first: recently restored, often revisited
+            // and expensive-to-rebuild tabs are pushed to the back.
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
             for (_, id) in candidates {
                 if remaining <= cap {
                     break;
@@ -679,6 +878,7 @@ mod tests {
         core.active.insert(ws.clone(), Some("t1".into()));
         core.mem_budget_mb = 3072.0;
         core.mem.total_mb = 512.0;
+        core.mem.tab_mb = 400.0;
 
         let b = build_budget(&core);
         assert_eq!(b.loaded, 2);
@@ -696,6 +896,95 @@ mod tests {
         assert_eq!(b.loaded_tabs[1].state, "warm");
         assert!(!b.loaded_tabs[1].is_active);
         assert!(b.loaded_tabs[1].root_reason.is_none());
+
+        // Group estimate: tab renderer total split evenly over the two loaded
+        // tabs, archived nodes never counted.
+        assert_eq!(b.group_mem.len(), 1);
+        let g = &b.group_mem[0];
+        assert_eq!(g.id, inbox_group_id(&core.db, &ws).unwrap());
+        assert_eq!(g.name, "默认分组");
+        assert_eq!(g.kind, "inbox");
+        assert_eq!(g.tabs, 3);
+        assert_eq!(g.loaded, 2);
+        assert!(!g.incognito);
+        assert!((g.est_mb - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn effective_idle_protects_restored_and_revisited_tabs() {
+        let (core, _ws) = seeded_core();
+        let now = 1_800_000_000_000;
+        let mut rt = rt_for(&core, "t1", "warm", Some("w1"));
+        rt.hidden_since = Some(now - 20 * 60_000);
+        // A plain idle tab scores its raw idle time.
+        assert_eq!(effective_idle(&core, "t1", &rt, now), 20 * 60_000);
+
+        // Just restored: the remaining grace window is subtracted.
+        rt.restored_at = now - 60_000;
+        assert_eq!(effective_idle(&core, "t1", &rt, now), 11 * 60_000);
+
+        // Often revisited, deep back-stack and a saved scroll position push the
+        // tab past the cold threshold entirely.
+        rt.restored_at = 0;
+        core.db
+            .execute(
+                "UPDATE nodes SET visit_count = 100, accessed_at = ?1 WHERE id = 't1'",
+                params![now],
+            )
+            .unwrap();
+        rt.url_seq.push("https://example.com/b".into());
+        rt.scroll_y = 800;
+        let eff = effective_idle(&core, "t1", &rt, now);
+        assert!(eff < 0, "expected protection to cancel idle, got {eff}");
+    }
+
+    #[test]
+    fn is_payment_flow_matches_known_hosts_and_paths() {
+        assert!(is_payment_flow("https://www.paypal.com/signin"));
+        assert!(is_payment_flow("https://checkout.stripe.com/c/pay/x"));
+        assert!(is_payment_flow("https://shop.example.com/checkout/step-2"));
+        assert!(is_payment_flow("https://shop.example.com/cart/checkout?x=1"));
+        assert!(!is_payment_flow("https://notpaypal.com/"));
+        assert!(!is_payment_flow("https://example.com/payment-methods-explained"));
+        assert!(!is_payment_flow("about:blank"));
+    }
+
+    #[test]
+    fn root_reason_flags_capture_and_payment_flow() {
+        let (core, _ws) = seeded_core();
+        let now = now_ms();
+        let mut rt = rt_for(&core, "t1", "warm", Some("w1"));
+
+        // Camera/microphone capture wins over media: a call tab must not be
+        // reloaded even when nothing is audibly playing.
+        rt.capture = true;
+        assert_eq!(
+            root_reason(&core, "t1", &rt, None, &[]).as_deref(),
+            Some("会议/摄像头占用")
+        );
+        rt.capture = false;
+        assert!(root_reason(&core, "t1", &rt, None, &[]).is_none());
+
+        core.db
+            .execute(
+                "UPDATE nodes SET url = 'https://shop.example.com/checkout/step-2',
+                 norm_url = 'https://shop.example.com/checkout/step-2', accessed_at = ?1
+                 WHERE id = 't1'",
+                params![now],
+            )
+            .unwrap();
+        assert_eq!(
+            root_reason(&core, "t1", &rt, None, &[]).as_deref(),
+            Some("支付流程")
+        );
+        // An abandoned checkout ages out of the flow window.
+        core.db
+            .execute(
+                "UPDATE nodes SET accessed_at = ?1 WHERE id = 't1'",
+                params![now - 2 * 3600_000],
+            )
+            .unwrap();
+        assert!(root_reason(&core, "t1", &rt, None, &[]).is_none());
     }
 
     #[test]
@@ -709,6 +998,7 @@ mod tests {
         rt.accessed_at = 2_000;
         core.tabs.insert("p_one".into(), rt);
         core.mem_budget_mb = 3072.0;
+        core.mem.tab_mb = 250.0;
 
         // Normal workspace: accounted by state only, no title/domain.
         let b = build_budget(&core);
@@ -716,6 +1006,10 @@ mod tests {
         assert!(row.incognito);
         assert_eq!(row.title, "无痕标签");
         assert_eq!(row.domain, "");
+        let g = b.group_mem.iter().find(|g| g.incognito).unwrap();
+        assert_eq!(g.name, "无痕标签");
+        assert_eq!((g.loaded, g.tabs), (1, 1));
+        assert!((g.est_mb - 250.0).abs() < 0.01);
 
         // Inside incognito the same row is fully visible.
         core.workspace = crate::browser::INCOGNITO_WS.to_string();
@@ -726,5 +1020,13 @@ mod tests {
         if cfg!(target_os = "windows") {
             assert_eq!(row.root_reason.as_deref(), Some("无痕会话保活"));
         }
+        // The synthetic incognito group is the only group inside the session.
+        assert_eq!(b.group_mem.len(), 1);
+        let g = &b.group_mem[0];
+        assert!(g.incognito);
+        assert_eq!(g.id, crate::browser::INCOGNITO_GROUP);
+        assert_eq!(g.name, "无痕标签");
+        assert_eq!((g.loaded, g.tabs), (1, 1));
+        assert!((g.est_mb - 250.0).abs() < 0.01);
     }
 }

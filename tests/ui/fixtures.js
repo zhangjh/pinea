@@ -135,6 +135,7 @@ function makeSnapshot(over = {}) {
       cap: 7,
       warm_min: 3,
       cold_min: 15,
+      restore_grace_min: 10,
       cache_quota_mb: 1024,
       reclaim_lag: false,
       loaded_tabs: [
@@ -142,6 +143,10 @@ function makeSnapshot(over = {}) {
         { id: 'n2', title: 'Mozilla 开发者网络', domain: 'developer.mozilla.org', state: 'warm', idle_secs: 145, root: false, root_reason: null, is_active: false, incognito: false },
         { id: 'p1', title: 'GitHub', domain: 'github.com', state: 'live', idle_secs: 30, root: true, root_reason: '固定标签', is_active: false, incognito: false },
         { id: 'n4', title: 'Rust 程序设计语言', domain: 'www.rust-lang.org', state: 'live', idle_secs: 12, root: false, root_reason: null, is_active: false, incognito: false },
+      ],
+      group_mem: [
+        { id: 'g-inbox', name: '默认分组', kind: 'inbox', tabs: 4, loaded: 3, est_mb: 294, incognito: false },
+        { id: 'g-research', name: '研究', kind: 'custom', tabs: 1, loaded: 1, est_mb: 98, incognito: false },
       ],
     },
     downloads: [
@@ -197,7 +202,7 @@ function emptySnapshot(over = {}) {
     pinned: [],
     active_tab: null,
     closed_tabs: [],
-    budget: { ...s.budget, loaded: 0, live: 0, warm: 0, cold: 0, archived: 0, loaded_tabs: [] },
+    budget: { ...s.budget, loaded: 0, live: 0, warm: 0, cold: 0, archived: 0, loaded_tabs: [], group_mem: [] },
     counts: { live: 0, warm: 0, cold: 0, archived: 0 },
     ...over,
   };
@@ -251,6 +256,9 @@ function incognitoSnapshot(over = {}) {
       archived: 0,
       loaded_tabs: [
         { id: 'p_one', title: 'Private Page', domain: 'example.com', state: 'live', idle_secs: 0, root: true, root_reason: '当前标签', is_active: true, incognito: true },
+      ],
+      group_mem: [
+        { id: '__incognito_group__', name: '无痕标签', kind: 'incognito', tabs: 1, loaded: 1, est_mb: 392, incognito: true },
       ],
     },
     counts: { live: 1, warm: 0, cold: 0, archived: 0 },
