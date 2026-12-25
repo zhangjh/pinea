@@ -142,6 +142,38 @@ jobs:
           mkdir -p dist
           cp src/target/release/pinea.exe "dist/pinea-${TAG}-windows-x64.exe"
 
+      # macOS 的「完全磁盘访问权限」等 TCC 授权绑定在签名上：ad-hoc 签名的
+      # designated requirement 是可执行文件的 cdhash，每次构建都变，用户更新后
+      # 授权就失效了。导入项目自己的固定证书（Pinea Local Signing）后，要求变成
+      # 「identifier + 证书根」，跨版本稳定。缺少 secrets 时打包脚本会自动退回
+      # ad-hoc，不会让发布失败。
+      - name: 导入 macOS 签名证书
+        if: matrix.platform == 'macos-latest'
+        env:
+          SIGN_P12: ${{ secrets.PINEA_MACOS_SIGN_P12 }}
+          SIGN_PASSWORD: ${{ secrets.PINEA_MACOS_SIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGN_P12}" ]; then
+            echo "::warning::未配置 PINEA_MACOS_SIGN_P12，本次产物使用 ad-hoc 签名（更新后需重新授权磁盘访问）"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/pinea-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          # 用 Node 解 base64：secrets 里是换行折叠过的多行文本。
+          node -e 'process.stdout.write(Buffer.from(process.env.SIGN_P12, "base64"))' \
+            > "${RUNNER_TEMP}/pinea-signing.p12"
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+          security import "${RUNNER_TEMP}/pinea-signing.p12" -k "${KEYCHAIN}" \
+            -P "${SIGN_PASSWORD}" -T /usr/bin/codesign -A
+          # 让 codesign 无需交互即可取用私钥。
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}" >/dev/null
+          security list-keychains -d user -s "${KEYCHAIN}" $(security list-keychains -d user | tr -d '"')
+          echo "PINEA_CODESIGN_ID=Pinea Local Signing" >> "${GITHUB_ENV}"
+
       - name: 打包 macOS dmg
         if: matrix.platform == 'macos-latest'
         env:

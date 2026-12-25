@@ -59,15 +59,16 @@ writeFileSync(
   readFileSync(path.join(rootDir, 'src', 'Info.plist'), 'utf8').replaceAll('__VERSION__', version)
 );
 
-// 签名：优先用本机固定的代码签名证书。
+// 签名：优先用本项目的固定代码签名证书（Pinea Local Signing）。
 //
 // 为什么不是纯 ad-hoc（`--sign -`）：TCC（完全磁盘访问权限等）授权记录的是应用的
 // designated requirement，ad-hoc 签名下它就是可执行文件的 cdhash，每次打包都变，
 // 于是用户下次更新后开关还在、权限却失效了。用固定证书签名后要求是
 // 「identifier + 证书根」，跨版本稳定，用户授权一次即可长期有效。
-// 证书可用 `PINEA_CODESIGN_ID` 指定；本机没有证书时退回 ad-hoc（旧行为，
+// 证书可用 `PINEA_CODESIGN_ID` 指定；没有证书时退回 ad-hoc（旧行为，
 // 松针启动时会清掉失效授权，用户需重新添加一次）。
-const signId = process.env.PINEA_CODESIGN_ID || 'SuYan Local Signing';
+// CI 见 `.github/workflows/release.yml`：从 secrets 里的 p12 导入同一张证书。
+const signId = process.env.PINEA_CODESIGN_ID || 'Pinea Local Signing';
 const ids = spawnSync('security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' });
 const hasSignId = ids.status === 0 && (ids.stdout || '').includes(`"${signId}"`);
 let signedWith = signId;

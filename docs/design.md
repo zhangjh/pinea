@@ -391,9 +391,20 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   `set_default_browser`，「不再提醒」把 `default_browser_prompt_dismissed = 1`
   写进 settings 表，之后启动不再弹；侧栏收起时（没有可放卡片的位置）本次跳过。发布形态
   随之一并调整：macOS 由 `scripts/package-macos.mjs` 组装 `Pinea.app`
-  （优先用本机固定证书签名，`PINEA_CODESIGN_ID` 可覆盖，无证书才退回
-  ad-hoc）后打 dmg，Linux 由 `scripts/package-linux.mjs` 产出带
-  `.desktop` / `install.sh` 的 tar.gz，Windows 仍是单个 exe。
+  （优先用本项目的固定证书「Pinea Local Signing」签名，`PINEA_CODESIGN_ID`
+  可覆盖，无证书才退回 ad-hoc）后打 dmg，Linux 由
+  `scripts/package-linux.mjs` 产出带 `.desktop` / `install.sh` 的 tar.gz，
+  Windows 仍是单个 exe。
+  - 签名与 TCC：macOS 的「完全磁盘访问权限」等授权记录的是应用的
+    designated requirement。ad-hoc 签名下这个要求就是可执行文件的 cdhash，
+    每次构建都变，用户更新后会出现「开关仍勾选、实际读不到」；固定证书的
+    要求是 `identifier + 证书根`，跨版本稳定，授权一次长期有效。证书为
+    自签名（`CN=Pinea Local Signing`，codeSigning EKU，10 年），本机导入到
+    登录钥匙串并设为 codeSign 信任；CI 通过 secrets
+    `PINEA_MACOS_SIGN_P12` / `PINEA_MACOS_SIGN_PASSWORD` 导入临时钥匙串后
+    以同名身份签名。万一签名要求仍发生变化（换证书、退回 ad-hoc），
+    启动时 `chrome_import::reset_stale_tcc_on_upgrade` 会清掉失效授权，
+    让用户重新添加一次。
   成为默认浏览器后系统会为每次点击新起进程（`pinea.exe <url>` /
   `.desktop` 的 `%u` / macOS 的 GetURL Apple Event）：`shell::single_instance`
   解析 http/https 链接与本地 .htm/.html 路径（转 `file://`），第二个进程经
