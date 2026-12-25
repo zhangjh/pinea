@@ -283,6 +283,10 @@ pub struct Core {
     pub ui_zoom: f64,
     pub mem: MemStats,
     pub mem_budget_mb: f64,
+    /// Last time the memory budget reaped a tab (ms, 0 = never). Enforces the
+    /// budget without emptying the session while the engine still reports the
+    /// pre-cold RSS (see `gc::MEM_REAP_COOLDOWN_MS`).
+    pub mem_reaped_at: i64,
     pub pending_ctx: Option<PageCtx>,
     pub fullscreen: bool,
     pub pending_perms: HashMap<String, PendingPerm>,
@@ -351,6 +355,7 @@ impl Core {
             ui_zoom,
             mem: MemStats::default(),
             mem_budget_mb: 0.0,
+            mem_reaped_at: 0,
             pending_ctx: None,
             fullscreen: false,
             pending_perms: HashMap::new(),

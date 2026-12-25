@@ -163,6 +163,17 @@ fn whitelist_match(url: &str, list: &[String]) -> bool {
 /// GC cannot immediately reap the tab the user just reopened.
 pub const RESTORE_GRACE_MS: i64 = 10 * 60_000;
 
+/// Minimum gap between budget-driven reaps. macOS tears down WebContent
+/// asynchronously, so the measured total can still read over budget right
+/// after a cold store; one tab per cooldown avoids emptying the session
+/// before RSS catches up.
+pub const MEM_REAP_COOLDOWN_MS: i64 = 15_000;
+
+/// Protection discount for a tab whose host is already loaded in another tab.
+/// The site stays one click away and the user is likely to continue in the
+/// other copy, so this one can reach the cold threshold earlier.
+pub const DUPLICATE_SITE_DISCOUNT_MS: i64 = 5 * 60_000;
+
 /// Payment/checkout pages hold transient state (card forms, 3-D Secure
 /// redirects) that a reload would lose. Heuristic on host + path; only applies
 /// while the tab was used recently, so an abandoned checkout can still be
@@ -237,6 +248,11 @@ pub fn effective_idle(core: &Core, id: &str, rt: &Runtime, now: i64) -> i64 {
     if rt.scroll_y > 0 {
         keep += 2 * 60_000;
     }
+    // Duplicate site: another loaded tab already holds this host, so reaping
+    // this copy keeps the site one click away. Negative protection is intended.
+    if shares_loaded_site(core, id, rt) {
+        keep -= DUPLICATE_SITE_DISCOUNT_MS;
+    }
     idle - keep
 }
 
@@ -249,6 +265,55 @@ fn recently_used(core: &Core, id: &str, rt: &Runtime, now: i64, window: i64) -> 
             .unwrap_or(rt.accessed_at)
     };
     accessed > 0 && now - accessed <= window
+}
+
+/// Whether another loaded tab in the same (normal/incognito) session holds the
+/// same host. Used only as a reap-score hint: the engine does not share
+/// renderers between webviews, so each copy still costs a full process.
+fn shares_loaded_site(core: &Core, id: &str, rt: &Runtime) -> bool {
+    let host = domain_of(&rt.current_url);
+    if host.is_empty() {
+        return false;
+    }
+    core.tabs.iter().any(|(oid, ort)| {
+        oid != id
+            && ort.label.is_some()
+            && ort.incognito == rt.incognito
+            && domain_of(&ort.current_url) == host
+    })
+}
+
+/// Whether the budget sweep may reap on this tick.
+fn memory_reap_due(over_budget: bool, now: i64, last_reap_at: i64) -> bool {
+    over_budget && now - last_reap_at >= MEM_REAP_COOLDOWN_MS
+}
+
+/// Least valuable loaded tab when the measured footprint is over the memory
+/// budget. Same exemptions as the loaded cap: the active tab, GC Roots and
+/// tabs already queued for cold storage stay. Unlike the cap this ignores the
+/// warm/cold timers, so a heavy page can be reclaimed before it has been
+/// hidden for `cold_min` minutes.
+fn over_budget_candidate(
+    core: &Core,
+    now: i64,
+    active: Option<&str>,
+    wl: &[String],
+    queued: &[String],
+) -> Option<String> {
+    core.tabs
+        .iter()
+        .filter(|(id, rt)| {
+            rt.label.is_some()
+                && active != Some(id.as_str())
+                && !queued.iter().any(|q| q == *id)
+                && root_reason(core, id.as_str(), rt, active, wl).is_none()
+        })
+        .max_by(|(ia, ra), (ib, rb)| {
+            effective_idle(core, ia.as_str(), ra, now)
+                .cmp(&effective_idle(core, ib.as_str(), rb, now))
+                .then_with(|| ib.as_str().cmp(ia.as_str()))
+        })
+        .map(|(id, _)| id.clone())
 }
 
 pub fn root_reason(core: &Core, id: &str, rt: &Runtime, active: Option<&str>, wl: &[String]) -> Option<String> {
@@ -727,6 +792,19 @@ fn gc_tick(shell: &Shell) {
             }
         }
 
+        // memory budget: a hard trigger on the measured footprint, unlike the
+        // cap which only bounds the loaded tab count. One tab per cooldown so
+        // a lagging engine (macOS) is not reaped past what it has released.
+        let over_budget = core.mem_budget_mb > 0.0 && core.mem.total_mb > core.mem_budget_mb;
+        if memory_reap_due(over_budget, now, core.mem_reaped_at) {
+            let candidate = over_budget_candidate(&core, now, active.as_deref(), &wl, &to_cold);
+            if let Some(id) = candidate {
+                to_cold.push(id);
+                core.mem_reaped_at = now;
+                changed = true;
+            }
+        }
+
         // clear workspace active pointers pointing at tabs about to be cold
         let mut cleared_ws: Vec<String> = Vec::new();
         for (ws, act) in core.active.iter_mut() {
@@ -1066,5 +1144,77 @@ mod tests {
         assert_eq!(g.name, "无痕标签");
         assert_eq!((g.loaded, g.tabs), (1, 1));
         assert!((g.est_mb - 250.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn memory_reap_respects_budget_and_cooldown() {
+        assert!(!memory_reap_due(false, MEM_REAP_COOLDOWN_MS, 0));
+        assert!(memory_reap_due(true, MEM_REAP_COOLDOWN_MS, 0));
+        assert!(!memory_reap_due(true, MEM_REAP_COOLDOWN_MS - 1, 0));
+        assert!(!memory_reap_due(
+            true,
+            100_000,
+            100_000 - MEM_REAP_COOLDOWN_MS + 1
+        ));
+    }
+
+    #[test]
+    fn over_budget_candidate_skips_active_roots_and_queued() {
+        let (mut core, ws) = seeded_core();
+        let mut active_rt = rt_for(&core, "t1", "live", Some("w1"));
+        active_rt.hidden_since = Some(1_000);
+        core.tabs.insert("t1".into(), active_rt);
+        core.active.insert(ws, Some("t1".into()));
+
+        let mut warm_rt = rt_for(&core, "t2", "warm", Some("w2"));
+        warm_rt.hidden_since = Some(1_000);
+        core.tabs.insert("t2".into(), warm_rt);
+
+        // Pinned stays even though it is loaded, idle and not active.
+        core.db
+            .execute("UPDATE nodes SET pinned = 1 WHERE id = 't4'", [])
+            .unwrap();
+        let mut pinned_rt = rt_for(&core, "t4", "live", Some("w4"));
+        pinned_rt.hidden_since = Some(1_000);
+        core.tabs.insert("t4".into(), pinned_rt);
+
+        let now = 1_000 + 30 * 60_000;
+        assert_eq!(
+            over_budget_candidate(&core, now, Some("t1"), &[], &[]).as_deref(),
+            Some("t2")
+        );
+        // A tab already queued by the cap sweep must not be picked twice.
+        assert!(
+            over_budget_candidate(&core, now, Some("t1"), &[], &["t2".into()]).is_none()
+        );
+    }
+
+    #[test]
+    fn duplicate_site_tabs_lose_protection() {
+        let (mut core, _ws) = seeded_core();
+        let now = 1_800_000_000_000;
+        let mut a = rt_for(&core, "t1", "live", Some("w1"));
+        a.hidden_since = Some(now - 10 * 60_000);
+        core.tabs.insert("t1".into(), a);
+        assert_eq!(
+            effective_idle(&core, "t1", core.tabs.get("t1").unwrap(), now),
+            10 * 60_000
+        );
+
+        // t2's node URL is sub.example.com, a different host: no discount.
+        let mut b = rt_for(&core, "t2", "live", Some("w2"));
+        b.hidden_since = Some(now - 10 * 60_000);
+        core.tabs.insert("t2".into(), b);
+        assert_eq!(
+            effective_idle(&core, "t1", core.tabs.get("t1").unwrap(), now),
+            10 * 60_000
+        );
+
+        // Same host on the other loaded tab: five minutes less protection.
+        core.tabs.get_mut("t2").unwrap().current_url = "https://example.com/b".into();
+        assert_eq!(
+            effective_idle(&core, "t1", core.tabs.get("t1").unwrap(), now),
+            15 * 60_000
+        );
     }
 }

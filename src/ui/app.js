@@ -44,6 +44,7 @@ const ICONS = {
   trash: svg('<path d="M4.5 7h15"/><path d="M9.5 7V5h5v2"/><path d="M6.5 7l.8 12a2 2 0 002 1.8h5.4a2 2 0 002-1.8l.8-12"/>'),
   edit: svg('<path d="M4 20l4.2-1L19 8.2 15.8 5 5 15.8 4 20z"/><path d="M13.8 7l3.2 3.2"/>'),
   folder: svg('<path d="M3.5 7.5a2 2 0 012-2h4l2 2.2h7a2 2 0 012 2V17a2 2 0 01-2 2h-13a2 2 0 01-2-2V7.5z"/>'),
+  layers: svg('<path d="M12 4l8 4-8 4-8-4 8-4z"/><path d="M4 12l8 4 8-4"/><path d="M4 16l8 4 8-4"/>'),
   external: svg('<path d="M13 5h6v6"/><path d="M19 5l-8 8"/><path d="M17 14v4a1.5 1.5 0 01-1.5 1.5h-10A1.5 1.5 0 014 18V8a1.5 1.5 0 011.5-1.5H9"/>'),
   gauge: svg('<path d="M4.5 16.5a8.5 8.5 0 1115 0"/><path d="M12 13l4-4"/><circle cx="12" cy="13.5" r="1.4" fill="currentColor" stroke="none"/>'),
   info: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".9" fill="currentColor" stroke="none"/>'),
@@ -156,6 +157,8 @@ const S = {
   wsCreating: false,
   renamingGroup: null,
   recentOpen: true,
+  // 同站折叠：已展开的 `group_id|host` 键集合；默认全部折叠。
+  siteFolds: new Set(),
   history: { query: '', items: [], total: 0, loading: false, seq: 0 },
   omniQuery: '',
   // 地址栏里刚提交、但主框架还没提交（commit）的地址：{ tabId, from, url, at }。
@@ -225,10 +228,14 @@ function sidebarPx() {
 /* ------------------------------------------------------------------ */
 /* Sidebar                                                             */
 /* ------------------------------------------------------------------ */
+function overMemoryBudget(b) {
+  return b.memory_budget_mb > 0 && b.total_mb > b.memory_budget_mb;
+}
+
 function budgetChipHtml(s) {
   const b = s.budget;
   const pct = Math.min(100, b.cap ? (b.loaded / b.cap) * 100 : 0);
-  const over = b.loaded > b.cap;
+  const over = b.loaded > b.cap || overMemoryBudget(b);
   return `<button class="budget-chip ${over ? 'over' : ''}" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)">
     <div class="chip-top">
       <span class="chip-mem"><span class="live-pip"></span>${Math.round(b.total_mb)} MB</span>
@@ -275,6 +282,17 @@ function folderRowHtml(n, depth, count) {
   </div>`;
 }
 
+function siteFoldRowHtml(domain, count, expanded, key) {
+  return `<div class="tab-row folder site-fold"
+      data-action="toggle-site-fold" data-key="${esc(key)}"
+      title="${esc(domain)} · ${count} 个同站标签，点击${expanded ? '折叠' : '展开'}">
+    <span class="folder-chev">${expanded ? ICONS.chevD : ICONS.chevR}</span>
+    <span class="folder-ico">${ICONS.layers}</span>
+    <span class="tab-title">${esc(domain)}</span>
+    <span class="tab-status"><span class="folder-count">${count}</span></span>
+  </div>`;
+}
+
 function groupHtml(g, activeId, runningIds) {
   const nodes = g.nodes;
   const idSet = new Set(nodes.map((n) => n.id));
@@ -315,7 +333,30 @@ function groupHtml(g, activeId, runningIds) {
     }
     for (const c of children.get(n.id) || []) walk(c, depth + 1);
   };
-  for (const n of roots) walk(n, 0);
+  // 同站折叠：同一分组内同 host 的多个常驻标签合并为一行，减少重复噪音。
+  // 只处理根级普通标签；固定标签、归档/收藏、目录节点不参与。当前标签
+  // 所在组强制展开，保证活跃标签始终可见。
+  const foldBuckets = new Map();
+  for (const n of roots) {
+    if (n.kind === 'folder' || n.state === 'archived' || n.pinned || !n.domain) continue;
+    if (!foldBuckets.has(n.domain)) foldBuckets.set(n.domain, []);
+    foldBuckets.get(n.domain).push(n);
+  }
+  const foldedKeys = new Set();
+  for (const n of roots) {
+    const members = foldBuckets.get(n.domain);
+    if (!members || members.length < 2 || !members.includes(n)) {
+      walk(n, 0);
+      continue;
+    }
+    const key = `${g.id}|${n.domain}`;
+    if (foldedKeys.has(key)) continue;
+    foldedKeys.add(key);
+    const expanded = members.some((m) => m.id === activeId) || S.siteFolds.has(key);
+    rows.push(siteFoldRowHtml(n.domain, members.length, expanded, key));
+    if (!expanded) continue;
+    for (const m of members) walk(m, 1);
+  }
   // 不兜底渲染「有父节点但未出现」的节点：它们可能只是被折叠目录隐藏；
   // 真正的环引用数据宁可不显示，也不能把隐藏的子节点提升成根行。
 
@@ -484,7 +525,7 @@ function updateBudgetUI() {
   if (pill) {
     const t = pill.querySelector('.mem-text');
     if (t) t.textContent = `${Math.round(s.budget.total_mb)} MB`;
-    pill.classList.toggle('warn', s.budget.loaded > s.budget.cap);
+    pill.classList.toggle('warn', s.budget.loaded > s.budget.cap || overMemoryBudget(s.budget));
   }
   if (S.overlay === 'budget') renderBudget(false);
 }
@@ -725,7 +766,7 @@ function updateTopbar() {
   const pill = $('#mem-pill');
   const mt = pill.querySelector('.mem-text');
   if (mt) mt.textContent = `${Math.round(b.total_mb)} MB`;
-  pill.classList.toggle('warn', b.loaded > b.cap);
+  pill.classList.toggle('warn', b.loaded > b.cap || overMemoryBudget(b));
   $('#topbar').classList.toggle('finding', S.find.open);
 
   const cap = $('#tab-capsule');
@@ -1658,8 +1699,9 @@ function renderBudget(full) {
 }
 
 function memCardHtml(b) {
+  const over = overMemoryBudget(b);
   const pct = Math.min(100, b.memory_budget_mb ? (b.total_mb / b.memory_budget_mb) * 100 : 0);
-  return `<div class="b-card-title">内存占用 <span class="extra">软预算 ${Math.round(b.memory_budget_mb)} MB</span></div>
+  return `<div class="b-card-title">内存占用 <span class="extra">${over ? '已超上限' : '上限'} ${Math.round(b.memory_budget_mb)} MB</span></div>
     <div class="b-hero"><span class="b-big">${Math.round(b.total_mb)}</span><span class="b-unit">MB</span></div>
     <div class="b-bar ${pct > 90 ? 'warn' : ''}"><i style="width:${pct}%"></i></div>
     <div class="b-split">
@@ -1673,6 +1715,7 @@ function memCardHtml(b) {
       </div>
     </div>
     <div class="b-breakdown">CPU <b>${b.cpu_percent.toFixed(1)}%</b> · 合计 <b>${b.app_proc_count + b.tab_proc_count}</b> 个进程</div>
+    ${over ? `<div class="b-note">${ICONS.info}<span>已超过内存上限：按回收评分优先冷存最久未用的非 Root 标签，每 15 秒最多 1 个，避免引擎回收滞后时连续误清。</span></div>` : ''}
     <div class="b-note">${ICONS.info}<span>${
       b.reclaim_lag
         ? 'macOS 冷存后引擎进程池回收有滞后，内存不会立刻下降；面板按进程组实际占用呈现。'
@@ -3033,6 +3076,13 @@ async function handleAction(action, el, e) {
     case 'toggle-folder':
       runCmd('toggle_folder', { id });
       break;
+    case 'toggle-site-fold': {
+      const key = el.dataset.key;
+      if (S.siteFolds.has(key)) S.siteFolds.delete(key);
+      else S.siteFolds.add(key);
+      renderSidebar();
+      break;
+    }
     case 'delete-folder':
       e.stopPropagation();
       confirmFolderDelete(id);

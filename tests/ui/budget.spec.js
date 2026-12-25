@@ -16,6 +16,7 @@ test.describe('资源与预算页', () => {
     await expect(page.locator('#budget-sheet .sheet-head .sub')).toHaveText('Windows · WebView2');
 
     await expect(page.locator('#b-mem-card .b-big')).toHaveText('512');
+    await expect(page.locator('#b-mem-card .b-card-title .extra')).toHaveText('上限 3072 MB');
     const splits = page.locator('#b-mem-card .b-split-row');
     await expect(splits).toHaveCount(2);
     await expect(splits.nth(0)).toContainText('应用自身');
@@ -43,6 +44,16 @@ test.describe('资源与预算页', () => {
     await expect(rows.nth(0).locator('.cold-mini')).toHaveCount(0);
     await expect(rows.nth(1).locator('.cold-mini')).toHaveCount(1);
     await expect(page.locator('#b-loaded-card .cold-mini')).toHaveCount(3);
+  });
+
+  test('内存超过上限时标注超限状态', async ({ page }) => {
+    const s = makeSnapshot();
+    s.budget.total_mb = 3200;
+    await openBudget(page, s);
+
+    await expect(page.locator('#b-mem-card .b-card-title .extra')).toHaveText('已超上限 3072 MB');
+    await expect(page.locator('#b-mem-card .b-note').first()).toContainText('已超过内存上限');
+    await expect(page.locator('.budget-chip')).toHaveClass(/over/);
   });
 
   test('分组内存估算按已加载标签均摊', async ({ page }) => {

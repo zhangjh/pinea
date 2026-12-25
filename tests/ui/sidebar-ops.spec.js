@@ -1,6 +1,7 @@
 const { test, expect } = require('@playwright/test');
 const h = require('./helpers');
 const { boot, lastCall, settle, callsOf } = h;
+const { makeSnapshot, node, NOW } = require('./fixtures');
 
 test.describe('侧栏操作', () => {
   test('工作区菜单：切换、新建', async ({ page }) => {
@@ -225,5 +226,27 @@ test.describe('侧栏操作', () => {
     await settle(page);
     expect(await lastCall(page, 'rename_group')).toEqual({ id: gid, name: '阅读' });
     await expect(page.locator(`.group[data-group-id="${gid}"] .group-name`)).toHaveText('阅读');
+  });
+
+  test('同站标签折叠成一行并可展开', async ({ page }) => {
+    const s = makeSnapshot();
+    s.groups[0].nodes.push(
+      node({ id: 'n6', title: '新闻 A', url: 'https://news.example.com/a', state: 'cold', accessed_at: NOW - 60_000 }),
+      node({ id: 'n7', title: '新闻 B', url: 'https://news.example.com/b', state: 'cold', accessed_at: NOW - 120_000 })
+    );
+    await boot(page, s);
+
+    const fold = page.locator('.site-fold');
+    await expect(fold).toHaveCount(1);
+    await expect(fold).toContainText('news.example.com');
+    await expect(fold.locator('.folder-count')).toHaveText('2');
+    await expect(page.locator('.tab-row', { hasText: '新闻 A' })).toHaveCount(0);
+
+    await fold.click();
+    await expect(page.locator('.tab-row', { hasText: '新闻 A' })).toHaveCount(1);
+    await expect(page.locator('.tab-row', { hasText: '新闻 B' })).toHaveCount(1);
+
+    await page.locator('.site-fold').click();
+    await expect(page.locator('.tab-row', { hasText: '新闻 A' })).toHaveCount(0);
   });
 });
