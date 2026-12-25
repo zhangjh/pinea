@@ -35,6 +35,11 @@ if (process.platform !== 'darwin') {
   process.exit(1);
 }
 
+// 先同步版本并构建 release 二进制：本脚本只负责组装 .app/dmg。
+// 少了这一步会直接打包 target 里可能过期的旧二进制，导致安装包缺功能。
+run('node', [path.join(rootDir, 'scripts', 'sync-version.mjs')]);
+run('cargo', ['build', '--release', '--manifest-path', path.join(rootDir, 'src', 'Cargo.toml')]);
+
 rmSync(stageDir, { recursive: true, force: true });
 rmSync(dmgPath, { force: true });
 mkdirSync(path.join(contents, 'MacOS'), { recursive: true });

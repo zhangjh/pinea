@@ -64,6 +64,19 @@ echo "已安装到 $bin_dir/pinea"
 echo "打开松针，在「设置 → 默认浏览器」里点「设为默认」即可接收其他应用的链接。"
 `;
 
+// 先同步版本并构建 release 二进制：本脚本只负责组装 tar.gz。
+// 少了这一步会直接打包 target 里可能过期的旧二进制，导致安装包缺功能。
+const sync = spawnSync('node', [path.join(rootDir, 'scripts', 'sync-version.mjs')], {
+  stdio: 'inherit',
+});
+if (sync.error || sync.status !== 0) fail('版本同步失败');
+const build = spawnSync(
+  'cargo',
+  ['build', '--release', '--manifest-path', path.join(rootDir, 'src', 'Cargo.toml')],
+  { stdio: 'inherit' }
+);
+if (build.error || build.status !== 0) fail('cargo build --release 失败');
+
 rmSync(stageDir, { recursive: true, force: true });
 rmSync(tarball, { force: true });
 mkdirSync(stageDir, { recursive: true });

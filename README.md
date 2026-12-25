@@ -33,12 +33,14 @@ npm install            # 安装开发依赖（测试用）
 npm run dev            # cargo run --manifest-path src/Cargo.toml（debug，嵌入 src/ui/，无热更新）
 npm run build          # 同步版本 → cargo build --release → pinea(.exe) 收集到 package/
 npm run build:debug    # 同步版本 → cargo build（debug）→ pinea-debug(.exe) 收集到 package/
+npm run package:macos  # 同步版本 → cargo build --release → dist/pinea-v<version>-macos-<arch>.dmg
+npm run package:linux  # 同步版本 → cargo build --release → dist/pinea-v<version>-linux-<arch>.tar.gz
 npm run check          # 仅做 cargo check
 ```
 
 说明：
 
-- `cargo build --release` 即可得到可直接运行的可执行文件；**安装包（NSIS / DMG）、代码签名与公证流水线尚未重建**，`scripts/collect-installers.mjs` 目前只收集裸可执行文件。
+- `cargo build --release` 即可得到可直接运行的可执行文件；macOS DMG 与 Linux tar.gz 由 `npm run package:*`（或 CI release 工作流）生成；代码签名与公证尚未接入。
 - 应用数据目录与旧版一致：Windows `%APPDATA%\cn.zhangjh.pinea`（`pinea.db`）与 WebView2 profile `%LOCALAPPDATA%\cn.zhangjh.pinea\EBWebView`，macOS `~/Library/Application Support/cn.zhangjh.pinea`，直接沿用历史、会话与登录态。
 - 工作区页面不注入任何框架运行时；只有外壳页面（`pinea://` 资产）通过 `window.__PINEA__` 与 Rust 通信。
 
