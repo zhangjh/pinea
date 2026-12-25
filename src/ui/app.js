@@ -1841,7 +1841,9 @@ function defaultPromptCardHtml() {
         ? '其他应用里的链接会直接在松针中打开；只改你自己的用户设置。'
         : '其他应用里的链接会直接在松针中打开；在系统设置里点一下「设为默认值」即可。';
   return `<div class="db-prompt" id="db-prompt">
-    <div class="db-prompt-title">${ICONS.gear}<span>把松针设为默认浏览器？</span></div>
+    <div class="db-prompt-title">${ICONS.gear}<span>把松针设为默认浏览器？</span>
+      <button class="db-prompt-close" data-action="default-prompt-close" title="关闭">${ICONS.x}</button>
+    </div>
     <div class="db-prompt-text">${esc(hint)}</div>
     <div class="db-prompt-actions">
       <button class="btn" data-action="default-prompt-dismiss">不再提醒</button>
@@ -2758,6 +2760,10 @@ async function handleAction(action, el, e) {
       break;
     case 'default-prompt-dismiss':
       await dismissDefaultPrompt();
+      break;
+    case 'default-prompt-close':
+      // 只是本次收起，不写"不再提醒"，下次启动仍会提示。
+      hideDefaultPrompt();
       break;
     case 'update-check':
       await checkForUpdate(true);

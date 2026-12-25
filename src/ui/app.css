@@ -589,6 +589,23 @@ body.mac .side-head { padding-left: 82px; }
   color: var(--ink);
 }
 .db-prompt-title svg { flex: none; color: var(--pine); }
+.db-prompt-title span { flex: 1; }
+.db-prompt-close {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: -2px -4px 0 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+.db-prompt-close svg { width: 12px; height: 12px; }
+.db-prompt-close:hover { background: rgba(27, 33, 29, 0.07); color: var(--ink); }
 .db-prompt-text {
   margin-top: 5px;
   font-size: 11.5px;
