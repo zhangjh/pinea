@@ -2030,6 +2030,15 @@ function aboutVersionRow() {
     </div>${extra}`;
 }
 
+/** 引擎版本行：内核由系统提供，版本随系统 / 运行时更新，这里只做展示。 */
+function aboutEngineRow() {
+  const engine = S.snap && S.snap.engine;
+  if (!engine) return '';
+  return `<div class="b-set-row">
+      <div><div class="sl">引擎</div><div class="sd">${esc(engine)}</div></div>
+    </div>`;
+}
+
 function aboutCardHtml() {
   return `<div class="b-card-title">关于</div>
     <div class="about-head">
@@ -2044,6 +2053,7 @@ function aboutCardHtml() {
       <button class="btn" data-action="about-site">打开</button>
     </div>
     ${aboutVersionRow()}
+    ${aboutEngineRow()}
     <div class="about-qr-title">扫码支持</div>
     <div class="about-qr">${aboutQrHtml()}</div>`;
 }

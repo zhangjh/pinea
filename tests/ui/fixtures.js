@@ -179,6 +179,7 @@ function makeSnapshot(over = {}) {
     ],
     platform: 'windows',
     version: '1.0.2',
+    engine: 'WebView2 · Chromium 131.0.2903.112',
     counts: { live: 3, warm: 1, cold: 1, archived: 1 },
     incognito_active: false,
   };

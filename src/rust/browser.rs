@@ -789,6 +789,7 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         closed_tabs,
         platform: std::env::consts::OS.to_string(),
         version: crate::update::current_version().to_string(),
+        engine: crate::engine::info().to_string(),
         counts: Counts {
             live: count_state("live"),
             warm: count_state("warm"),

@@ -3,6 +3,7 @@ mod ctxmenu;
 mod db;
 #[cfg(debug_assertions)]
 mod e2e;
+mod engine;
 mod gc;
 mod inject;
 mod perm;

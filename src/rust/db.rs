@@ -206,6 +206,8 @@ pub struct Snapshot {
     /// 当前应用版本（Cargo.toml 的 [package] version，构建前由
     /// scripts/sync-version.mjs 从 package.json 同步）。
     pub version: String,
+    /// 本机系统 WebView 引擎版本（关于页展示，见 `engine::info`）。
+    pub engine: String,
     pub counts: Counts,
     /// An incognito session exists (its workspace may not be the active one).
     pub incognito_active: bool,

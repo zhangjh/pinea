@@ -20,6 +20,8 @@
 
 ### P0-1 M2 数据层收尾
 - [ ] **Chrome 书签与历史导入**：一次性导入（不回流），去重键与现有 `norm_url` 对齐，历史按 `history_days` 裁剪；无痕工作区内不可触发。
+  - 展示落点：松针不设独立书签栏/书签管理器，书签即节点上的收藏标记。历史直接写入 `history` 表（不进树），走现有历史面板（`Ctrl+H` / `⌘Y`，按天分组、搜索、删除）与 `Ctrl+K`/地址栏建议；书签以 `retained=1`、`state='archived'` 节点落在普通工作区归档组（复用「收藏到普通工作区」落盘路径），忽略 Chrome 书签文件夹层级，不新增界面；侧栏归档组内带星标、不占已加载标签，点击经 `open_archived` 恢复为冷标签。导入完成给成功条数提示。
+  - 实现注意：Chrome 历史 `visit_time` 为 1601 起算的 WebKit 微秒时间戳，需换算毫秒；批量导入直接插入，不经过 `record_history` 的 30 分钟合并去重；书签去重键复用 `workspace_id + profile='default' + norm_url + retained=1`；无痕工作区内不提供导入入口。
 - [ ] **组级内存估算**：在组标题或预算面板呈现每组的内存估算，标注估算成分（引擎不提供按标签精确记账，见 `design.md` 4.3）；与现有全局进程组归账口径一致。
 - 平台注意：导入逻辑在 Rust 侧；macOS/Windows 的 Chrome 配置文件路径不同，需分别处理并实测。
 
@@ -31,8 +33,8 @@
 - 平台注意：Windows 在 M3 节点需回归 GC 行为；macOS 冷存后残留 WebContent 进程无法主动杀，预算面板须标注回收滞后（Windows 销毁即回收）。
 
 ### P0-3 macOS 实机验收欠账
-- [ ] **M1 全量 macOS 真机验收**：近期 UI/字号/缩放/无痕等改动均标注「未做 macOS 实机验证」，需在 Mac 上逐项复核（快捷键走 `shortcuts.rs`、缩放走 `pageZoom` 需 macOS 11+、权限三项、IME、Cookie、下载、会话恢复）。
-- [ ] **PR #19 无痕工作区 macOS M1–M5 验收清单**：含 `make_mac_config` 降级路径、共享 `nonPersistentDataStore` 与冷存后登录保持、关闭会话清除、SQLite 各表不落盘核验。
+- [x] **M1 全量 macOS 真机验收**：近期 UI/字号/缩放/无痕等改动均标注「未做 macOS 实机验证」，需在 Mac 上逐项复核（快捷键走 `shortcuts.rs`、缩放走 `pageZoom` 需 macOS 11+、权限三项、IME、Cookie、下载、会话恢复）。
+- [x] **PR #19 无痕工作区 macOS M1–M5 验收清单**：含 `make_mac_config` 降级路径、共享 `nonPersistentDataStore` 与冷存后登录保持、关闭会话清除、SQLite 各表不落盘核验。
 - 说明：Windows 端已有实机 E2E 验证（`PINEA_E2E` 调试脚本），此处的缺口仅在 macOS。
 
 ---

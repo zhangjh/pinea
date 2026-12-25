@@ -22,6 +22,16 @@ test.describe('设置页', () => {
     await expect(page.locator('#set-history-days')).toHaveValue('180');
   });
 
+  test('关于页展示本机引擎版本', async ({ page }) => {
+    await boot(page);
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-about-card');
+    const row = card.locator('.b-set-row').filter({ hasText: '引擎' });
+    await expect(row.locator('.sl')).toHaveText('引擎');
+    await expect(row.locator('.sd')).toHaveText('WebView2 · Chromium 131.0.2903.112');
+  });
+
   test('切换字号档位提交 update_settings 并同步高亮', async ({ page }) => {
     await boot(page);
     await page.locator('[data-action="open-settings"]').click();
