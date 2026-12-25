@@ -1688,6 +1688,10 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
     };
 
     if need_create {
+        // Bound the loaded count before creating, not on the next GC tick:
+        // rapid cold restores otherwise overshoot the cap (and the memory
+        // peak) until reclamation catches up.
+        gc::enforce_cap_before_activation(shell, id);
         if let Err(e) = create_webview(shell, id, &url, &label, zoom, false) {
             // roll back runtime label state
             let st = shell.state();
