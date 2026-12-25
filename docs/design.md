@@ -184,14 +184,16 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 - **自动成树，手动整理。** 新标签默认挂在来源页面下（组内缩进
   显示来源关系，不增加目录层级）；拖拽可移动到任意组。
   新标签先进默认分组，AI 定期建议归类，用户一键确认。
-- 默认分组与已归档是每个工作区的内置组。
+- 默认分组、收藏与已归档是每个工作区的内置组；Ctrl+D 收藏与一次性导入的
+  Chrome 书签都进入「收藏」。打开收藏会把它变回默认分组的活动标签，
+  关闭时再自动归档回收藏，收藏组只承载「保存的书签」。
 - **目录节点带统计**：子标签数、活跃数、总内存占用。
   对组可整组冷存、整组归档、整组导出 Markdown、存为会话快照。
 - **去重**：去重键为工作区 + 隔离身份 + 规范化 URL；同键重复
   打开定位到已有节点并更新访问时间。不同隔离身份的同 URL
   是不同节点；保留「强制新建」入口（对比阅读、同页不同锚点）。
-- 冷存超过 7 天（起始建议）自动移入归档组；归档可搜索恢复。
-- 约束：标签层级不超过两级（归档组内的书签目录节点除外，可多级嵌套、
+- 冷存超过 7 天（起始建议）自动移入归档组（收藏节点回收藏）；归档可搜索恢复。
+- 约束：标签层级不超过两级（收藏组内的书签目录节点除外，可多级嵌套、
   只做归类与折叠）、默认分组定期清空、AI 归类兜底。
   做到则树是资产，做不到则树是垃圾场。
 
@@ -389,7 +391,8 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   `set_default_browser`，「不再提醒」把 `default_browser_prompt_dismissed = 1`
   写进 settings 表，之后启动不再弹；侧栏收起时（没有可放卡片的位置）本次跳过。发布形态
   随之一并调整：macOS 由 `scripts/package-macos.mjs` 组装 `Pinea.app`
-  （ad-hoc 签名）后打 dmg，Linux 由 `scripts/package-linux.mjs` 产出带
+  （优先用本机固定证书签名，`PINEA_CODESIGN_ID` 可覆盖，无证书才退回
+  ad-hoc）后打 dmg，Linux 由 `scripts/package-linux.mjs` 产出带
   `.desktop` / `install.sh` 的 tar.gz，Windows 仍是单个 exe。
   成为默认浏览器后系统会为每次点击新起进程（`pinea.exe <url>` /
   `.desktop` 的 `%u` / macOS 的 GetURL Apple Event）：`shell::single_instance`
@@ -424,12 +427,12 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
     → `handle_menu("devtools_separate")` → `devtools::toggle_separate`；
     未启用引擎全部加速器（否则 F5/Ctrl+P 等会与共享快捷键表冲突），
     也不为低频场景增加命令面板/菜单入口。
-  - macOS：WKInspector 原生停靠在标签 webview 内（`_inspector show`，不再
-    `detach` 到独立窗口），`showConsole` 沿用；**未做 Mac 实机验证**，若
-    WebKit 行为异常，恢复 `detach` 即退回原独立窗口方案。F12 映射到同一动作
-    id（`shortcuts.rs` 原生 NSEvent 表），但 macOS 分支只打开引擎自带
-    inspector、不实现「弹出独立窗口」降级为原生停靠布局（WKInspector 无公开
-    dock-side/detach 开关，未实机验证）。
+  - macOS：WKInspector 停靠在标签 webview 内部底部（Edge 风格）。WebKit 停靠
+    时会把被检查的 WKWebView 放大到 superview 大小，因此每个标签 webview 都
+    套一个位于页面内容区、开启裁剪的 NSView 容器（`wrap_in_page_container`），
+    停靠面板无法越过容器盖住侧栏；页面定位改由 `set_page_bounds_in` 同时移动
+    容器与 webview。`showConsole` 在检查器显示后调用；F12 映射到同一动作 id
+    （`shortcuts.rs` 原生 NSEvent 表）。
   - Linux：WebKitGTK 只提供独立 inspector 窗口，未内嵌；F12 同样只打开引擎
     自带 inspector（本来就是独立窗口）。
 - 后置：分屏双页、画中画、阅读模式、翻译、手势（部分进模块第二批）。

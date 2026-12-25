@@ -6,8 +6,8 @@
 //! 绝不回写。Chrome 运行时历史库处于打开状态，所以先复制到临时目录再读。
 //!
 //! 展示落点（见 `docs/remaining-tasks.md`）：
-//! * 书签 → 当前普通工作区归档组里的 `retained = 1`、`state = 'archived'`
-//!   节点，与「收藏到普通工作区」同一条落盘路径，不新增界面；
+//! * 书签 → 当前普通工作区「收藏」分组里的 `retained = 1`、`state = 'archived'`
+//!   节点，与 Ctrl+D 收藏同一条落盘路径；
 //! * 历史 → 直接写 `history` 表，走既有历史面板、`Ctrl+K` 与地址栏建议，
 //!   按 `history_days` 裁剪。
 
@@ -41,6 +41,8 @@ pub struct Report {
     pub profiles: usize,
     pub bookmarks: usize,
     pub skipped_bookmarks: usize,
+    /// 旧版本导入的 http 书签在重新导入时就地升级为 https 的条数。
+    pub upgraded_bookmarks: usize,
     pub history: usize,
     pub skipped_history: usize,
     /// 读取失败的来源说明（文件被占用、JSON 损坏等），UI 会单独提示。
@@ -51,7 +53,7 @@ pub struct Report {
 pub struct Bookmark {
     pub name: String,
     pub url: String,
-    /// 从书签栏根到所属文件夹的目录名（不含根），用于在归档组重建层级。
+    /// 从书签栏根到所属文件夹的目录名（不含根），用于在收藏分组重建层级。
     pub folders: Vec<String>,
 }
 
@@ -250,7 +252,61 @@ fn parse_bookmarks_value(v: &serde_json::Value) -> Vec<Bookmark> {
 }
 
 /// 递归收集 `roots.{bookmark_bar,other,synced}` 下的所有 URL 条目，并保留
-/// 它所在的文件夹路径（根节点本身不算一层），供归档组重建书签目录。
+/// 它所在的文件夹路径（根节点本身不算一层），供收藏分组重建书签目录。
+/// 书签 URL 补全：Chrome 导出的书签偶尔缺少协议前缀，补全时优先 https
+/// （http 只用于本机地址），并丢弃 `javascript:` / `chrome://` 等不可导航目标。
+fn complete_bookmark_url(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let lower = v.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Some(v.to_string());
+    }
+    if lower.starts_with("http://") {
+        let rest = &v[7..];
+        // 书签导入按 HTTPS-first 处理：公网域名统一升级为 https，避免旧书签
+        // 因 http 被站点拒绝；本机地址、IP 与带显式端口的地址保持 http。
+        let host_port = rest.split('/').next().unwrap_or(rest);
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        let has_port = host_port.contains(':');
+        let is_ip = host.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && host.matches('.').count() == 3;
+        let is_local = host.eq_ignore_ascii_case("localhost")
+            || host.ends_with(".local")
+            || host == "0.0.0.0";
+        if !has_port && !is_ip && !is_local && host.contains('.') {
+            return Some(format!("https://{rest}"));
+        }
+        return Some(v.to_string());
+    }
+    if let Some(rest) = v.strip_prefix("//") {
+        return Some(format!("https://{rest}"));
+    }
+    if v.contains(char::is_whitespace) {
+        return None;
+    }
+    let host_part = v.split('/').next().unwrap_or(v);
+    let host = host_part.split(':').next().unwrap_or(host_part);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_local = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "0.0.0.0";
+    let looks_like_host = !host.is_empty()
+        && (host.contains('.') || is_local)
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == ':');
+    if !looks_like_host {
+        return None;
+    }
+    Some(format!("{}{v}", if is_local { "http://" } else { "https://" }))
+}
+
 /// 只保留可直接打开的 http/https 页面。
 pub(crate) fn parse_bookmarks(raw: &str) -> Vec<Bookmark> {
     serde_json::from_str::<serde_json::Value>(raw)
@@ -287,8 +343,8 @@ pub(crate) fn parse_bookmark_html(html: &str) -> Vec<Bookmark> {
             "a" => {
                 let (text, next) = read_tag_text(html, end + 1);
                 if let Some(href) = attr_value(tag, "href") {
-                    let url = decode_entities(href.trim());
-                    if url.starts_with("http://") || url.starts_with("https://") {
+                    let raw = decode_entities(href.trim());
+                    if let Some(url) = complete_bookmark_url(&raw) {
                         let folders = stack.iter().flatten().cloned().collect();
                         out.push(Bookmark {
                             name: decode_entities(text.trim()),
@@ -360,15 +416,16 @@ fn decode_entities(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn collect_bookmarks(node: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<Bookmark>) {    if node.get("type").and_then(|t| t.as_str()) == Some("url") {
-        let url = node.get("url").and_then(|u| u.as_str()).unwrap_or("").trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+fn collect_bookmarks(node: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<Bookmark>) {
+    if node.get("type").and_then(|t| t.as_str()) == Some("url") {
+        let raw = node.get("url").and_then(|u| u.as_str()).unwrap_or("").trim();
+        let Some(url) = complete_bookmark_url(raw) else {
             return;
-        }
+        };
         let name = node.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
         out.push(Bookmark {
             name: name.to_string(),
-            url: url.to_string(),
+            url,
             folders: path.clone(),
         });
         return;
@@ -389,7 +446,70 @@ fn collect_bookmarks(node: &serde_json::Value, path: &mut Vec<String>, out: &mut
     }
 }
 
-/// Chrome 的微秒时间戳 → Unix 毫秒。
+/// 当前可执行文件所在的 `.app`；`cargo run` 的裸二进制没有 TCC 身份，返回 `None`。
+#[cfg(target_os = "macos")]
+fn current_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // <Pinea.app>/Contents/MacOS/pinea → <Pinea.app>
+    let bundle = exe.parent()?.parent()?.parent()?;
+    if bundle.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
+        Some(bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// 读出 `.app` 的 designated requirement。
+#[cfg(target_os = "macos")]
+fn designated_requirement(bundle: &Path) -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["-d", "-r-"])
+        .arg(bundle)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let req = text
+        .lines()
+        .find_map(|l| l.split_once("designated =>"))?
+        .1
+        .trim();
+    if req.is_empty() {
+        None
+    } else {
+        Some(req.to_string())
+    }
+}
+
+/// macOS 把「完全磁盘访问权限」这类 TCC 授权绑定在应用的 designated requirement
+/// 上：ad-hoc 签名的要求就是可执行文件的 cdhash，每次打包都会变，于是旧授权
+/// 会退化成「开关仍亮、实际不生效」，用户完全看不出来。这里比对记录下来的签名
+/// 要求，一旦变了就说明系统里那条授权已经不会再匹配，先清掉，让用户重新添加
+/// 一次（而不是面对一个看起来已授权、却始终读不到数据的开关）。
+///
+/// 用本地证书签名（见 `scripts/package-macos.mjs`）后要求是
+/// `identifier + 证书`，跨版本不变，这个清理就不会再触发。
+#[cfg(target_os = "macos")]
+pub fn reset_stale_tcc_on_upgrade(conn: &Connection) {
+    let Some(bundle) = current_app_bundle() else {
+        return;
+    };
+    let Some(req) = designated_requirement(&bundle) else {
+        return;
+    };
+    const KEY: &str = "tcc_signature_requirement";
+    if db::get_setting(conn, KEY).as_deref() == Some(req.as_str()) {
+        return;
+    }
+    // 旧记录（含首次升级到本机制之前留下的 ad-hoc 授权）对新包一律不匹配。
+    let _ = std::process::Command::new("/usr/bin/tccutil")
+        .args(["reset", "SystemPolicyAllFiles", crate::shell::defaultbrowser::APP_BUNDLE_ID])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = db::set_setting(conn, KEY, &req);
+}
+
+/// Chrome 微秒时间戳 → Unix 毫秒。
 pub(crate) fn chrome_time_to_ms(micros: i64) -> i64 {
     if micros <= CHROME_EPOCH_OFFSET_MS * 1000 {
         return 0;
@@ -472,9 +592,10 @@ pub fn write(
     now: i64,
     history_days: u32,
 ) -> Result<Report, String> {
-    let archive = db::archive_group_id(conn, workspace_id)
+    let bookmarks_group = db::bookmarks_group_id(conn, workspace_id)
+        .or_else(|| db::archive_group_id(conn, workspace_id))
         .or_else(|| db::inbox_group_id(conn, workspace_id))
-        .ok_or_else(|| "找不到可用的归档分组".to_string())?;
+        .ok_or_else(|| "找不到收藏分组".to_string())?;
     let mut report = Report {
         profiles: collected.profiles,
         warnings: collected.warnings.clone(),
@@ -483,7 +604,7 @@ pub fn write(
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
 
-    // --- 书签：保留 Chrome 文件夹层级，落在归档组 ---
+    // --- 书签：保留 Chrome 文件夹层级，落在收藏分组 ---
     let mut seen: HashSet<String> = HashSet::new();
     {
         let mut stmt = tx
@@ -499,7 +620,7 @@ pub fn write(
             seen.insert(row);
         }
     }
-    // 归档组已有的目录节点，键为 (父目录 id, 名称)，保证重复导入幂等。
+    // 收藏分组已有的目录节点，键为 (父目录 id, 名称)，保证重复导入幂等。
     let mut folders: HashMap<(Option<String>, String), String> = HashMap::new();
     {
         let mut stmt = tx
@@ -509,7 +630,7 @@ pub fn write(
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![workspace_id, archive], |r| {
+            .query_map(params![workspace_id, bookmarks_group], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -544,10 +665,77 @@ pub fn write(
             .map_err(|e| e.to_string())?;
         for bm in &collected.bookmarks {
             let norm = normalize_url(&bm.url);
-            if norm.is_empty() || !seen.insert(norm.clone()) {
+            if norm.is_empty() {
                 report.skipped_bookmarks += 1;
                 continue;
             }
+            let lower = bm.url.to_ascii_lowercase();
+            let is_https = lower.starts_with("https://");
+            let is_http = lower.starts_with("http://");
+            // 同一地址的另一种协议版本，用于把旧版本补成 http:// 的书签升级。
+            let alt = if is_https {
+                Some(normalize_url(&format!("http://{}", &bm.url[8..])))
+            } else if is_http {
+                Some(normalize_url(&format!("https://{}", &bm.url[7..])))
+            } else {
+                None
+            };
+            if seen.contains(&norm) {
+                // 之前的版本可能同时留下了 http 与 https 两条重复记录：
+                // 已经存在 https 时，清掉同地址的旧 http 节点。
+                let cleaned = if is_https {
+                    alt.as_ref().filter(|a| seen.contains(*a)).map_or(0, |a| {
+                        tx.execute(
+                            "DELETE FROM nodes
+                             WHERE workspace_id = ?1 AND profile = 'default' AND retained = 1
+                               AND norm_url = ?2 AND url LIKE 'http://%'",
+                            params![workspace_id, a],
+                        )
+                        .unwrap_or(0)
+                    })
+                } else {
+                    0
+                };
+                if cleaned > 0 {
+                    report.upgraded_bookmarks += cleaned;
+                } else {
+                    report.skipped_bookmarks += 1;
+                }
+                continue;
+            }
+            if let Some(alt) = alt.filter(|a| seen.contains(a)) {
+                let existing: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT id, url FROM nodes
+                         WHERE workspace_id = ?1 AND profile = 'default' AND retained = 1
+                           AND norm_url = ?2 LIMIT 1",
+                        params![workspace_id, alt],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                match existing {
+                    Some((id, old_url)) if is_https => {
+                        if old_url.starts_with("http://") {
+                            tx.execute(
+                                "UPDATE nodes SET url = ?1, norm_url = ?2 WHERE id = ?3",
+                                params![bm.url, norm, id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            report.upgraded_bookmarks += 1;
+                        } else {
+                            report.skipped_bookmarks += 1;
+                        }
+                        continue;
+                    }
+                    // 已有 https 版本，新的 http 版本不再降级写入。
+                    Some(_) if is_http => {
+                        report.skipped_bookmarks += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            seen.insert(norm.clone());
             // 先确保路径上的目录存在，再把书签挂到最深一层。
             let mut parent: Option<String> = None;
             for name in &bm.folders {
@@ -560,7 +748,7 @@ pub fn write(
                     None => {
                         let fid = new_id("n");
                         insert_folder
-                            .execute(params![fid, workspace_id, archive, parent, name, now])
+                            .execute(params![fid, workspace_id, bookmarks_group, parent, name, now])
                             .map_err(|e| e.to_string())?;
                         folders.insert(key, fid.clone());
                         fid
@@ -578,7 +766,7 @@ pub fn write(
                 .execute(params![
                     new_id("n"),
                     workspace_id,
-                    archive,
+                    bookmarks_group,
                     parent,
                     bm.url,
                     norm,
@@ -707,6 +895,34 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_urls_without_scheme_default_to_https() {
+        let raw = r#"{
+          "roots": {
+            "bookmark_bar": {"type": "folder", "children": [
+              {"type": "url", "name": "A", "url": "www.example.com/x"},
+              {"type": "url", "name": "B", "url": "localhost:3000/"},
+              {"type": "url", "name": "C", "url": "//cdn.example.com/a"},
+              {"type": "url", "name": "D", "url": "chrome://settings"}
+            ]}
+          }
+        }"#;
+        let out = parse_bookmarks(raw);
+        let urls: Vec<&str> = out.iter().map(|b| b.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://www.example.com/x",
+                "http://localhost:3000/",
+                "https://cdn.example.com/a"
+            ]
+        );
+
+        let html = r#"<DL><DT><A HREF="example.com/page">E</A></DL>"#;
+        let out = parse_bookmark_html(html);
+        assert_eq!(out[0].url, "https://example.com/page");
+    }
+
+    #[test]
     fn bookmark_json_collects_urls_from_all_roots() {
         let raw = r#"{
           "roots": {
@@ -736,7 +952,7 @@ mod tests {
             urls,
             vec![
                 "https://www.rust-lang.org/",
-                "http://example.com/a",
+                "https://example.com/a",
                 "https://zh.wikipedia.org/wiki/a"
             ]
         );
@@ -790,7 +1006,117 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_become_retained_archive_nodes_and_skip_duplicates() {
+    fn reimport_cleans_legacy_http_duplicate_when_https_exists() {
+        let conn = mem();
+        let ws = workspace(&conn);
+        let now = db::now_ms();
+        let http = Collected {
+            profiles: 1,
+            denied: false,
+            warnings: Vec::new(),
+            bookmarks: vec![Bookmark {
+                name: "Example".into(),
+                url: "http://example.com/a".into(),
+                folders: Vec::new(),
+            }],
+            visits: Vec::new(),
+        };
+        write(&conn, &ws, &http, 0, now, 180).unwrap();
+        // 模拟旧版本升级时留下的重复：同一地址同时有 http 与 https 两条。
+        conn.execute(
+            "INSERT INTO nodes
+             (id, workspace_id, group_id, parent_id, url, norm_url, title, state, pinned,
+              retained, zoom, profile, url_seq, url_idx, created_at, accessed_at,
+              archived_at, scroll_y, visit_count, kind, collapsed)
+             SELECT 'legacy-https', workspace_id, group_id, parent_id,
+                    'https://example.com/a', 'https://example.com/a', title, state, pinned,
+                    retained, zoom, profile, url_seq, url_idx, created_at, accessed_at,
+                    archived_at, scroll_y, visit_count, kind, collapsed
+             FROM nodes WHERE url = 'http://example.com/a'",
+            [],
+        )
+        .unwrap();
+
+        let https = Collected {
+            profiles: 1,
+            denied: false,
+            warnings: Vec::new(),
+            bookmarks: vec![Bookmark {
+                name: "Example".into(),
+                url: "https://example.com/a".into(),
+                folders: Vec::new(),
+            }],
+            visits: Vec::new(),
+        };
+        let report = write(&conn, &ws, &https, 0, now, 180).unwrap();
+        assert_eq!(report.upgraded_bookmarks, 1);
+        let urls: Vec<String> = conn
+            .prepare(
+                "SELECT url FROM nodes WHERE workspace_id = ?1 AND retained = 1 ORDER BY url",
+            )
+            .unwrap()
+            .query_map(params![ws], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(urls, vec!["https://example.com/a".to_string()]);
+    }
+
+    #[test]
+    fn reimport_upgrades_http_bookmarks_to_https() {
+        let conn = mem();
+        let ws = workspace(&conn);
+        let now = db::now_ms();
+        let http = Collected {
+            profiles: 1,
+            denied: false,
+            warnings: Vec::new(),
+            bookmarks: vec![Bookmark {
+                name: "Example".into(),
+                url: "http://example.com/a".into(),
+                folders: Vec::new(),
+            }],
+            visits: Vec::new(),
+        };
+        write(&conn, &ws, &http, 0, now, 180).unwrap();
+        let https = Collected {
+            profiles: 1,
+            denied: false,
+            warnings: Vec::new(),
+            bookmarks: vec![Bookmark {
+                name: "Example".into(),
+                url: "https://example.com/a".into(),
+                folders: Vec::new(),
+            }],
+            visits: Vec::new(),
+        };
+        let report = write(&conn, &ws, &https, 0, now, 180).unwrap();
+        assert_eq!(report.bookmarks, 0);
+        assert_eq!(report.upgraded_bookmarks, 1);
+
+        let urls: Vec<String> = conn
+            .prepare("SELECT url FROM nodes WHERE workspace_id = ?1 AND retained = 1")
+            .unwrap()
+            .query_map(params![ws], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(urls, vec!["https://example.com/a".to_string()]);
+
+        // 已有的 https 不会被再次导入的 http 降级。
+        write(&conn, &ws, &http, 0, now, 180).unwrap();
+        let url: String = conn
+            .query_row(
+                "SELECT url FROM nodes WHERE workspace_id = ?1 AND retained = 1",
+                params![ws],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(url, "https://example.com/a");
+    }
+
+    #[test]
+    fn bookmarks_become_retained_bookmark_nodes_and_skip_duplicates() {
         let conn = mem();
         let ws = workspace(&conn);
         let now = db::now_ms();
@@ -833,7 +1159,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(archive_kind, "archive");
+        assert_eq!(archive_kind, "bookmarks");
         // 无标题书签用域名兜底。
         let domain_title: String = conn
             .query_row(

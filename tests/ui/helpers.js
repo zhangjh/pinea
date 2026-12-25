@@ -149,12 +149,10 @@ function installMock(page, snapshot, opts = {}) {
           return clone(s);
         },
         navigate: ({ input }) => {
+          // 对齐 Rust：主框架提交前不改 tab.url，只进入加载态（on_load_started
+          // 才写 url）。地址栏在提交前显示用户输入的内容，见 app.js addressText。
           const n = activeNode();
-          if (n && input) {
-            n.url = /^https?:\/\//.test(input) ? input : `https://${input}`;
-            n.title = n.url;
-            n.domain = hostOf(n.url);
-          }
+          if (n && input) n.loading = true;
           return clone(state.snapshot);
         },
         open_url: ({ url }) => {

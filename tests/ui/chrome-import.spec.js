@@ -86,7 +86,7 @@ test.describe('从 Chrome 导入书签与历史', () => {
   });
 
   test('macOS 拒绝读取时提供打开系统设置的引导按钮', async ({ page }) => {
-    await boot(page, h.makeSnapshot(), {
+    await boot(page, h.makeSnapshot({ platform: 'macos' }), {
       chromeImport: { found: false, profiles: 0, bookmarks: 0, roots: [], denied: true },
     });
     await page.locator('[data-action="open-settings"]').click();
@@ -101,6 +101,17 @@ test.describe('从 Chrome 导入书签与历史', () => {
     await guide.click();
     await expect.poll(async () => (await callsOf(page, 'open_full_disk_access')).length).toBe(1);
     await expect(page.locator('.toast.info .toast-title')).toHaveText('已打开系统设置');
+  });
+
+  test('非 macOS 拒绝读取时不提供系统设置按钮', async ({ page }) => {
+    await boot(page, h.makeSnapshot({ platform: 'windows' }), {
+      chromeImport: { found: false, profiles: 0, bookmarks: 0, roots: [], denied: true },
+    });
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-import-card');
+    await expect(card.locator('.sl').first()).toHaveText('无法读取 Chrome 数据');
+    await expect(card.locator('[data-action="open-full-disk-access"]')).toHaveCount(0);
   });
 
   test('无痕工作区不提供导入入口，也不探测本机 Chrome', async ({ page }) => {

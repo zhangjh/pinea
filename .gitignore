@@ -4,8 +4,8 @@ node_modules/
 .DS_Store
 .workbuddy
 
-app/test-results/
-app/playwright-report/
+/test-results/
+/playwright-report/
 
 /dist/
 /package/

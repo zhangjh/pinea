@@ -97,7 +97,7 @@ test.describe('侧栏操作', () => {
     await expect(row).toHaveClass(/state-archived/);
 
     await row.click({ button: 'right' });
-    await expect(page.locator('.ctx-menu .ctx-label')).toHaveText(['恢复并打开', '恢复到默认分组', '彻底删除']);
+    await expect(page.locator('.ctx-menu .ctx-label')).toHaveText(['恢复并打开', '彻底删除']);
     await page.locator('.ctx-menu .ctx-item', { hasText: '恢复并打开' }).click();
     expect(await lastCall(page, 'open_archived')).toEqual({ id: 'n5' });
     await expect(page.locator('.tab-row[data-id="n5"]')).toHaveClass(/active/);
@@ -130,11 +130,40 @@ test.describe('侧栏操作', () => {
     await expect(card).toBeVisible();
     await expect(card.locator('.hc-title')).toHaveText('维基百科');
     await expect(card.locator('.hc-url')).toHaveText('https://zh.wikipedia.org/wiki/浏览器');
-    await expect(card.locator('.hc-hint')).toHaveText('点击恢复页面');
     await expect(card.locator('.hc-meta')).toContainText('最后访问');
 
-    await page.mouse.move(900, 400);
+    // 卡片可点击：鼠标移到卡片上不会消失，按钮直接恢复页面。
+    const open = card.locator('[data-hc-open]');
+    await expect(open).toHaveText('恢复页面');
+    await open.click();
+    await expect.poll(async () => await lastCall(page, 'activate_tab')).toEqual({ id: 'n3' });
     await expect(page.locator('.hover-card')).toHaveCount(0);
+  });
+
+  test('归档标签悬停卡片可直接恢复并打开', async ({ page }) => {
+    await boot(page);
+    await page.locator('.group-head[data-id="g-archive"] .group-name').click();
+    await page.locator('.tab-row[data-id="n5"] .tab-title').hover();
+
+    const open = page.locator('.hover-card [data-hc-open]');
+    await expect(open).toHaveText('恢复并打开');
+    await open.click();
+    await expect.poll(async () => await lastCall(page, 'open_archived')).toEqual({ id: 'n5' });
+    await expect(page.locator('.hover-card')).toHaveCount(0);
+  });
+
+  test('卡片打开期间经过其他标签行不会替换内容', async ({ page }) => {
+    await boot(page);
+    await page.locator('.group-head[data-id="g-archive"] .group-name').click();
+    await page.locator('.tab-row[data-id="n3"] .tab-title').hover();
+
+    const card = page.locator('.hover-card');
+    await expect(card.locator('.hc-title')).toHaveText('维基百科');
+    // 模拟鼠标移向卡片途中扫过归档行：卡片内容必须保持不变，
+    // 否则按钮会在点击前被替换掉。
+    await page.locator('.tab-row[data-id="n5"]').dispatchEvent('mouseover');
+    await expect(card.locator('.hc-title')).toHaveText('维基百科');
+    await expect(card.locator('[data-hc-open]')).toHaveText('恢复页面');
   });
 
   test('新建分组后进入原地重命名', async ({ page }) => {

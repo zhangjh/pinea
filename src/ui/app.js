@@ -158,6 +158,10 @@ const S = {
   recentOpen: true,
   history: { query: '', items: [], total: 0, loading: false, seq: 0 },
   omniQuery: '',
+  // 地址栏里刚提交、但主框架还没提交（commit）的地址：{ tabId, from, url, at }。
+  // Rust 侧只在主框架提交时才更新 tab.url，这之前的状态推送会把地址栏
+  // 刷回旧地址，所以加载期间先用用户输入的内容顶住。
+  addrPending: null,
   omniItems: [],
   omniItemsFor: '', // trimmed query S.omniItems was built for
   omniSel: 0,
@@ -324,7 +328,8 @@ function groupHtml(g, activeId, runningIds) {
   let empty = '';
   if (!nodes.length && g.kind === 'incognito') empty = `<div class="group-empty">还没有无痕标签，在上方输入网址新建。<br/>关闭无痕工作区后，这里的一切都会销毁。</div>`;
   else if (!nodes.length && g.kind === 'inbox') empty = `<div class="group-empty">还没有标签，在上方输入网址新建。</div>`;
-  else if (!nodes.length && g.kind === 'archive') empty = `<div class="group-empty">关闭「已收藏」或固定的标签、或把标签拖到这里，都会归档保留。</div>`;
+  else if (!nodes.length && g.kind === 'archive') empty = `<div class="group-empty">关闭固定的标签、或把标签拖到这里，都会归档保留。</div>`;
+  else if (!nodes.length && g.kind === 'bookmarks') empty = `<div class="group-empty">${MOD()}D 收藏的标签和导入的 Chrome 书签会放在这里。</div>`;
   else if (!nodes.length && g.kind === 'custom') empty = `<div class="group-empty">把标签拖到这个分组里。</div>`;
 
   return `<section class="group kind-${g.kind} ${g.collapsed ? 'collapsed' : ''}" data-group-id="${g.id}">
@@ -334,7 +339,7 @@ function groupHtml(g, activeId, runningIds) {
       <span class="group-count" title="共 ${nodes.length} 个标签">${nodes.length}</span>
       ${liveCount && liveCount < nodes.length ? `<span class="group-live" title="${liveCount} 个活跃中"><i></i>${liveCount}</span>` : ''}
       <span class="spacer"></span>
-      ${g.kind === 'incognito' ? '' : `<button class="g-act" data-action="group-menu" data-id="${g.id}" title="分组操作">${ICONS.dot}</button>`}
+      ${g.kind === 'incognito' || g.kind === 'bookmarks' ? '' : `<button class="g-act" data-action="group-menu" data-id="${g.id}" title="分组操作">${ICONS.dot}</button>`}
     </div>
     <div class="group-body" data-group-id="${g.id}">${rows.join('')}${empty}</div>
   </section>`;
@@ -649,6 +654,28 @@ function initWindowChrome() {
   }
 }
 
+/** 地址栏文本：导航提交前用刚输入的地址，提交后回到 tab 的真实地址。 */
+function addressText(active) {
+  const p = S.addrPending;
+  if (!p) return active ? active.url : '';
+  if (!active || p.tabId !== active.id) {
+    S.addrPending = null;
+    return active ? active.url : '';
+  }
+  // 主框架一提交（地址离开起点，重定向也算）就交回真实地址。
+  if (active.url !== p.from) {
+    S.addrPending = null;
+    return active.url;
+  }
+  if (active.loading) return p.url;
+  // 还没开始加载：先顶住输入的内容；5 秒仍无动静说明这次导航失败了。
+  if (Date.now() - p.at > 5000) {
+    S.addrPending = null;
+    return active.url;
+  }
+  return p.url;
+}
+
 function updateTopbar() {
   const s = S.snap;
   if (!s) return;
@@ -656,7 +683,7 @@ function updateTopbar() {
   const active = activeNode();
   const addr = $('#addr');
   if (document.activeElement !== addr && S.overlay !== 'omnibox') {
-    addr.value = active ? active.url : '';
+    addr.value = addressText(active);
   }
   addr.placeholder = active ? '搜索或输入网址' : '搜索或输入网址，回车打开';
   const lead = $('#omni-lead');
@@ -824,7 +851,7 @@ function renderStartPage() {
       </div>
       <div class="sp-tips">
         <span><b>标签 GC</b> 隐藏 3 分钟温存、15 分钟冷存，内存不随标签数无界增长</span>
-        <span><b>两级树</b> 工作区 → 分组 → 标签，默认分组与已归档内置</span>
+        <span><b>两级树</b> 工作区 → 分组 → 标签，默认分组、收藏与已归档内置</span>
       </div>
     </div>
     </div>
@@ -865,11 +892,13 @@ async function runCmd(cmd, args) {
 }
 
 async function activateTab(id, archived = false) {
+  const n = findNode(id);
+  const coldOpen = archived || (n && n.state === 'archived');
   if (S.overlay) {
-    await closeOverlayThen(() => (archived ? invoke('open_archived', { id }) : invoke('activate_tab', { id })));
+    await closeOverlayThen(() => (coldOpen ? invoke('open_archived', { id }) : invoke('activate_tab', { id })));
     return;
   }
-  const res = archived ? await invoke('open_archived', { id }) : await invoke('activate_tab', { id });
+  const res = coldOpen ? await invoke('open_archived', { id }) : await invoke('activate_tab', { id });
   setSnapshot(res);
 }
 
@@ -878,13 +907,13 @@ async function closeTab(id) {
   return snap;
 }
 
-/** 删除归档组里的书签目录：连带其中的书签，只影响松针，不回写 Chrome。 */
+/** 删除收藏组里的书签目录：连带其中的书签，只影响松针，不回写 Chrome。 */
 function confirmFolderDelete(id) {
   const n = findNode(id);
   if (!n) return;
   confirmAction(
     '删除书签目录',
-    `「${n.title}」及其中的书签将从归档组删除，不会影响 Chrome 中的书签。`,
+    `「${n.title}」及其中的书签将从收藏组删除，不会影响 Chrome 中的书签。`,
     '删除',
     true,
     () => runCmd('delete_node', { id })
@@ -1119,13 +1148,22 @@ function listHtml(items, sel) {
   return out;
 }
 
+/** 记住地址栏刚提交的地址，加载期间别被旧地址覆盖。 */
+function rememberPendingAddr(text) {
+  const url = String(text || '').trim();
+  const a = activeNode();
+  S.addrPending = url && a ? { tabId: a.id, from: a.url, url, at: Date.now() } : null;
+}
+
 async function executeItem(it) {
   if (!it) return;
   if (it.type === 'go') {
+    rememberPendingAddr(it.value);
     await closeOverlayThen(() => invoke('navigate', { input: it.value }));
   } else if (it.type === 'tab') {
     await closeOverlayThen(() => (it.state === 'archived' ? invoke('open_archived', { id: it.id }) : invoke('activate_tab', { id: it.id })));
   } else if (it.type === 'history') {
+    rememberPendingAddr(it.url);
     await closeOverlayThen(() => invoke('navigate', { input: it.url }));
   } else if (it.type === 'command') {
     await it.run();
@@ -1757,6 +1795,11 @@ function searchCardHtml() {
     </div>`;
 }
 
+function isMacShell() {
+  const p = S.snap && S.snap.platform;
+  return p ? p === 'macos' : IS_MAC;
+}
+
 /* --- Chrome 书签/历史导入（一次性，P0-1） --- */
 const BOOKMARK_FILE_ROW = `<div class="b-set-row">
     <div><div class="sl">从书签文件导入</div><div class="sd">Chrome 没安装或读不到数据时，可导入「书签管理器 → 导出书签」生成的 HTML</div></div>
@@ -1783,9 +1826,9 @@ function importCardHtml() {
     return `${title}
       <div class="b-set-row">
         <div><div class="sl">无法读取 Chrome 数据</div><div class="sd">系统拒绝了目录访问，需要先授予松针「完全磁盘访问权限」。</div></div>
-        ${IS_MAC ? '<button class="btn primary" data-action="open-full-disk-access">打开系统设置</button>' : ''}
+        ${isMacShell() ? '<button class="btn" data-action="recheck-import">重新检测</button><button class="btn primary" data-action="open-full-disk-access">打开系统设置</button>' : ''}
       </div>
-      <div class="b-note">${ICONS.info}<span>在「隐私与安全性 → 完全磁盘访问权限」中勾选松针并重启应用，再回来导入。</span></div>
+      <div class="b-note">${ICONS.info}<span>在「隐私与安全性 → 完全磁盘访问权限」中勾选松针，然后重启松针。若已勾选仍提示无权限，说明那条授权还绑在旧版本上（旧包每次打包签名都会变）：松针启动时已自动清除失效授权，这里只需重新添加一次——用「−」移除残留的松针条目，再点「+」添加当前安装的 Pinea.app，最后点「重新检测」。当前版本已改用固定签名，之后更新一般无需重复授权。</span></div>
       ${BOOKMARK_FILE_ROW}`;
   }
   if (!p.found) {
@@ -1797,7 +1840,7 @@ function importCardHtml() {
   }
   return `${title}
     <div class="b-set-row">
-      <div><div class="sl">书签与历史</div><div class="sd">书签进入当前工作区归档组，历史进入历史面板与地址栏建议</div></div>
+      <div><div class="sl">书签与历史</div><div class="sd">书签进入当前工作区「收藏」组，历史进入历史面板与地址栏建议</div></div>
       <button class="btn primary" data-action="chrome-import">开始导入</button>
     </div>
     <div class="b-note">${ICONS.info}<span>检测到 ${p.profiles} 个配置文件、${p.bookmarks} 条书签。只读取不修改 Chrome 数据；重复导入会跳过已存在的条目。</span></div>
@@ -1823,11 +1866,17 @@ async function refreshChromeImport() {
 
 function reportImportResult(r) {
   const imported = (r.bookmarks || 0) + (r.history || 0);
-  if (imported === 0) {
-    toast('info', '没有可导入的数据', 'Chrome 里没有找到书签或历史记录。');
+  const upgraded = r.upgraded_bookmarks || 0;
+  const skipped = (r.skipped_bookmarks || 0) + (r.skipped_history || 0);
+  if (imported === 0 && upgraded === 0) {
+    if (skipped > 0) {
+      toast('info', '没有新的数据', `已跳过 ${skipped} 条已存在或超期记录。`);
+    } else {
+      toast('info', '没有可导入的数据', 'Chrome 里没有找到书签或历史记录。');
+    }
   } else {
-    const skipped = (r.skipped_bookmarks || 0) + (r.skipped_history || 0);
     let text = `已导入 ${r.bookmarks || 0} 个书签、${r.history || 0} 条历史`;
+    if (upgraded > 0) text += `；升级/清理 ${upgraded} 个 http 书签`;
     if (skipped > 0) text += `；跳过 ${skipped} 条已存在或超期记录`;
     toast('success', 'Chrome 数据导入完成', text);
   }
@@ -2654,7 +2703,10 @@ function openTabMenu(x, y, id) {
   const items = [];
   if (n.state === 'archived') {
     items.push({ id: 'open', label: '恢复并打开', icon: ICONS.external, action: () => activateTab(id, true) });
-    items.push({ id: 'restore', label: '恢复到默认分组', icon: ICONS.archive, action: () => runCmd('restore_archived', { id }) });
+    // 收藏节点恢复后仍留在「收藏」，不提供「恢复到默认分组」以免误解。
+    if (!n.retained) {
+      items.push({ id: 'restore', label: '恢复到默认分组', icon: ICONS.archive, action: () => runCmd('restore_archived', { id }) });
+    }
     items.push({ sep: true });
     items.push({
       id: 'del',
@@ -2708,7 +2760,7 @@ function openGroupMenu(x, y, gid) {
     openCtxMenu(x, y, items);
     return;
   }
-  if (g.kind !== 'archive') {
+  if (g.kind !== 'archive' && g.kind !== 'bookmarks') {
     items.push({ id: 'cold', label: '整组冷存', icon: ICONS.moon, action: () => runCmd('cold_group', { id: gid }) });
     items.push({
       id: 'arch',
@@ -2742,9 +2794,23 @@ function openGroupMenu(x, y, gid) {
 }
 
 let hoverTimer = null;
+let hoverHideTimer = null;
 function hideHoverCard() {
+  clearTimeout(hoverHideTimer);
   const el = $('.hover-card');
   if (el) el.remove();
+}
+function scheduleHoverShow(id, delay = 380) {
+  clearTimeout(hoverTimer);
+  hoverTimer = setTimeout(() => showHoverCard(id), delay);
+}
+/** 卡片关闭后，如果鼠标已停在另一行上，再补弹该行的卡片。 */
+function hideHoverCardThenResume() {
+  hideHoverCard();
+  const row = document.querySelector(
+    '.tab-row.state-cold:not(.folder):hover, .tab-row.state-archived:not(.folder):hover'
+  );
+  if (row) scheduleHoverShow(row.dataset.id);
 }
 function showHoverCard(id) {
   const n = findNode(id);
@@ -2754,15 +2820,33 @@ function showHoverCard(id) {
   hideHoverCard();
   const rect = row.getBoundingClientRect();
   const lastVisit = n.state === 'archived' && n.archived_at ? `归档于 ${fmtRel(n.archived_at)}` : `最后访问 ${fmtRel(n.accessed_at)}`;
-  const hint = n.state === 'archived' ? '点击恢复并打开' : '点击恢复页面';
+  const action = n.state === 'archived' ? '恢复并打开' : '恢复页面';
   const card = document.createElement('div');
   card.className = 'hover-card';
   card.innerHTML = `<div class="hc-head">${favWrap(n)}<div class="hc-title">${esc(n.title || n.url)}</div></div>
     <div class="hc-url">${esc(n.url)}</div>
     <div class="hc-meta">
       <span class="hc-path">${esc(n.path || '')}</span>
-      <span class="hc-row"><span>${lastVisit}</span><span class="hc-hint">${hint}</span></span>
-    </div>`;
+      <span class="hc-row"><span>${lastVisit}</span></span>
+    </div>
+    <div class="hc-actions"><button class="btn primary" data-hc-open="1">${action}</button></div>`;
+  // 鼠标移入卡片时保持显示，避免「刚移过去就消失」。
+  card.addEventListener('mouseenter', () => {
+    clearTimeout(hoverHideTimer);
+    clearTimeout(hoverTimer);
+  });
+  card.addEventListener('mouseleave', () => {
+    hoverHideTimer = setTimeout(hideHoverCardThenResume, 180);
+  });
+  const openBtn = card.querySelector('[data-hc-open]');
+  if (openBtn) {
+    openBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      clearTimeout(hoverTimer);
+      hideHoverCard();
+      activateTab(n.id, n.state === 'archived');
+    });
+  }
   ctxRoot.appendChild(card);
   const cw = 244;
   const left = Math.max(8, Math.min(rect.right - cw - 4, sidebarPx() - cw - 8));
@@ -2944,6 +3028,9 @@ async function handleAction(action, el, e) {
     case 'chrome-import':
       await importChromeData();
       break;
+    case 'recheck-import':
+      await refreshChromeImport();
+      break;
     case 'open-full-disk-access':
       try {
         await invoke('open_full_disk_access');
@@ -3108,7 +3195,7 @@ document.addEventListener('mousedown', (e) => {
     S.wsMenuOpen = false;
     renderSidebar();
   }
-  if (!e.target.closest('.ctx-menu')) closeCtxMenu();
+  if (!e.target.closest('.ctx-menu') && !e.target.closest('.hover-card')) closeCtxMenu();
 });
 
 document.addEventListener('contextmenu', (e) => {
@@ -3130,18 +3217,22 @@ document.addEventListener('contextmenu', (e) => {
 document.addEventListener('mouseover', (e) => {
   const row = e.target.closest('.tab-row.state-cold:not(.folder), .tab-row.state-archived:not(.folder)');
   if (!row) return;
-  clearTimeout(hoverTimer);
-  const id = row.dataset.id;
-  hoverTimer = setTimeout(() => showHoverCard(id), 380);
+  // 卡片已打开时忽略路过的行：否则鼠标移向卡片途中会不断替换卡片内容，
+  // 导致正在接近的按钮在点击前消失。等卡片关闭后再按停留行重新弹出。
+  if ($('.hover-card')) return;
+  scheduleHoverShow(row.dataset.id);
 });
 document.addEventListener('mouseout', (e) => {
   const row = e.target.closest
     ? e.target.closest('.tab-row.state-cold:not(.folder), .tab-row.state-archived:not(.folder)')
     : null;
   if (!row) return;
-  if (e.relatedTarget && row.contains(e.relatedTarget)) return;
+  const related = e.relatedTarget;
+  if (related && (row.contains(related) || (related.closest && related.closest('.hover-card')))) return;
   clearTimeout(hoverTimer);
-  hideHoverCard();
+  // 给鼠标留出从行移到卡片的时间，否则卡片里的按钮永远点不到。
+  clearTimeout(hoverHideTimer);
+  hoverHideTimer = setTimeout(hideHoverCardThenResume, 420);
 });
 
 /* Chrome 书签 HTML 文件（设置页的「选择文件」） */

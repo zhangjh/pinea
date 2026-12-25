@@ -461,6 +461,55 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "UPDATE groups SET name = '默认分组' WHERE kind = 'inbox' AND name IN ('收件箱', '未分组', '浏览中')",
         [],
     );
+    // Migration: 新增内置「收藏」分组，并把已归档分组里的收藏节点（retained=1）
+    // 迁过去；导入的书签目录节点也会随之搬移。
+    let workspaces: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM workspaces")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    for ws in workspaces {
+        ensure_bookmarks_group(conn, &ws)?;
+    }
+    Ok(())
+}
+
+/// 确保工作区存在「收藏」分组，并把误落在已归档分组里的收藏迁回。
+/// 幂等：每次启动都可执行；只搬 `retained=1` 的归档节点。
+pub fn ensure_bookmarks_group(conn: &Connection, workspace_id: &str) -> Result<(), String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM groups WHERE workspace_id = ?1 AND kind = 'bookmarks' LIMIT 1",
+            params![workspace_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if !exists {
+        conn.execute(
+            "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, '收藏', 'bookmarks', 500, 1, ?3)",
+            params![new_id("g"), workspace_id, now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let Some(bookmarks) = bookmarks_group_id(conn, workspace_id) else {
+        return Ok(());
+    };
+    if let Some(archive) = archive_group_id(conn, workspace_id) {
+        conn.execute(
+            "UPDATE nodes SET group_id = ?1
+             WHERE workspace_id = ?2 AND group_id = ?3 AND state = 'archived'
+               AND (retained = 1 OR kind = 'folder')",
+            params![bookmarks, workspace_id, archive],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -468,6 +517,11 @@ pub fn create_builtin_groups(conn: &Connection, workspace_id: &str) -> Result<()
     let now = now_ms();
     conn.execute(
         "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, '默认分组', 'inbox', 0, 0, ?3)",
+        params![new_id("g"), workspace_id, now],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) VALUES (?1, ?2, '收藏', 'bookmarks', 500, 1, ?3)",
         params![new_id("g"), workspace_id, now],
     )
     .map_err(|e| e.to_string())?;
@@ -542,6 +596,18 @@ pub fn inbox_group_id(conn: &Connection, workspace_id: &str) -> Option<String> {
 pub fn archive_group_id(conn: &Connection, workspace_id: &str) -> Option<String> {
     conn.query_row(
         "SELECT id FROM groups WHERE workspace_id = ?1 AND kind = 'archive' LIMIT 1",
+        params![workspace_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// 内置「收藏」分组：Ctrl+D 收藏与一次性导入的书签都落在这里。
+pub fn bookmarks_group_id(conn: &Connection, workspace_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT id FROM groups WHERE workspace_id = ?1 AND kind = 'bookmarks' LIMIT 1",
         params![workspace_id],
         |r| r.get(0),
     )
@@ -848,11 +914,80 @@ mod tests {
         assert_eq!(name, "默认工作区");
         let inbox = inbox_group_id(&conn, &ws).expect("inbox group");
         let archive = archive_group_id(&conn, &ws).expect("archive group");
+        let bookmarks = bookmarks_group_id(&conn, &ws).expect("bookmarks group");
         assert_ne!(inbox, archive);
+        assert_ne!(bookmarks, archive);
         let inbox_name: String = conn
             .query_row("SELECT name FROM groups WHERE id = ?1", params![inbox], |r| r.get(0))
             .unwrap();
         assert_eq!(inbox_name, "默认分组");
+        let (bm_name, sort, collapsed): (String, i64, i64) = conn
+            .query_row(
+                "SELECT name, sort, collapsed FROM groups WHERE id = ?1",
+                params![bookmarks],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((bm_name.as_str(), sort, collapsed), ("收藏", 500, 1));
+    }
+
+    #[test]
+    fn archived_favorites_migrate_into_bookmarks_group() {
+        let conn = mem();
+        let ws: String = conn
+            .query_row("SELECT id FROM workspaces LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let archive = archive_group_id(&conn, &ws).unwrap();
+        let now = now_ms();
+        // 模拟旧数据：已归档的收藏页 + 导入产生的书签目录（目录 retained=0）。
+        conn.execute(
+            "INSERT INTO nodes (id, workspace_id, group_id, url, norm_url, title, state,
+                 retained, created_at, accessed_at, archived_at)
+             VALUES ('n_fav', ?1, ?2, 'https://a.example/', 'a.example', 'A', 'archived',
+                 1, ?3, ?3, ?3)",
+            params![ws, archive, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (id, workspace_id, group_id, url, norm_url, title, state,
+                 retained, kind, created_at, accessed_at, archived_at)
+             VALUES ('n_dir', ?1, ?2, '', '', '技术', 'archived',
+                 0, 'folder', ?3, ?3, ?3)",
+            params![ws, archive, now],
+        )
+        .unwrap();
+        // 固定但未收藏的归档节点应留在已归档。
+        conn.execute(
+            "INSERT INTO nodes (id, workspace_id, group_id, url, norm_url, title, state,
+                 retained, created_at, accessed_at, archived_at)
+             VALUES ('n_pin', ?1, ?2, 'https://b.example/', 'b.example', 'B', 'archived',
+                 0, ?3, ?3, ?3)",
+            params![ws, archive, now],
+        )
+        .unwrap();
+
+        ensure_bookmarks_group(&conn, &ws).unwrap();
+        let bookmarks = bookmarks_group_id(&conn, &ws).unwrap();
+        let group_of = |id: &str| -> String {
+            conn.query_row("SELECT group_id FROM nodes WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(group_of("n_fav"), bookmarks);
+        assert_eq!(group_of("n_dir"), bookmarks);
+        assert_eq!(group_of("n_pin"), archive);
+
+        // 幂等：重复执行不会再建一个收藏分组。
+        ensure_bookmarks_group(&conn, &ws).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM groups WHERE workspace_id = ?1 AND kind = 'bookmarks'",
+                params![ws],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }
 

@@ -1,6 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const h = require('./helpers');
-const { boot, makeSnapshot, callsOf, lastCall } = h;
+const { boot, makeSnapshot, callsOf, lastCall, pushSnapshot } = h;
 
 test.describe('地址栏与建议列表', () => {
   test('点击地址栏打开建议面板并展示打开项与本地标签', async ({ page }) => {
@@ -32,7 +32,27 @@ test.describe('地址栏与建议列表', () => {
     expect(await lastCall(page, 'navigate')).toEqual({ input: 'example.org/path' });
     await expect(page.locator('#omni-panel')).toHaveCount(0);
     expect(await lastCall(page, 'set_overlay')).toEqual({ open: false });
-    await expect(page.locator('#addr')).toHaveValue('https://example.org/path');
+    // Rust 只在主框架提交后才更新 tab.url；提交前地址栏保持刚输入的内容。
+    await expect(page.locator('#addr')).toHaveValue('example.org/path');
+  });
+
+  test('加载期间地址栏不会被旧地址覆盖，提交后显示真实 URL', async ({ page }) => {
+    await boot(page);
+    await page.locator('#addr').click();
+    await page.locator('#addr').fill('example.org/new');
+    await page.locator('#addr').press('Enter');
+    await expect(page.locator('#addr')).toHaveValue('example.org/new');
+
+    // 加载中的状态推送仍带着旧地址（url 尚未提交），不能把地址栏刷回去。
+    await pushSnapshot(page, `for (const g of snap.groups) for (const n of g.nodes) if (n.id === snap.active_tab) n.loading = true;`);
+    await expect(page.locator('#addr')).toHaveValue('example.org/new');
+
+    // 提交后回到真实地址。
+    await pushSnapshot(
+      page,
+      `for (const g of snap.groups) for (const n of g.nodes) if (n.id === snap.active_tab) { n.url = 'https://example.org/new'; n.loading = false; }`
+    );
+    await expect(page.locator('#addr')).toHaveValue('https://example.org/new');
   });
 
   test('输入搜索词按当前搜索引擎展示并回车搜索', async ({ page }) => {

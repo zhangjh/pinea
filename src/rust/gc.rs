@@ -514,21 +514,29 @@ fn gc_tick(shell: &Shell) {
 
         // auto-archive cold nodes older than 7 days
         let cutoff = now - 7 * 24 * 3600 * 1000;
-        let stale: Vec<(String, String)> = {
+        let stale: Vec<(String, String, bool)> = {
             let mut stmt = core
                 .db
-                .prepare("SELECT id, workspace_id FROM nodes WHERE state = 'cold' AND accessed_at < ?1")
+                .prepare("SELECT id, workspace_id, retained FROM nodes WHERE state = 'cold' AND accessed_at < ?1")
                 .unwrap();
             let rows = stmt
-                .query_map(rusqlite::params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_map(rusqlite::params![cutoff], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                })
                 .unwrap();
             rows.filter_map(|r| r.ok()).collect()
         };
-        for (nid, ws) in stale {
-            if let Some(arch) = archive_group_id(&core.db, &ws) {
+        for (nid, ws, retained) in stale {
+            let target = if retained {
+                bookmarks_group_id(&core.db, &ws)
+            } else {
+                None
+            }
+            .or_else(|| archive_group_id(&core.db, &ws));
+            if let Some(target) = target {
                 let _ = core.db.execute(
                     "UPDATE nodes SET state = 'archived', archived_at = ?1, group_id = ?2, pinned = 0, parent_id = NULL WHERE id = ?3",
-                    rusqlite::params![now, arch, nid],
+                    rusqlite::params![now, target, nid],
                 );
                 core.tabs.remove(&nid);
                 changed = true;

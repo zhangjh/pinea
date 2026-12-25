@@ -1728,12 +1728,8 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
             }
         }
         if !overlay {
+            crate::shell::webview::set_page_bounds_in(ms, &show_label, bx, by, bw, bh);
             if let Some(wv) = ms.webviews.get(&show_label) {
-                let rect = wry::Rect {
-                    position: wry::dpi::LogicalPosition::new(bx, by).into(),
-                    size: wry::dpi::LogicalSize::new(bw, bh).into(),
-                };
-                let _ = wv.set_bounds(rect);
                 let _ = wv.zoom(eff);
                 let _ = wv.set_visible(true);
                 let _ = wv.focus();
@@ -1902,10 +1898,16 @@ pub fn close_tab_internal(shell: &Shell, id: &str, permanent: bool) -> Result<()
             );
         }
         if keep {
-            let arch = archive_group_id(&core.db, &ws).unwrap_or_else(|| node.group_id.clone());
+            // 收藏（retained）关闭后回到「收藏」分组；只有固定标签才进「已归档」。
+            let target = if node.retained {
+                bookmarks_group_id(&core.db, &ws).or_else(|| archive_group_id(&core.db, &ws))
+            } else {
+                archive_group_id(&core.db, &ws)
+            }
+            .unwrap_or_else(|| node.group_id.clone());
             let _ = core.db.execute(
                 "UPDATE nodes SET state = 'archived', archived_at = ?1, pinned = 0, group_id = ?2, parent_id = NULL WHERE id = ?3",
-                params![now, arch, id],
+                params![now, target, id],
             );
             let _ = core.db.execute(
                 "UPDATE nodes SET parent_id = NULL WHERE parent_id = ?1",
@@ -2395,6 +2397,7 @@ fn restore_archived_locked(core: &Core, id: &str) -> Result<(), String> {
         return Err("书签目录不能直接打开".into());
     }
     let inbox = inbox_group_id(&core.db, &node.workspace_id).ok_or("找不到默认分组")?;
+    // 打开收藏即把它变回默认分组的活动标签；关闭时因 retained=1 自动回收藏。
     let now = now_ms();
     core.db
         .execute(
@@ -2451,15 +2454,13 @@ pub fn set_overlay_internal(shell: &Shell, open: bool) {
     let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
     let eff = effective_page_zoom(zoom, page_scale);
     shell.run_on_main(move |ms| {
-        if let Some(wv) = ms.webviews.get(&label) {
-            if open {
+        if open {
+            if let Some(wv) = ms.webviews.get(&label) {
                 let _ = wv.set_visible(false);
-            } else {
-                let rect = wry::Rect {
-                    position: wry::dpi::LogicalPosition::new(bx, by).into(),
-                    size: wry::dpi::LogicalSize::new(bw, bh).into(),
-                };
-                let _ = wv.set_bounds(rect);
+            }
+        } else {
+            crate::shell::webview::set_page_bounds_in(ms, &label, bx, by, bw, bh);
+            if let Some(wv) = ms.webviews.get(&label) {
                 // Re-apply zoom when the webview becomes visible again: a zoom
                 // set while hidden may not have been painted.
                 let _ = wv.zoom(eff);
@@ -2506,12 +2507,8 @@ pub fn apply_layout(shell: &Shell) {
         // Keep a docked DevTools panel anchored to the content area on every
         // layout pass (window resize, sidebar toggle, UI zoom).
         crate::shell::devtools::layout_with(&layout_shell, sidebar_w, ui_zoom);
+        crate::shell::webview::set_page_bounds_in(ms, &label, bx, by, bw, bh);
         if let Some(wv) = ms.webviews.get(&label) {
-            let rect = wry::Rect {
-                position: wry::dpi::LogicalPosition::new(bx, by).into(),
-                size: wry::dpi::LogicalSize::new(bw, bh).into(),
-            };
-            let _ = wv.set_bounds(rect);
             // Bounds changes must keep the tab's persisted zoom in sync.
             let _ = wv.zoom(eff);
             if overlay {
@@ -2585,7 +2582,7 @@ fn delete_group_internal(shell: &Shell, group_id: &str) -> Result<(), String> {
         let Some((ws, kind)) = row else {
             return Ok(());
         };
-        if kind == "inbox" || kind == "archive" {
+        if kind == "inbox" || kind == "archive" || kind == "bookmarks" {
             return Err("内置分组不能删除".into());
         }
         if let Some(inbox) = inbox_group_id(&core.db, &ws) {
@@ -2621,28 +2618,36 @@ fn archive_group_internal(shell: &Shell, group_id: &str) -> Result<(), String> {
         else {
             return Ok(());
         };
-        let Some(arch) = archive_group_id(&core.db, &ws) else {
+        let Some(archive) = archive_group_id(&core.db, &ws) else {
             return Ok(());
         };
-        let ids: Vec<String> = {
+        let bookmarks = bookmarks_group_id(&core.db, &ws);
+        let ids: Vec<(String, bool)> = {
             let mut stmt = core
                 .db
-                .prepare("SELECT id FROM nodes WHERE group_id = ?1")
+                .prepare("SELECT id, retained FROM nodes WHERE group_id = ?1")
                 .unwrap();
-            let rows = stmt.query_map(params![group_id], |r| r.get(0)).unwrap();
+            let rows = stmt
+                .query_map(params![group_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+                .unwrap();
             rows.filter_map(|r| r.ok()).collect()
         };
         let mut labels = Vec::new();
-        for nid in &ids {
+        for (nid, retained) in &ids {
             if let Some(rt) = core.tabs.remove(nid) {
                 if let Some(l) = rt.label {
                     core.label_map.remove(&l);
                     labels.push(l);
                 }
             }
+            let target = if *retained {
+                bookmarks.clone().unwrap_or_else(|| archive.clone())
+            } else {
+                archive.clone()
+            };
             let _ = core.db.execute(
                 "UPDATE nodes SET state = 'archived', archived_at = ?1, pinned = 0, group_id = ?2 WHERE id = ?3",
-                params![now, arch, nid],
+                params![now, target, nid],
             );
             let _ = core.db.execute(
                 "UPDATE nodes SET parent_id = NULL WHERE parent_id = ?1",
@@ -2650,7 +2655,7 @@ fn archive_group_internal(shell: &Shell, group_id: &str) -> Result<(), String> {
             );
         }
         if let Some(act) = core.active.get(&ws).cloned().flatten() {
-            if ids.contains(&act) {
+            if ids.iter().any(|(id, _)| id == &act) {
                 core.active.insert(ws.clone(), None);
                 let _ = set_setting(&core.db, "last_active", &format!("{}|", ws));
             }
@@ -2731,7 +2736,12 @@ fn archive_node_internal(shell: &Shell, id: &str) -> Result<(), String> {
         }
         let navigate = core.workspace == node.workspace_id;
         let ws = node.workspace_id.clone();
-        let Some(arch) = archive_group_id(&core.db, &ws) else {
+        let target = if node.retained {
+            bookmarks_group_id(&core.db, &ws).or_else(|| archive_group_id(&core.db, &ws))
+        } else {
+            archive_group_id(&core.db, &ws)
+        };
+        let Some(target) = target else {
             return Ok(());
         };
         let label = core.tabs.remove(id).and_then(|rt| rt.label).map(|l| {
@@ -2740,7 +2750,7 @@ fn archive_node_internal(shell: &Shell, id: &str) -> Result<(), String> {
         });
         let _ = core.db.execute(
             "UPDATE nodes SET state = 'archived', archived_at = ?1, pinned = 0, group_id = ?2, parent_id = NULL WHERE id = ?3",
-            params![now, arch, id],
+            params![now, target, id],
         );
         let _ = core.db.execute(
             "UPDATE nodes SET parent_id = NULL WHERE parent_id = ?1",
@@ -2809,7 +2819,7 @@ fn move_tab_internal(
             }
         }
     }
-    let target_is_archive = {
+    let (target_is_archive, target_is_bookmarks) = {
         let st = shell.state();
         let core = st.0.lock().unwrap();
         let Some(node) = get_node(&core.db, id) else {
@@ -2826,8 +2836,9 @@ fn move_tab_internal(
             .ok()
             .flatten();
         match kind.as_deref() {
-            Some("archive") => true,
-            Some(_) => false,
+            Some("archive") => (true, false),
+            Some("bookmarks") => (false, true),
+            Some(_) => (false, false),
             None => return Err("目标分组无效".into()),
         }
     };
@@ -2842,14 +2853,15 @@ fn move_tab_internal(
         }
         let parent = parent_id.filter(|p| p != id);
         let now = now_ms();
-        // Dragging an archived node out of the archive restores it as a cold tab in the target group.
+        // Dragging into 收藏 means bookmarking; dragging an archived node out
+        // restores it as a cold tab in the target group.
         let _ = core.db.execute(
-            "UPDATE nodes SET group_id = ?1, parent_id = ?2, \
+            "UPDATE nodes SET group_id = ?1, parent_id = ?2, retained = MAX(retained, ?5), \
              state = CASE WHEN state = 'archived' THEN 'cold' ELSE state END, \
              archived_at = CASE WHEN state = 'archived' THEN NULL ELSE archived_at END, \
              accessed_at = CASE WHEN state = 'archived' THEN ?4 ELSE accessed_at END \
              WHERE id = ?3",
-            params![group_id, parent, id, now],
+            params![group_id, parent, id, now, if target_is_bookmarks { 1 } else { 0 }],
         );
     }
     emit_state(shell);
@@ -3561,7 +3573,8 @@ pub fn toggle_retained_internal(shell: &Shell, id: &str) -> Result<Snapshot, Str
                 emit_toast(shell, "info", "已在收藏中", &title);
                 return Ok(snapshot_now(shell));
             }
-            let arch = archive_group_id(&core.db, &ws)
+            let arch = bookmarks_group_id(&core.db, &ws)
+                .or_else(|| archive_group_id(&core.db, &ws))
                 .or_else(|| inbox_group_id(&core.db, &ws))
                 .ok_or_else(|| "找不到默认分组".to_string())?;
             let now = now_ms();
@@ -3595,9 +3608,18 @@ pub fn toggle_retained_internal(shell: &Shell, id: &str) -> Result<Snapshot, Str
                 return Ok(snapshot_now(shell));
             }
             let next = !n.retained;
+            // 收藏即进入「收藏」分组；取消收藏时冷存书签回「已归档」，
+            // 仍打开的标签回「默认分组」，避免收藏分组混入未收藏条目。
+            let target = if next {
+                bookmarks_group_id(&core.db, &n.workspace_id)
+            } else if n.state == "archived" {
+                archive_group_id(&core.db, &n.workspace_id)
+            } else {
+                inbox_group_id(&core.db, &n.workspace_id)
+            };
             let _ = core.db.execute(
-                "UPDATE nodes SET retained = ?1 WHERE id = ?2",
-                params![if next { 1 } else { 0 }, id],
+                "UPDATE nodes SET retained = ?1, group_id = COALESCE(?2, group_id), parent_id = NULL WHERE id = ?3",
+                params![if next { 1 } else { 0 }, target, id],
             );
             let label = if n.title.trim().is_empty() { n.url } else { n.title };
             toast = Some((next, label));

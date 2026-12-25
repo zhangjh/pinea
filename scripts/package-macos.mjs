@@ -6,7 +6,8 @@
 // http/https 的处理程序，所以不能只打包裸二进制。
 //
 // 产物：dist/pinea-<tag>-macos-<arch>.dmg（内含 Pinea.app 与 /Applications 链接）。
-// 没有 Developer ID 证书，只做 ad-hoc 签名；首次打开需右键「打开」放行。
+// 没有 Developer ID 证书，用本机固定证书（或退回 ad-hoc）签名；未公证，
+// 首次打开需右键「打开」放行。
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -58,8 +59,30 @@ writeFileSync(
   readFileSync(path.join(rootDir, 'src', 'Info.plist'), 'utf8').replaceAll('__VERSION__', version)
 );
 
-// ad-hoc 签名：没有证书也能让 bundle 结构自洽（Gatekeeper 仍会要求首次放行）。
-run('codesign', ['--force', '--sign', '-', appDir]);
+// 签名：优先用本机固定的代码签名证书。
+//
+// 为什么不是纯 ad-hoc（`--sign -`）：TCC（完全磁盘访问权限等）授权记录的是应用的
+// designated requirement，ad-hoc 签名下它就是可执行文件的 cdhash，每次打包都变，
+// 于是用户下次更新后开关还在、权限却失效了。用固定证书签名后要求是
+// 「identifier + 证书根」，跨版本稳定，用户授权一次即可长期有效。
+// 证书可用 `PINEA_CODESIGN_ID` 指定；本机没有证书时退回 ad-hoc（旧行为，
+// 松针启动时会清掉失效授权，用户需重新添加一次）。
+const signId = process.env.PINEA_CODESIGN_ID || 'SuYan Local Signing';
+const ids = spawnSync('security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' });
+const hasSignId = ids.status === 0 && (ids.stdout || '').includes(`"${signId}"`);
+let signedWith = signId;
+if (hasSignId) {
+  const r = spawnSync('codesign', ['--force', '--sign', signId, appDir], { stdio: 'inherit' });
+  if (r.status !== 0) {
+    console.warn(`  ! 用「${signId}」签名失败，退回 ad-hoc 签名（更新后需重新授予磁盘权限）`);
+    signedWith = null;
+  }
+} else {
+  signedWith = null;
+}
+if (!signedWith) {
+  run('codesign', ['--force', '--sign', '-', appDir]);
+}
 
 // dmg 里放 app + /Applications 软链，用户拖进去即可安装。
 symlinkSync('/Applications', path.join(stageDir, 'Applications'));
@@ -77,4 +100,7 @@ run('hdiutil', [
 rmSync(stageDir, { recursive: true, force: true });
 
 console.log(`  ${path.basename(dmgPath)}`);
-console.log('已生成 macOS 安装包（ad-hoc 签名，未公证）；路径：' + path.relative(rootDir, dmgPath));
+console.log(
+  `已生成 macOS 安装包（${signedWith ? `「${signedWith}」签名` : 'ad-hoc 签名'}，未公证）；路径：` +
+    path.relative(rootDir, dmgPath)
+);

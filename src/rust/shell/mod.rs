@@ -283,6 +283,23 @@ impl Shell {
         let shell = self.clone();
         self.run_on_main(move |ms| {
             devtools::close(&shell, ms, &label);
+            // macOS: tab webviews live in a clipped container; drop it with
+            // the webview instead of leaving an empty view in the window.
+            #[cfg(target_os = "macos")]
+            if let Some(wv) = ms.webviews.get(&label) {
+                use wry::WebViewExtMacOS;
+                // SAFETY: main thread, live webview.
+                unsafe {
+                    let obj = &*wv.webview() as *const _ as *mut objc2::runtime::AnyObject;
+                    if !obj.is_null() {
+                        let container: *mut objc2::runtime::AnyObject =
+                            objc2::msg_send![obj, superview];
+                        if !container.is_null() {
+                            let _: () = objc2::msg_send![container, removeFromSuperview];
+                        }
+                    }
+                }
+            }
             let _ = ms.webviews.remove(&label);
         });
     }
@@ -533,6 +550,13 @@ pub fn run() {
                 main_state = Some(ms);
 
                 crate::gc::spawn_gc(shell.clone());
+                // （先于浏览器 UI 的探测）新构建首次启动时清掉失效的 TCC 授权。
+                #[cfg(target_os = "macos")]
+                {
+                    let st = shell.state();
+                    let core = st.0.lock().unwrap();
+                    crate::chrome_import::reset_stale_tcc_on_upgrade(&core.db);
+                }
                 browser::restore_session(&shell);
                 // macOS: links from other apps arrive as GetURL Apple Events,
                 // not argv (Windows/Linux are handled by the launcher path).

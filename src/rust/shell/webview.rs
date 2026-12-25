@@ -914,6 +914,10 @@ pub fn build_tab_webview(
     }
 
     let wv = builder.build_as_child(window).map_err(|e| e.to_string())?;
+    // macOS: wrap the tab webview in a content-area container so WKInspector's
+    // dock cannot resize it over Pinea's sidebar (see `wrap_in_page_container`).
+    #[cfg(target_os = "macos")]
+    let wv = wrap_in_page_container(wv);
     #[cfg(target_os = "windows")]
     {
         navigate_with_hints_override(&wv, parsed.as_str())?;
@@ -922,8 +926,109 @@ pub fn build_tab_webview(
     Ok(wv)
 }
 
-/// Shared non-persistent data store for the incognito session (macOS).
-///
+/// macOS: give a tab webview its own clipped container inside the content
+/// area. WKInspector docks by resizing the inspected WKWebView to its
+/// superview, so keeping the webview in a container that matches the page area
+/// means a docked inspector can never grow over Pinea's sidebar.
+#[cfg(target_os = "macos")]
+fn wrap_in_page_container(wv: WebView) -> WebView {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use wry::WebViewExtMacOS;
+    // SAFETY: runs on the tao main thread while the webview is live; the
+    // hand-written NsRect matches NSRect on 64-bit macOS.
+    unsafe {
+        let obj = &*wv.webview() as *const _ as *mut objc2::runtime::AnyObject;
+        if obj.is_null() {
+            return wv;
+        }
+        let superview: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, superview];
+        if superview.is_null() {
+            return wv;
+        }
+        let frame: NSRect = objc2::msg_send![obj, frame];
+        let cls = objc2::class!(NSView);
+        let raw: *mut objc2::runtime::AnyObject = objc2::msg_send![cls, alloc];
+        if raw.is_null() {
+            return wv;
+        }
+        let raw: *mut objc2::runtime::AnyObject = objc2::msg_send![raw, initWithFrame: frame];
+        if raw.is_null() {
+            return wv;
+        }
+        // Balance our +1; `addSubview:` keeps the container alive.
+        let _container = objc2::rc::Retained::from_raw(raw);
+        let _: () = objc2::msg_send![raw, setWantsLayer: true];
+        let layer: *mut objc2::runtime::AnyObject = objc2::msg_send![raw, layer];
+        if !layer.is_null() {
+            let _: () = objc2::msg_send![layer, setMasksToBounds: true];
+        }
+        let _: () = objc2::msg_send![superview, addSubview: raw];
+        let _: () = objc2::msg_send![obj, removeFromSuperview];
+        let _: () = objc2::msg_send![raw, addSubview: obj];
+        let inner = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(frame.size.width, frame.size.height),
+        );
+        let _: () = objc2::msg_send![obj, setFrame: inner];
+    }
+    wv
+}
+
+/// Position a tab webview in content-area coordinates. On macOS that means
+/// moving its container (top-left origin converted to AppKit's bottom-left)
+/// and keeping the webview filling it; elsewhere this is wry's `set_bounds`.
+pub(crate) fn set_page_bounds_in(
+    ms: &mut super::MainState,
+    label: &str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) {
+    let Some(wv) = ms.webviews.get(label) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        use wry::WebViewExtMacOS;
+        // SAFETY: called on the tao main thread with a live webview.
+        unsafe {
+            let obj = &*wv.webview() as *const _ as *mut objc2::runtime::AnyObject;
+            if obj.is_null() {
+                return;
+            }
+            let container: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, superview];
+            if container.is_null() {
+                return;
+            }
+            let sv: *mut objc2::runtime::AnyObject = objc2::msg_send![container, superview];
+            let sv_h: f64 = if sv.is_null() {
+                y + h
+            } else {
+                let bounds: NSRect = objc2::msg_send![sv, bounds];
+                bounds.size.height
+            };
+            let frame = NSRect::new(
+                NSPoint::new(x, sv_h - y - h),
+                NSSize::new(w, h),
+            );
+            let _: () = objc2::msg_send![container, setFrame: frame];
+            let inner = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
+            let _: () = objc2::msg_send![obj, setFrame: inner];
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let rect = Rect {
+            position: LogicalPosition::new(x, y).into(),
+            size: LogicalSize::new(w, h).into(),
+        };
+        let _ = wv.set_bounds(rect);
+    }
+}
+
+/// Shared non-persistent data store for the incognito session (macOS).///
 /// wry's `incognito` flag is ignored when a custom `WKWebViewConfiguration`
 /// is supplied (it uses the configuration's own data store), and Pinea always
 /// supplies one for `_mediaCaptureEnabled` — so the store is set here by
