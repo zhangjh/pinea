@@ -9,3 +9,6 @@ node_modules/
 
 /dist/
 /package/
+
+# Trae 分享包等本地过程文件（不要入库）
+.trae-*/
