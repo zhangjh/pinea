@@ -12,3 +12,5 @@ node_modules/
 
 # Trae 分享包等本地过程文件（不要入库）
 .trae-*/
+
+test-results/
