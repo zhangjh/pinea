@@ -224,6 +224,7 @@ pub fn set_frozen(wv: &WebView, frozen: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
+    use wry::WebViewExtWindows;
 
     let Ok(core) = wv.webview().cast::<ICoreWebView2_3>() else {
         eprintln!("pinea: WebView2 runtime lacks ICoreWebView2_3; warm freeze disabled");
@@ -234,12 +235,12 @@ pub fn set_frozen(wv: &WebView, frozen: bool) {
             let handler = TrySuspendCompletedHandler::create(Box::new(|hr, suspended| {
                 if let Err(e) = hr {
                     eprintln!("pinea: TrySuspendAsync failed: {e}");
-                } else if !suspended.as_bool() {
+                } else if !suspended {
                     eprintln!("pinea: TrySuspendAsync declined (webview still visible)");
                 }
                 Ok(())
             }));
-            if let Err(e) = core.TrySuspendAsync(&handler) {
+            if let Err(e) = core.TrySuspend(&handler) {
                 eprintln!("pinea: TrySuspendAsync rejected: {e}");
             }
         } else if let Err(e) = core.Resume() {
