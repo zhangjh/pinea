@@ -152,6 +152,7 @@ jobs:
         env:
           SIGN_P12: ${{ secrets.PINEA_MACOS_SIGN_P12 }}
           SIGN_PASSWORD: ${{ secrets.PINEA_MACOS_SIGN_PASSWORD }}
+          SIGN_ID: Pinea Local Signing
         run: |
           set -euo pipefail
           if [ -z "${SIGN_P12}" ]; then
@@ -173,15 +174,16 @@ jobs:
             -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}" >/dev/null
           # 自签名证书必须显式信任，否则 security find-identity -v 不会把它算作
           # 可用身份，打包脚本会退回 ad-hoc。优先写用户信任域，失败再写系统域。
-          openssl pkcs12 -in "${RUNNER_TEMP}/pinea-signing.p12" -nokeys -clcerts \
-            -passin pass:"${SIGN_PASSWORD}" -out "${RUNNER_TEMP}/pinea-signing.crt"
+          # 证书直接从钥匙串导出（p12 里证书用 RC2 加密，runner 的 openssl 读不了）。
+          security find-certificate -c "${SIGN_ID}" -p "${KEYCHAIN}" \
+            > "${RUNNER_TEMP}/pinea-signing.crt"
           security add-trusted-cert -r trustRoot -p codeSign \
             -k "$HOME/Library/Keychains/login.keychain-db" "${RUNNER_TEMP}/pinea-signing.crt" \
             || sudo security add-trusted-cert -d -r trustRoot \
               -k /Library/Keychains/System.keychain "${RUNNER_TEMP}/pinea-signing.crt"
           security list-keychains -d user -s "${KEYCHAIN}" $(security list-keychains -d user | tr -d '"')
           security find-identity -v -p codesigning
-          echo "PINEA_CODESIGN_ID=Pinea Local Signing" >> "${GITHUB_ENV}"
+          echo "PINEA_CODESIGN_ID=${SIGN_ID}" >> "${GITHUB_ENV}"
 
       - name: 打包 macOS dmg
         if: matrix.platform == 'macos-latest'
