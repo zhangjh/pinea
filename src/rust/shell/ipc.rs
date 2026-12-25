@@ -157,6 +157,12 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         "navigate" => json(browser::navigate(shell, arg(a, "input")?)?),
         "new_tab" => json(browser::new_tab(shell)?),
         "activate_tab" => json(browser::activate_tab(shell, arg(a, "id")?)?),
+        // Hover preload: build a cold tab's webview hidden so opening it only
+        // has to reveal an already-loading page (bounded by loaded_cap).
+        "preload_tab" => {
+            let id: String = arg(a, "id")?;
+            json(browser::preload_tab(shell, &id)?)
+        }
         "close_tab" => json(browser::close_tab(shell, arg(a, "id")?)?),
         "delete_node" => json(browser::delete_node(shell, arg(a, "id")?)?),
         "cold_tab" => json(browser::cold_tab(shell, arg(a, "id")?)?),

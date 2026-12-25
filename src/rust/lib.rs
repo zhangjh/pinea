@@ -1,4 +1,5 @@
 mod browser;
+mod cache;
 mod chrome_import;
 mod ctxmenu;
 mod db;

@@ -1,6 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const h = require('./helpers');
-const { boot, lastCall, settle } = h;
+const { boot, lastCall, settle, callsOf } = h;
 
 test.describe('侧栏操作', () => {
   test('工作区菜单：切换、新建', async ({ page }) => {
@@ -164,6 +164,51 @@ test.describe('侧栏操作', () => {
     await page.locator('.tab-row[data-id="n5"]').dispatchEvent('mouseover');
     await expect(card.locator('.hc-title')).toHaveText('维基百科');
     await expect(card.locator('[data-hc-open]')).toHaveText('恢复页面');
+  });
+
+  test('点击别处收起悬停卡片，不遮挡其他标签', async ({ page }) => {
+    await boot(page);
+    await page.locator('.tab-row[data-id="n3"] .tab-title').hover();
+    await expect(page.locator('.hover-card')).toBeVisible();
+
+    // 卡片盖住了相邻行：这次点击必须落到真正想点的标签上，而不是被卡片吃掉。
+    await page.locator('.tab-row[data-id="n1"] .tab-title').click();
+    await expect(page.locator('.hover-card')).toHaveCount(0);
+    expect(await lastCall(page, 'activate_tab')).toEqual({ id: 'n1' });
+  });
+
+  test('点卡片空白处收起卡片，不会误触发恢复', async ({ page }) => {
+    await boot(page);
+    await page.locator('.tab-row[data-id="n3"] .tab-title').hover();
+    const card = page.locator('.hover-card');
+    await expect(card).toBeVisible();
+    await card.locator('.hc-meta').click();
+    await expect(page.locator('.hover-card')).toHaveCount(0);
+    expect(await callsOf(page, 'activate_tab')).toHaveLength(0);
+  });
+
+  test('鼠标移到顶栏等非标签区域后卡片收起', async ({ page }) => {
+    await boot(page);
+    await page.locator('.tab-row[data-id="n3"] .tab-title').hover();
+    await expect(page.locator('.hover-card')).toBeVisible();
+    await page.locator('#topbar').hover();
+    await expect(page.locator('.hover-card')).toHaveCount(0);
+  });
+
+  test('侧栏滚动与窗口失焦时收起悬停卡片', async ({ page }) => {
+    await boot(page);
+    await page.locator('.tab-row[data-id="n3"] .tab-title').hover();
+    await expect(page.locator('.hover-card')).toBeVisible();
+    // 滚动后卡片锚点已经不准，直接收起。
+    await page.evaluate(() => document.querySelector('#sidebar').dispatchEvent(new Event('scroll')));
+    await expect(page.locator('.hover-card')).toHaveCount(0);
+
+    // 鼠标先移开再回到行上（原地不动不会再触发 mouseover）
+    await page.locator('#topbar').hover();
+    await page.locator('.tab-row[data-id="n3"] .tab-title').hover();
+    await expect(page.locator('.hover-card')).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await expect(page.locator('.hover-card')).toHaveCount(0);
   });
 
   test('新建分组后进入原地重命名', async ({ page }) => {

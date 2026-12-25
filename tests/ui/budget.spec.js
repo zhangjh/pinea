@@ -118,6 +118,62 @@ test.describe('资源与预算页', () => {
     expect(patches).toEqual([{ warmMin: 5 }, { coldMin: 30 }, { cacheQuotaMb: 2048 }]);
   });
 
+  test('缓存配额展示实测占用与上次清理时间', async ({ page }) => {
+    await openBudget(page);
+    const line = page.locator('#b-policy-card .b-breakdown');
+    await expect(line).toContainText('实测占用 412 MB');
+    await expect(line).toContainText('配额 1 GB');
+    await expect(line).toContainText('上次清理');
+    await expect(page.locator('#b-policy-card .b-note')).toHaveCount(0);
+  });
+
+  test('超出配额时标注超限并说明站点数据保留', async ({ page }) => {
+    const s = makeSnapshot();
+    s.budget.cache_mb = 2100;
+    await openBudget(page, s);
+    const line = page.locator('#b-policy-card .b-breakdown');
+    await expect(line).toContainText('实测占用 2100 MB');
+    await expect(line).toContainText('已超限');
+    await expect(page.locator('#b-policy-card .b-note')).toContainText('cookie、localStorage 等站点数据保留');
+  });
+
+  test('未具备清理能力的平台只统计占用', async ({ page }) => {
+    const s = makeSnapshot();
+    s.budget.cache_supported = false;
+    s.budget.cache_checked_at = 0;
+    await openBudget(page, s);
+    await expect(page.locator('#b-policy-card .b-breakdown')).toHaveText('正在统计站点缓存占用…');
+
+    const s2 = makeSnapshot();
+    s2.budget.cache_supported = false;
+    s2.platform = 'linux';
+    await openBudget(page, s2);
+    await expect(page.locator('#b-policy-card .b-breakdown')).toContainText('此平台不支持主动清理');
+  });
+
+  test('budget 事件刷新实测缓存占用，不影响策略下拉框', async ({ page }) => {
+    await openBudget(page);
+    const next = makeSnapshot().budget;
+    next.cache_mb = 980;
+    next.cache_cleared_at = h.NOW - 30_000;
+    await h.emit(page, 'budget', next);
+    await expect(page.locator('#b-cache-usage')).toContainText('实测占用 980 MB');
+    await expect(page.locator('#set-cache')).toHaveValue('1024');
+  });
+
+  test('macOS 跳过温存档：无温存设置项并说明原因', async ({ page }) => {
+    const s = makeSnapshot();
+    s.platform = 'macos';
+    s.budget.reclaim_lag = true;
+    s.budget.warm_supported = false;
+    await openBudget(page, s);
+
+    await expect(page.locator('#set-warm')).toHaveCount(0);
+    await expect(page.locator('#b-policy-card .b-skip')).toHaveText('已跳过');
+    await expect(page.locator('#b-count-card .b-breakdown')).toContainText('系统 WebKit 无温存冻结');
+    await expect(page.locator('#b-count-card .b-breakdown')).toContainText('直接冷存');
+  });
+
   test('白名单站点添加与移除', async ({ page }) => {
     await openBudget(page);
     await expect(page.locator('.wl-chip')).toHaveCount(1);

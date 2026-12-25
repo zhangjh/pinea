@@ -135,8 +135,13 @@ function makeSnapshot(over = {}) {
       cap: 7,
       warm_min: 3,
       cold_min: 15,
+      warm_supported: true,
       restore_grace_min: 10,
       cache_quota_mb: 1024,
+      cache_mb: 412,
+      cache_supported: true,
+      cache_cleared_at: NOW - 600_000,
+      cache_checked_at: NOW - 30_000,
       reclaim_lag: false,
       loaded_tabs: [
         { id: 'n1', title: 'Example Domain', domain: 'example.com', state: 'live', idle_secs: 0, root: true, root_reason: '当前标签', is_active: true, incognito: false },

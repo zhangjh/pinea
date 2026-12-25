@@ -198,10 +198,21 @@ pub struct BudgetView {
     pub cap: u32,
     pub warm_min: u32,
     pub cold_min: u32,
+    /// Whether this build can actually freeze a warm tab (WebView2 only).
+    pub warm_supported: bool,
     /// Grace window (minutes) after a cold/archived tab is restored, during
     /// which the GC will not reap it again.
     pub restore_grace_min: u32,
     pub cache_quota_mb: u32,
+    /// Measured WebView data-directory usage (MB). Includes cookies,
+    /// localStorage and IndexedDB, not just the HTTP cache.
+    pub cache_mb: f64,
+    /// Whether the build can clear the HTTP cache itself (Windows/macOS).
+    pub cache_supported: bool,
+    /// Last HTTP-cache clear triggered by the quota (0 = never).
+    pub cache_cleared_at: i64,
+    /// Last time the data directory was measured (0 = not yet).
+    pub cache_checked_at: i64,
     pub reclaim_lag: bool,
     pub loaded_tabs: Vec<LoadedTabView>,
     pub group_mem: Vec<GroupMemView>,

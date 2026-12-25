@@ -6,6 +6,12 @@ use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use crate::shell::Shell;
 
+/// The warm tier only pays off where the engine can actually freeze a hidden
+/// page: Windows WebView2 (`TrySuspendAsync`). macOS/Linux WebKit cannot freeze
+/// a live web view, so those builds skip warm and go straight from live to cold
+/// at the cold threshold (design.md 4.1/4.3).
+pub const WARM_FREEZE_SUPPORTED: bool = cfg!(target_os = "windows");
+
 const ENGINE_NAMES: [&str; 5] = [
     "WebContent",
     "Networking",
@@ -502,8 +508,13 @@ pub fn build_budget(core: &Core) -> BudgetView {
         cap: settings.loaded_cap,
         warm_min: settings.warm_min,
         cold_min: settings.cold_min,
+        warm_supported: WARM_FREEZE_SUPPORTED,
         restore_grace_min: (RESTORE_GRACE_MS / 60_000) as u32,
         cache_quota_mb: settings.cache_quota_mb,
+        cache_mb: core.cache_mb,
+        cache_supported: crate::cache::SUPPORTED,
+        cache_cleared_at: core.cache_cleared_at,
+        cache_checked_at: core.cache_checked_at,
         reclaim_lag: cfg!(target_os = "macos"),
         loaded_tabs,
         group_mem,
@@ -553,6 +564,10 @@ fn gc_tick(shell: &Shell) {
     // 1) refresh memory stats
     let mem = memory_stats();
 
+    // 1.5) cache quota: measure the WebView data dir (throttled to once a
+    // minute) and clear the HTTP cache once it passes `cache_quota_mb`.
+    crate::cache::tick(shell);
+
     // 2) probe hidden tabs for media / dirty input / scroll position
     let probes: Vec<(String, String, i64)> = {
         let st = shell.state();
@@ -569,6 +584,10 @@ fn gc_tick(shell: &Shell) {
             .filter(|(_, rt)| {
                 rt.label.is_some()
                     && rt.hidden_since.map(|t| now - t >= 12_000).unwrap_or(false)
+                    // Evaluating script on a suspended WebView2 would resume it
+                    // and undo the freeze; a frozen page cannot start playback
+                    // anyway, so skip probing warm tabs there.
+                    && !(WARM_FREEZE_SUPPORTED && rt.state == "warm")
             })
             .map(|(id, rt)| {
                 (
@@ -599,6 +618,7 @@ fn gc_tick(shell: &Shell) {
 
     // 3) decide transitions
     let mut to_cold: Vec<String> = Vec::new();
+    let mut to_freeze: Vec<String> = Vec::new();
     let mut changed = false;
     {
         let st = shell.state();
@@ -643,7 +663,9 @@ fn gc_tick(shell: &Shell) {
                 (rt.state.clone(), idle, eff, root)
             };
             let mut warmed_now = false;
-            if state_now == "live" && idle >= warm_ms {
+            // GC Roots never enter the warm tier: freezing a call or a tab that
+            // is playing audio would stop it mid-flight.
+            if WARM_FREEZE_SUPPORTED && state_now == "live" && idle >= warm_ms && !root {
                 if let Some(rt) = core.tabs.get_mut(id) {
                     rt.state = "warm".into();
                 }
@@ -653,10 +675,20 @@ fn gc_tick(shell: &Shell) {
                         rusqlite::params![id],
                     );
                 }
+                if let Some(lbl) = core.tabs.get(id).and_then(|rt| rt.label.clone()) {
+                    to_freeze.push(lbl);
+                }
                 warmed_now = true;
                 changed = true;
             }
-            if (state_now == "warm" || warmed_now) && eff >= cold_ms && !root {
+            // Without a freeze API the warm stage has no benefit, so live tabs
+            // fall straight to cold at the cold threshold.
+            let cold_ready = if WARM_FREEZE_SUPPORTED {
+                state_now == "warm" || warmed_now
+            } else {
+                state_now == "live" || state_now == "warm" || warmed_now
+            };
+            if cold_ready && eff >= cold_ms && !root {
                 to_cold.push(id.clone());
             }
         }
@@ -749,6 +781,11 @@ fn gc_tick(shell: &Shell) {
         }
     } else if changed {
         emit_state(shell);
+    }
+    // Suspend freshly warmed tabs (Windows only; no-op elsewhere). A tab that
+    // also went cold already lost its webview, so its label simply misses.
+    for label in &to_freeze {
+        shell.set_frozen(label, true);
     }
 
     // 4) push budget snapshot
@@ -887,6 +924,7 @@ mod tests {
         assert_eq!(b.cold, 1);
         assert_eq!(b.archived, 1);
         assert_eq!(b.cap, 7);
+        assert_eq!(b.warm_supported, cfg!(target_os = "windows"));
         assert_eq!(b.memory_budget_mb, 3072.0);
         assert_eq!(b.loaded_tabs.len(), 2);
         assert_eq!(b.loaded_tabs[0].id, "t1");

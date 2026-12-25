@@ -767,6 +767,16 @@ function branchArt() {
   </svg>`;
 }
 
+/* 冷存标签点击恢复时的骨架屏。Rust 侧在首个文档就绪前不显示页面 webview
+   （见 browser::reveal_tab），这段时间内容区用骨架屏占位，避免先闪白屏。
+   loading 为 true 恰好等于「点了但页面还没画出来」。 */
+function renderStageSkeleton() {
+  const el = $('#stage-skeleton');
+  if (!el) return;
+  const a = activeNode();
+  el.hidden = !(a && a.loading);
+}
+
 function renderStartPage() {
   const sp = $('#startpage');
   const s = S.snap;
@@ -893,6 +903,9 @@ async function runCmd(cmd, args) {
 
 async function activateTab(id, archived = false) {
   const n = findNode(id);
+  // 这一轮预加载已经完成使命（页面已打开）。清掉去重记录，等它以后被 GC
+  // 重新冷存后，再悬停还能预加载一次。
+  preloadedTabs.delete(id);
   const coldOpen = archived || (n && n.state === 'archived');
   if (S.overlay) {
     await closeOverlayThen(() => (coldOpen ? invoke('open_archived', { id }) : invoke('activate_tab', { id })));
@@ -1638,6 +1651,10 @@ function renderBudget(full) {
   if (cnt) cnt.innerHTML = countCardHtml(b);
   const loaded = $('#b-loaded-card');
   if (loaded) loaded.innerHTML = loadedCardHtml(b);
+  // 实测缓存占用每分钟由 GC 刷新一次，跟着 budget 事件更新，但不动下拉框
+  // （重绘整个策略卡片会在用户操作 select 时把它关掉）。
+  const cacheUsage = $('#b-cache-usage');
+  if (cacheUsage) cacheUsage.innerHTML = cacheUsageHtml(b);
 }
 
 function memCardHtml(b) {
@@ -1680,6 +1697,9 @@ function groupMemCardHtml(b) {
 function countCardHtml(b) {
   const liveW = b.cap ? Math.min(100, (b.live / b.cap) * 100) : 0;
   const warmW = b.cap ? Math.min(100 - liveW, (b.warm / b.cap) * 100) : 0;
+  const tier = b.warm_supported
+    ? `隐藏 <b>${b.warm_min} 分钟</b>温存，<b>${b.cold_min} 分钟</b>冷存；`
+    : `系统 WebKit 无温存冻结，隐藏 <b>${b.cold_min} 分钟</b>后直接冷存；`;
   return `<div class="b-card-title">标签状态 <span class="extra">已加载 ${b.loaded} / ${b.cap}</span></div>
     <div class="b-stats">
       <div class="b-stat live"><div class="n">${b.live}</div><div class="l">活跃</div></div>
@@ -1688,7 +1708,7 @@ function countCardHtml(b) {
       <div class="b-stat"><div class="n">${b.archived}</div><div class="l">归档</div></div>
     </div>
     <div class="b-seg"><i class="s-live" style="width:${liveW}%"></i><i class="s-warm" style="width:${warmW}%"></i><i class="s-free" style="flex:1"></i></div>
-    <div class="b-breakdown">隐藏 <b>${b.warm_min} 分钟</b>温存，<b>${b.cold_min} 分钟</b>冷存；固定标签、播放中、会议占用、未提交输入等 GC Roots 不自动回收，刚恢复的标签 ${b.restore_grace_min || 10} 分钟内也不会被回收。</div>`;
+    <div class="b-breakdown">${tier}固定标签、播放中、会议占用、未提交输入等 GC Roots 不自动回收，刚恢复的标签 ${b.restore_grace_min || 10} 分钟内也不会被回收。</div>`;
 }
 
 function loadedCardHtml(b) {
@@ -1744,18 +1764,38 @@ function policyCardHtml() {
         <button data-action="cap-inc" title="增加">+</button>
       </div>
     </div>
-    <div class="b-set-row">
-      <div><div class="sl">进入温存</div><div class="sd">隐藏后暂停计时器与动画</div></div>
+    ${b.warm_supported ? `<div class="b-set-row">
+      <div><div class="sl">进入温存</div><div class="sd">隐藏后挂起渲染进程，暂停计时器与动画</div></div>
       <select class="sel" id="set-warm">${sel(warmOpts, b.warm_min, (v) => `${v} 分钟`)}</select>
-    </div>
+    </div>` : `<div class="b-set-row">
+      <div><div class="sl">温存冻结</div><div class="sd">系统 WebKit 无冻结 API，此平台隐藏后直接冷存</div></div>
+      <span class="b-skip">已跳过</span>
+    </div>`}
     <div class="b-set-row">
       <div><div class="sl">进入冷存</div><div class="sd">销毁 WebView，仅保留描述符</div></div>
       <select class="sel" id="set-cold">${sel(coldOpts, b.cold_min, (v) => `${v} 分钟`)}</select>
     </div>
     <div class="b-set-row">
-      <div><div class="sl">缓存配额</div><div class="sd">站点缓存软上限（后续按站策略联动）</div></div>
+      <div><div class="sl">缓存配额</div><div class="sd">站点缓存软上限，超出后自动清理 HTTP 缓存</div></div>
       <select class="sel" id="set-cache">${sel(cacheOpts, b.cache_quota_mb, (v) => fmtSize(v))}</select>
-    </div>`;
+    </div>
+    <div id="b-cache-usage">${cacheUsageHtml(b)}</div>`;
+}
+
+/** 缓存配额实测行：目录级占用（含 cookie/localStorage 等站点数据）与上次清理时间。 */
+function cacheUsageHtml(b) {
+  if (!b.cache_checked_at) return `<div class="b-breakdown">正在统计站点缓存占用…</div>`;
+  const over = b.cache_quota_mb > 0 && b.cache_mb >= b.cache_quota_mb;
+  const cleared = b.cache_supported
+    ? b.cache_cleared_at
+      ? `上次清理 ${fmtRel(b.cache_cleared_at)}`
+      : '尚未触发清理'
+    : '此平台不支持主动清理，仅统计占用';
+  const note =
+    over && b.cache_supported
+      ? `<div class="b-note">${ICONS.info}<span>清理只删 HTTP 缓存，cookie、localStorage 等站点数据保留，所以占用可能仍高于配额。</span></div>`
+      : '';
+  return `<div class="b-breakdown">实测占用 <b>${Math.round(b.cache_mb)} MB</b> / 配额 ${fmtSize(b.cache_quota_mb)}${over ? ' · 已超限' : ''} · ${cleared}</div>${note}`;
 }
 
 /* --- settings sheet --- */
@@ -2812,6 +2852,28 @@ function openGroupMenu(x, y, gid) {
 
 let hoverTimer = null;
 let hoverHideTimer = null;
+let preloadTimer = null;
+let preloadRowId = null;
+const preloadedTabs = new Set();
+
+/** 悬停冷标签约 300ms 后请 Rust 在后台建好（隐藏的）页面 webview：
+    点击时只需显示一个已经在加载的页面，省掉冷恢复的等待。
+    已加载标签上限由 Rust 侧再兜底，这里先挡一遍免得白发请求。 */
+function schedulePreload(id) {
+  if (preloadRowId === id) return;
+  preloadRowId = id;
+  clearTimeout(preloadTimer);
+  preloadTimer = setTimeout(() => preloadTabById(id), 300);
+}
+
+function preloadTabById(id) {
+  const n = findNode(id);
+  if (!n || n.kind === 'folder' || n.state !== 'cold' || preloadedTabs.has(id)) return;
+  const b = S.snap && S.snap.budget;
+  if (b && b.loaded >= b.cap) return;
+  preloadedTabs.add(id);
+  invoke('preload_tab', { id }).catch(() => {});
+}
 function hideHoverCard() {
   clearTimeout(hoverHideTimer);
   const el = $('.hover-card');
@@ -2820,6 +2882,12 @@ function hideHoverCard() {
 function scheduleHoverShow(id, delay = 380) {
   clearTimeout(hoverTimer);
   hoverTimer = setTimeout(() => showHoverCard(id), delay);
+}
+/** 指针离开标签行且不在卡片上：宽限 420ms 后收起，再从鼠标当前所在行补弹
+    卡片（从行移向卡片的路上会短暂扫过空隙，宽限期内到达卡片即取消）。 */
+function scheduleHoverHide() {
+  clearTimeout(hoverHideTimer);
+  hoverHideTimer = setTimeout(hideHoverCardThenResume, 420);
 }
 /** 卡片关闭后，如果鼠标已停在另一行上，再补弹该行的卡片。 */
 function hideHoverCardThenResume() {
@@ -2940,6 +3008,7 @@ function setSnapshot(snap) {
   scheduleSidebarRender();
   updateTopbar();
   renderStartPage();
+  renderStageSkeleton();
   if (S.overlay === 'budget') renderBudget(false);
   else if (S.overlay === 'settings') syncSettingsUi();
   else if (S.overlay === 'downloads') renderDownloads();
@@ -3213,7 +3282,16 @@ document.addEventListener('mousedown', (e) => {
     renderSidebar();
   }
   if (!e.target.closest('.ctx-menu') && !e.target.closest('.hover-card')) closeCtxMenu();
+  // 悬停卡片会盖住上下相邻的标签行：除了卡片自己的「恢复」按钮，按哪里都先收起，
+  // 否则先前的点击会被卡片吃掉（鼠标从行移到卡片上时 mouseout 不会触发）。
+  if (!e.target.closest('.hover-card [data-hc-open]')) hideHoverCard();
 });
+
+// 鼠标离开外壳（移进页面 webview）时不一定有 mouseout，卡片必须主动收起；
+// 侧栏滚动后卡片位置也会失准，一并收起。
+document.addEventListener('mouseleave', hideHoverCard);
+document.addEventListener('scroll', hideHoverCard, true);
+window.addEventListener('blur', hideHoverCard);
 
 document.addEventListener('contextmenu', (e) => {
   const el = e.target.closest('[data-ctx="tab"]');
@@ -3233,9 +3311,16 @@ document.addEventListener('contextmenu', (e) => {
 
 document.addEventListener('mouseover', (e) => {
   const row = e.target.closest('.tab-row.state-cold:not(.folder), .tab-row.state-archived:not(.folder)');
-  if (!row) return;
+  if (!row) {
+    // 指针移到了非冷标签区域（顶栏、空白处，或从页面 webview 里回到侧栏）：
+    // 卡片该收了。走宽限期而不是立刻删，避免「从行移向卡片」的途中闪没。
+    if ($('.hover-card') && !e.target.closest('.hover-card')) scheduleHoverHide();
+    return;
+  }
+  // 预加载与悬停卡片各自计时：预加载更早（约 300ms），卡片仍在 380ms 后弹出。
+  schedulePreload(row.dataset.id);
   // 卡片已打开时忽略路过的行：否则鼠标移向卡片途中会不断替换卡片内容，
-  // 导致正在接近的按钮在点击前消失。等卡片关闭后再按停留行重新弹出。
+  // 导致正在接近的按钮在点击前消失。卡片收起后再按停留行重新弹出。
   if ($('.hover-card')) return;
   scheduleHoverShow(row.dataset.id);
 });
@@ -3247,6 +3332,8 @@ document.addEventListener('mouseout', (e) => {
   const related = e.relatedTarget;
   if (related && (row.contains(related) || (related.closest && related.closest('.hover-card')))) return;
   clearTimeout(hoverTimer);
+  clearTimeout(preloadTimer);
+  preloadRowId = null;
   // 给鼠标留出从行移到卡片的时间，否则卡片里的按钮永远点不到。
   clearTimeout(hoverHideTimer);
   hoverHideTimer = setTimeout(hideHoverCardThenResume, 420);

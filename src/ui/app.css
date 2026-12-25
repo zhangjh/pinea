@@ -101,6 +101,43 @@ kbd {
   overflow: hidden;
 }
 
+/* 冷存标签点击恢复时的骨架屏。页面 webview 在首个文档就绪前保持隐藏
+   （见 browser::reveal_tab），这里顶住内容区，避免恢复时先闪一块白屏。 */
+.stage-skeleton {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 44px 56px;
+  background: var(--paper);
+}
+.stage-skeleton[hidden] { display: none; }
+.sk-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.sk-fav {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  flex: none;
+  background: var(--line);
+}
+.sk-line {
+  height: 13px;
+  border-radius: 7px;
+  max-width: 640px;
+  background: var(--line);
+  animation: skPulse 1.2s ease-in-out infinite;
+}
+.sk-line.w40 { width: 40%; }
+.sk-line.w70 { width: 70%; }
+.sk-line.w62 { width: 62%; }
+.sk-line.w48 { width: 48%; }
+@keyframes skPulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
 /* ------------------------------------------------------------------ */
 /* Sidebar                                                             */
 /* ------------------------------------------------------------------ */
@@ -1256,6 +1293,7 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .b-set-row .sl { font-size: 12.5px; color: var(--ink); font-weight: 560; }
 .b-set-row .sd { font-size: 11px; color: var(--muted); margin-top: 1px; }
 .b-set-row .b-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.b-skip { flex: none; padding: 1px 8px; border-radius: 99px; background: var(--line); color: var(--muted); font-size: 11px; font-weight: 600; }
 .b-set-row.stack { flex-direction: column; align-items: stretch; gap: 10px; }
 .seg-pick {
   display: grid;

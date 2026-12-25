@@ -122,6 +122,11 @@ pub struct Runtime {
     pub url_seq: Vec<String>,
     pub url_idx: usize,
     pub loading: bool,
+    /// Whether the page webview has been turned visible at least once. New
+    /// webviews start hidden (the shell shows a skeleton) until the first
+    /// document is ready; reactivating a tab that was already shown must not
+    /// flash the skeleton again.
+    pub revealed: bool,
     pub media: bool,
     /// Page holds an active camera/microphone capture (video calls): a GC root
     /// while true, so a meeting never loses its device stream to a reload.
@@ -173,6 +178,7 @@ impl Runtime {
             url_seq: seq,
             url_idx: idx,
             loading: false,
+            revealed: false,
             media: false,
             capture: false,
             dirty: false,
@@ -206,6 +212,7 @@ impl Runtime {
             url_seq: vec![url.to_string()],
             url_idx: 0,
             loading: false,
+            revealed: false,
             media: false,
             capture: false,
             dirty: false,
@@ -282,6 +289,12 @@ pub struct Core {
     pub perm_grants: HashMap<String, std::collections::HashSet<String>>,
     /// Last time the history table was pruned, throttles the GC sweep.
     pub last_history_prune: i64,
+    /// Measured WebView data-directory usage in MB (cache-quota sweep).
+    pub cache_mb: f64,
+    /// Last time the data directory was measured (ms, 0 = never).
+    pub cache_checked_at: i64,
+    /// Last time the HTTP cache was cleared for exceeding the quota.
+    pub cache_cleared_at: i64,
     /// The single incognito session, if one is open.
     pub incognito: Option<IncognitoSession>,
     /// Last normal workspace, so closing incognito returns where the user was.
@@ -343,6 +356,9 @@ impl Core {
             pending_perms: HashMap::new(),
             perm_grants: HashMap::new(),
             last_history_prune: 0,
+            cache_mb: 0.0,
+            cache_checked_at: 0,
+            cache_cleared_at: 0,
             incognito: None,
             prev_workspace: None,
             closed_incognito_tabs: VecDeque::new(),
@@ -828,6 +844,7 @@ fn create_webview(
     url: &str,
     label: &str,
     zoom: f64,
+    visible: bool,
 ) -> Result<(), String> {
     let (sidebar_w, ui_zoom, page_scale, incognito, script_opened, overlay) = {
         let st = shell.state();
@@ -870,8 +887,10 @@ fn create_webview(
         } = ms;
         let window = window.as_ref().ok_or_else(|| "主窗口不存在".to_string())?;
         let wv = webview::build_tab_webview(&a, window, spec, web_context)?;
-        if overlay {
-            // Keep background-created tabs hidden while the overlay is open.
+        if overlay || !visible {
+            // Keep background-created (preload) and not-yet-painted tabs
+            // hidden: the shell's skeleton stays visible instead of a blank
+            // white page until the first document is ready.
             let _ = wv.set_visible(false);
         }
         webviews.insert(build_label, wv);
@@ -1152,6 +1171,9 @@ pub(crate) fn on_load_finished(shell: &Shell, id: &str) {
         let eff = effective_page_zoom(zoom, page_scale);
         shell.zoom_twice(&label, zoom_nudge(eff), eff);
     }
+    // First document is ready: reveal the (hidden) page webview if this tab is
+    // still the active one, replacing the shell's skeleton.
+    reveal_tab(shell, id);
     emit_state(shell);
 }
 
@@ -1661,7 +1683,7 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
     };
 
     if need_create {
-        if let Err(e) = create_webview(shell, id, &url, &label, zoom) {
+        if let Err(e) = create_webview(shell, id, &url, &label, zoom, false) {
             // roll back runtime label state
             let st = shell.state();
             let mut core = st.0.lock().unwrap();
@@ -1672,19 +1694,33 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
         }
     }
 
-    let (others, overlay, sidebar_w, ui_zoom, page_scale) = {
+    let (others, overlay, sidebar_w, ui_zoom, page_scale, loading) = {
         let st = shell.state();
         let mut core = st.0.lock().unwrap();
+        let mut loading = false;
         if let Some(rt) = core.tabs.get_mut(id) {
+            let was_live = rt.state == "live";
             rt.label = Some(label.clone());
             rt.state = "live".into();
             rt.hidden_since = None;
             if need_create {
                 rt.loading = true;
-                rt.restored_at = now;
+                rt.revealed = false;
                 // Capture state is probed from the new document; the previous
                 // one's device stream died with the old webview.
                 rt.capture = false;
+            }
+            if !was_live {
+                // Cold/archived restore (and a hover-preloaded tab) gets the
+                // same GC grace window, so it is not reaped right after the
+                // user finally opened it.
+                rt.restored_at = now;
+            }
+            // Show right away unless we are waiting for the first document of
+            // a fresh webview; the shell skeleton covers that window.
+            loading = !rt.revealed && rt.loading;
+            if !loading {
+                rt.revealed = true;
             }
         }
         core.label_map.insert(label.clone(), id.to_string());
@@ -1724,12 +1760,14 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
             core.sidebar_w,
             core.ui_zoom,
             page_scale_of(&core),
+            loading,
         )
     };
 
     let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
     let eff = effective_page_zoom(zoom, page_scale);
     let show_label = label.clone();
+    let thaw_label = label.clone();
     let dev_shell = shell.clone();
     shell.run_on_main(move |ms| {
         for l in &others {
@@ -1745,13 +1783,159 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
             crate::shell::webview::set_page_bounds_in(ms, &show_label, bx, by, bw, bh);
             if let Some(wv) = ms.webviews.get(&show_label) {
                 let _ = wv.zoom(eff);
-                let _ = wv.set_visible(true);
-                let _ = wv.focus();
+                // A page that has not painted yet stays hidden so the shell's
+                // skeleton shows instead of a white rectangle; `reveal_tab`
+                // turns it visible from the load-finished hook.
+                if !loading {
+                    let _ = wv.set_visible(true);
+                    let _ = wv.focus();
+                }
             }
         }
     });
+    // Thaw a warm (suspended) tab before it receives input.
+    shell.set_frozen(&thaw_label, false);
+    if loading {
+        spawn_reveal_fallback(shell, id);
+    }
     emit_state(shell);
     Ok(())
+}
+
+/// Safety net for the skeleton: engines do not always deliver a finished-load
+/// event (aborted navigations, network failures, engines eating the callback).
+/// A permanently hidden page would look like a broken tab, so reveal whatever
+/// has painted after `REVEAL_FALLBACK_MS`.
+const REVEAL_FALLBACK_MS: u64 = 2000;
+
+fn spawn_reveal_fallback(shell: &Shell, id: &str) {
+    let shell = shell.clone();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(REVEAL_FALLBACK_MS));
+        reveal_tab(&shell, &id);
+    });
+}
+
+/// Show an active tab's page webview once its first document is ready.
+///
+/// Cold restores and hover-preloaded tabs are created hidden (the shell draws
+/// a skeleton meanwhile). Idempotent: called from `on_load_finished` and from
+/// the fallback timer. Nothing happens when the tab is no longer active or a
+/// sheet is open (the sheet already hides page webviews).
+fn reveal_tab(shell: &Shell, id: &str) {
+    let (label, zoom, page_scale, sidebar_w, ui_zoom, show) = {
+        let st = shell.state();
+        let mut core = st.0.lock().unwrap();
+        let show = core.active_id().as_deref() == Some(id) && !core.overlay;
+        if show {
+            if let Some(rt) = core.tabs.get_mut(id) {
+                rt.revealed = true;
+            }
+        }
+        let label = core.tabs.get(id).and_then(|r| r.label.clone());
+        (
+            label,
+            core.tab_zoom(id),
+            page_scale_of(&core),
+            core.sidebar_w,
+            core.ui_zoom,
+            show,
+        )
+    };
+    let Some(label) = label else { return };
+    if !show {
+        return;
+    }
+    let (bx, by, bw, bh) = bounds_for(shell, sidebar_w, ui_zoom);
+    let eff = effective_page_zoom(zoom, page_scale);
+    shell.run_on_main(move |ms| {
+        crate::shell::webview::set_page_bounds_in(ms, &label, bx, by, bw, bh);
+        if let Some(wv) = ms.webviews.get(&label) {
+            let _ = wv.zoom(eff);
+            let _ = wv.set_visible(true);
+            let _ = wv.focus();
+        }
+    });
+}
+
+/// Hover preload: build a cold tab's page webview in the background (hidden)
+/// so clicking the row only has to reveal an already-loading page.
+///
+/// Bounded by `loaded_cap`: a preloaded tab counts as loaded (state `warm`), so
+/// the same GC sweep that reaps warm tabs can take it back. Persisted state is
+/// untouched — the node row stays `cold` until the user actually opens the tab.
+/// Archived tabs are skipped: opening one has to move it out of the archive
+/// group first, so there is nothing useful to preload.
+pub fn preload_tab(shell: &Shell, id: &str) -> Result<bool, String> {
+    let now = now_ms();
+    let (url, zoom, label) = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        if core.tabs.get(id).is_some_and(|rt| rt.label.is_some()) {
+            return Ok(false);
+        }
+        let loaded = core.tabs.values().filter(|rt| rt.label.is_some()).count();
+        if loaded >= load_settings(&core.db).loaded_cap as usize {
+            return Ok(false);
+        }
+        let (url, zoom) = if core.is_incognito_tab(id) {
+            let rt = core.tabs.get(id).ok_or_else(|| "标签不存在".to_string())?;
+            if rt.state != "cold" {
+                return Ok(false);
+            }
+            (rt.current_url.clone(), rt.zoom)
+        } else {
+            let node = get_node(&core.db, id).ok_or_else(|| "标签不存在".to_string())?;
+            if node.kind == "folder" || node.state != "cold" {
+                return Ok(false);
+            }
+            (node.url.clone(), node.zoom)
+        };
+        let restore = core.tabs.get(id).map(|rt| rt.restore).unwrap_or(0) + 1;
+        let label = format!(
+            "qz_{}_{}",
+            id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+            restore
+        );
+        (url, zoom, label)
+    };
+    create_webview(shell, id, &url, &label, zoom, false)?;
+    {
+        let st = shell.state();
+        let mut core = st.0.lock().unwrap();
+        if core.tabs.get(id).is_some_and(|rt| rt.label.is_some()) {
+            // Lost the race against a real activation: drop the extra webview
+            // instead of leaving an unreferenced one alive.
+            let orphan = label.clone();
+            drop(core);
+            shell.run_on_main(move |ms| {
+                ms.webviews.remove(&orphan);
+            });
+            return Ok(false);
+        }
+        if !core.tabs.contains_key(id) {
+            let Some(row) = get_node(&core.db, id) else {
+                return Ok(false);
+            };
+            core.tabs.insert(id.to_string(), Runtime::from_node(&row));
+        }
+        if let Some(rt) = core.tabs.get_mut(id) {
+            rt.restore += 1;
+            rt.label = Some(label.clone());
+            // `warm` keeps the budget panel honest: a preloaded tab really does
+            // hold a renderer / process, even though its node row still reads
+            // `cold` in the sidebar.
+            rt.state = "warm".into();
+            rt.hidden_since = Some(now);
+            rt.loading = true;
+            rt.revealed = false;
+            rt.restored_at = 0;
+        }
+        core.label_map.insert(label, id.to_string());
+    }
+    spawn_reveal_fallback(shell, id);
+    Ok(true)
 }
 
 pub fn new_tab_internal(shell: &Shell) -> Result<Snapshot, String> {
@@ -2115,6 +2299,8 @@ pub fn navigate_tab_internal(shell: &Shell, id: &str, url: &str) -> Result<(), S
         core.tabs.get(id).and_then(|r| r.label.clone())
     };
     if let Some(label) = label {
+        // A suspended (warm) webview must be resumed before navigating it.
+        shell.set_frozen(&label, false);
         let url_s = parsed.to_string();
         if let Some(res) = shell
             .with_webview_sync(&label, move |wv| wv.load_url(&url_s).map_err(|e| e.to_string()))

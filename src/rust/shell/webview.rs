@@ -215,6 +215,130 @@ fn navigate_with_hints_override(wv: &WebView, target: &str) -> Result<(), String
     }
 }
 
+/// Windows: suspend a warm (hidden) tab so its renderer stops running timers
+/// and can trim its working set; resume before any interaction. macOS/Linux
+/// have no equivalent API, so the GC skips the warm tier there entirely
+/// (see `gc::WARM_FREEZE_SUPPORTED`).
+#[cfg(target_os = "windows")]
+pub fn set_frozen(wv: &WebView, frozen: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    let Ok(core) = wv.webview().cast::<ICoreWebView2_3>() else {
+        eprintln!("pinea: WebView2 runtime lacks ICoreWebView2_3; warm freeze disabled");
+        return;
+    };
+    unsafe {
+        if frozen {
+            let handler = TrySuspendCompletedHandler::create(Box::new(|hr, suspended| {
+                if let Err(e) = hr {
+                    eprintln!("pinea: TrySuspendAsync failed: {e}");
+                } else if !suspended.as_bool() {
+                    eprintln!("pinea: TrySuspendAsync declined (webview still visible)");
+                }
+                Ok(())
+            }));
+            if let Err(e) = core.TrySuspendAsync(&handler) {
+                eprintln!("pinea: TrySuspendAsync rejected: {e}");
+            }
+        } else if let Err(e) = core.Resume() {
+            eprintln!("pinea: Resume failed: {e}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_frozen(_wv: &WebView, _frozen: bool) {}
+
+/// Drop the engine's HTTP cache (disk + memory) without touching cookies,
+/// localStorage or IndexedDB. Used by the cache-quota sweep
+/// (`crate::cache`) once the WebView data directory passes `cache_quota_mb`;
+/// deleting site data instead would sign the user out.
+///
+/// Windows: CDP `Network.clearBrowserCache`. The HTTP cache belongs to the
+/// shared WebView2 profile, so clearing it from the shell's target drops the
+/// cached responses of every tab. Returns whether the call was accepted.
+/// macOS: `WKWebsiteDataStore`'s disk/memory cache types only (never
+/// `WKWebsiteDataTypeCookies` / `...LocalStorage`). The removal is async, so
+/// the return value means "dispatched on the main thread".
+/// Linux: WebKitGTK's `WebsiteDataManager` is not exposed by wry; no-op, and
+/// `cache::SUPPORTED` is false there (usage is still measured).
+pub fn clear_http_cache(shell: &Shell) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+        use windows_core::HSTRING;
+        use wry::WebViewExtWindows;
+        shell
+            .with_webview_sync("main", |wv| {
+                let handler =
+                    CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|hr, _| {
+                        if let Err(e) = hr {
+                            eprintln!("pinea: Network.clearBrowserCache failed: {e}");
+                        }
+                        Ok(())
+                    }));
+                let webview = wv.webview();
+                unsafe {
+                    webview
+                        .CallDevToolsProtocolMethod(
+                            &HSTRING::from("Network.clearBrowserCache"),
+                            &HSTRING::from("{}"),
+                            &handler,
+                        )
+                        .is_ok()
+                }
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use block2::RcBlock;
+        use objc2::rc::Retained;
+        use objc2::MainThreadMarker;
+        use objc2_foundation::{NSDate, NSSet, NSString};
+        use objc2_web_kit::{
+            WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
+        };
+        shell
+            .run_on_main_sync(|_ms| {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return false;
+                };
+                // SAFETY: the `WKWebsiteDataType*` symbols are framework
+                // constants; reading them is always valid on the main thread.
+                let types: Retained<NSSet<NSString>> = unsafe {
+                    NSSet::from_slice(&[
+                        WKWebsiteDataTypeDiskCache,
+                        WKWebsiteDataTypeMemoryCache,
+                    ])
+                };
+                let done = RcBlock::new(move || {
+                    eprintln!("pinea: WebKit HTTP cache cleared");
+                });
+                // SAFETY: main-thread only (WKWebsiteDataStore is
+                // MainThreadOnly); the default store is the one every
+                // non-incognito tab uses.
+                unsafe {
+                    let store = WKWebsiteDataStore::defaultDataStore(mtm);
+                    store.removeDataOfTypes_modifiedSince_completionHandler(
+                        &types,
+                        &NSDate::distantPast(),
+                        &done,
+                    );
+                }
+                true
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = shell;
+        false
+    }
+}
+
 /// Blocking form of the Client Hints override, used for Pinea-owned popups.
 ///
 /// `NewWindowResponse::Create` starts the popup's navigation as soon as the

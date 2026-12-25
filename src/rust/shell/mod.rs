@@ -253,6 +253,26 @@ impl Shell {
         .flatten()
     }
 
+    /// Freeze/thaw a warm tab's webview. Windows suspends the WebView2
+    /// controller (`TrySuspendAsync` / `Resume`); other platforms have no
+    /// equivalent, and the GC skips the warm tier there (see
+    /// `gc::WARM_FREEZE_SUPPORTED`), so this is a no-op.
+    pub fn set_frozen(&self, label: &str, frozen: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            let label = label.to_string();
+            self.run_on_main(move |ms| {
+                if let Some(wv) = ms.webviews.get(&label) {
+                    webview::set_frozen(wv, frozen);
+                }
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (label, frozen);
+        }
+    }
+
     pub fn set_bounds(&self, label: &str, x: f64, y: f64, w: f64, h: f64) {
         let label = label.to_string();
         let rect = wry::Rect {
