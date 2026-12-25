@@ -256,7 +256,11 @@ pub fn build_budget(core: &Core) -> BudgetView {
 
     let cold_db: usize = core
         .db
-        .query_row("SELECT COUNT(*) FROM nodes WHERE state = 'cold'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE state = 'cold' AND kind != 'folder'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     let cold = cold_db
         + core
@@ -266,7 +270,11 @@ pub fn build_budget(core: &Core) -> BudgetView {
             .count();
     let archived: usize = core
         .db
-        .query_row("SELECT COUNT(*) FROM nodes WHERE state = 'archived'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE state = 'archived' AND kind != 'folder'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
 
     let memory_budget_mb = if core.mem_budget_mb > 0.0 {

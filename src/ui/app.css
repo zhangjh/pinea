@@ -445,7 +445,7 @@ body.mac .side-head { padding-left: 82px; }
 }
 .tab-row.dragging { opacity: 0.4; }
 .tab-row.drop-child { background: var(--pine-soft); box-shadow: inset 0 0 0 1.5px rgba(47, 107, 79, 0.35); }
-.tab-row.child { margin-left: 14px; }
+.tab-row.child { margin-left: calc(var(--depth, 1) * 14px); }
 .tab-row.child::after {
   content: "";
   position: absolute;
@@ -480,6 +480,15 @@ body.mac .side-head { padding-left: 82px; }
 .tab-row.state-cold .fav-wrap { filter: grayscale(0.75); opacity: 0.7; }
 .tab-row.state-archived { color: var(--muted); opacity: 0.78; }
 .tab-row.state-archived .fav-wrap { filter: grayscale(0.9); opacity: 0.6; }
+/* 归档组里的书签目录节点：可折叠的容器，不参与加载状态。 */
+.tab-row.folder { color: var(--ink); opacity: 1; }
+.tab-row.folder .tab-title { font-weight: 500; }
+.tab-row.folder .folder-chev,
+.tab-row.folder .folder-ico { display: grid; place-items: center; color: var(--muted); flex: none; }
+.tab-row.folder .folder-chev svg,
+.tab-row.folder .folder-ico svg { width: 13px; height: 13px; }
+.tab-row.folder .tab-status { width: auto; }
+.tab-row.folder .folder-count { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .spinner {
   width: 11px;
   height: 11px;
@@ -1323,6 +1332,7 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 }
 .btn:hover { background: #fff; border-color: var(--line-strong); color: var(--ink); }
 .btn:active { transform: scale(0.97); }
+label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .btn.primary { background: var(--pine); border-color: var(--pine); color: #fff; }
 .btn.primary:hover { background: var(--pine-strong); border-color: var(--pine-strong); }
 .btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }

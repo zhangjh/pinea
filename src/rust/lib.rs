@@ -1,4 +1,5 @@
 mod browser;
+mod chrome_import;
 mod ctxmenu;
 mod db;
 #[cfg(debug_assertions)]
@@ -32,7 +33,7 @@ fn workspace_tab_ids(core: &Core) -> Vec<String> {
     let ws = core.workspace.clone();
     let mut stmt = core
         .db
-        .prepare("SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' ORDER BY created_at ASC")
+        .prepare("SELECT id FROM nodes WHERE workspace_id = ?1 AND state != 'archived' AND kind != 'folder' ORDER BY created_at ASC")
         .unwrap();
     stmt.query_map(params![ws], |r| r.get(0))
         .unwrap()

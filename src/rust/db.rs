@@ -42,6 +42,10 @@ pub struct NodeView {
     pub workspace_id: String,
     pub group_id: String,
     pub parent_id: Option<String>,
+    /// "tab" (default) or "folder". Folder nodes only exist in the archive
+    /// group today: they carry the Chrome bookmark hierarchy and never load.
+    pub kind: String,
+    pub collapsed: bool,
     pub url: String,
     pub title: String,
     pub domain: String,
@@ -270,6 +274,8 @@ pub struct NodeRow {
     pub workspace_id: String,
     pub group_id: String,
     pub parent_id: Option<String>,
+    pub kind: String,
+    pub collapsed: bool,
     pub url: String,
     pub norm_url: String,
     pub title: String,
@@ -296,6 +302,8 @@ impl NodeRow {
             workspace_id: r.get("workspace_id")?,
             group_id: r.get("group_id")?,
             parent_id: r.get("parent_id")?,
+            kind: r.get("kind")?,
+            collapsed: r.get::<_, i64>("collapsed")? != 0,
             url: r.get("url")?,
             norm_url: r.get("norm_url")?,
             title: r.get("title")?,
@@ -348,6 +356,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             workspace_id TEXT NOT NULL,
             group_id TEXT NOT NULL,
             parent_id TEXT,
+            kind TEXT NOT NULL DEFAULT 'tab',
+            collapsed INTEGER NOT NULL DEFAULT 0,
             url TEXT NOT NULL,
             norm_url TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT '',
@@ -417,6 +427,20 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     );
     let _ = conn.execute(
         "ALTER TABLE history ADD COLUMN domain TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // Chrome 导入按 (norm_url, visited_at) 去重，补一个与去重键对齐的索引。
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_history_norm ON history(norm_url, visited_at)",
+        [],
+    );
+    // Migration: 归档组内的书签目录节点（kind='folder'，可折叠）。
+    let _ = conn.execute(
+        "ALTER TABLE nodes ADD COLUMN kind TEXT NOT NULL DEFAULT 'tab'",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE nodes ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0",
         [],
     );
 

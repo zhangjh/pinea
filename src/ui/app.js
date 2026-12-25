@@ -178,6 +178,8 @@ const S = {
   wlDraft: '',
   // Default-browser integration state; null until the first status read.
   defaultBrowser: null,
+  // Chrome 书签/历史探测结果；null 表示尚未读取（见 importCardHtml）。
+  chromeImport: null,
   // 启动提示（侧栏底部卡片）是否正在显示。
   dbPrompt: false,
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
@@ -246,6 +248,7 @@ function tabRowHtml(n, depth, activeId) {
   if (n.retained) flags.push(`<span class="flag-keep" title="已收藏：关闭后归档保留">${ICONS.starFill}</span>`);
   const status = n.loading ? '<span class="spinner"></span>' : '<span class="state-dot"></span>';
   return `<div class="tab-row state-${n.state} ${n.id === activeId ? 'active' : ''} ${depth ? 'child' : ''}"
+      style="--depth:${depth || 1}"
       draggable="${n.incognito ? 'false' : 'true'}" data-action="activate" data-id="${n.id}" data-ctx="tab" data-group="${n.group_id}">
     ${favWrap(n)}
     <span class="tab-title">${esc(n.title || n.domain || n.url)}</span>
@@ -255,30 +258,62 @@ function tabRowHtml(n, depth, activeId) {
   </div>`;
 }
 
+function folderRowHtml(n, depth, count) {
+  return `<div class="tab-row folder state-archived ${depth ? 'child' : ''}"
+      style="--depth:${depth || 1}"
+      data-action="toggle-folder" data-id="${n.id}" data-ctx="folder" data-group="${n.group_id}"
+      title="${esc(n.title)} · ${count} 个书签">
+    <span class="folder-chev">${n.collapsed ? ICONS.chevR : ICONS.chevD}</span>
+    <span class="folder-ico">${ICONS.folder}</span>
+    <span class="tab-title">${esc(n.title)}</span>
+    <span class="tab-status"><span class="folder-count">${count}</span></span>
+    <button class="tab-close" data-action="delete-folder" data-id="${n.id}" title="删除目录">${ICONS.x}</button>
+  </div>`;
+}
+
 function groupHtml(g, activeId, runningIds) {
   const nodes = g.nodes;
   const idSet = new Set(nodes.map((n) => n.id));
   const children = new Map();
+  const roots = [];
   for (const n of nodes) {
-    if (n.parent_id && idSet.has(n.parent_id) && n.parent_id !== n.id) {
-      if (!children.has(n.parent_id)) children.set(n.parent_id, []);
-      children.get(n.parent_id).push(n);
+    const pid = n.parent_id && idSet.has(n.parent_id) && n.parent_id !== n.id ? n.parent_id : null;
+    if (pid) {
+      if (!children.has(pid)) children.set(pid, []);
+      children.get(pid).push(n);
+    } else {
+      roots.push(n);
     }
   }
-  const roots = nodes.filter((n) => !(n.parent_id && idSet.has(n.parent_id) && n.parent_id !== n.id));
+  // 目录行右侧显示其中的书签数（含更深层目录），环引用时直接截断。
+  const leafCount = new Map();
+  const counting = new Set();
+  const countLeaves = (n) => {
+    if (leafCount.has(n.id)) return leafCount.get(n.id);
+    if (counting.has(n.id)) return 0;
+    counting.add(n.id);
+    let total = n.kind === 'folder' ? 0 : 1;
+    for (const c of children.get(n.id) || []) total += countLeaves(c);
+    counting.delete(n.id);
+    leafCount.set(n.id, total);
+    return total;
+  };
   const rendered = new Set();
   const rows = [];
-  for (const n of roots) {
-    rows.push(tabRowHtml(n, 0, activeId));
+  const walk = (n, depth) => {
+    if (rendered.has(n.id)) return;
     rendered.add(n.id);
-    for (const c of children.get(n.id) || []) {
-      if (!rendered.has(c.id)) {
-        rows.push(tabRowHtml(c, 1, activeId));
-        rendered.add(c.id);
-      }
+    if (n.kind === 'folder') {
+      rows.push(folderRowHtml(n, depth, countLeaves(n)));
+      if (n.collapsed) return;
+    } else {
+      rows.push(tabRowHtml(n, depth, activeId));
     }
-  }
-  for (const n of nodes) if (!rendered.has(n.id)) rows.push(tabRowHtml(n, 0, activeId));
+    for (const c of children.get(n.id) || []) walk(c, depth + 1);
+  };
+  for (const n of roots) walk(n, 0);
+  // 不兜底渲染「有父节点但未出现」的节点：它们可能只是被折叠目录隐藏；
+  // 真正的环引用数据宁可不显示，也不能把隐藏的子节点提升成根行。
 
   const liveCount = nodes.filter((n) => runningIds.has(n.id)).length;
   const renaming = S.renamingGroup === g.id;
@@ -841,6 +876,19 @@ async function activateTab(id, archived = false) {
 async function closeTab(id) {
   const snap = await runCmd('close_tab', { id });
   return snap;
+}
+
+/** 删除归档组里的书签目录：连带其中的书签，只影响松针，不回写 Chrome。 */
+function confirmFolderDelete(id) {
+  const n = findNode(id);
+  if (!n) return;
+  confirmAction(
+    '删除书签目录',
+    `「${n.title}」及其中的书签将从归档组删除，不会影响 Chrome 中的书签。`,
+    '删除',
+    true,
+    () => runCmd('delete_node', { id })
+  );
 }
 
 async function toggleSidebar() {
@@ -1667,15 +1715,19 @@ function renderSettings() {
       <div class="sheet-body" id="settings-body">
         <div class="b-card" id="s-appearance-card"></div>
         <div class="b-card" id="s-search-card"></div>
+        <div class="b-card" id="s-import-card"></div>
         <div class="b-card" id="s-default-card"></div>
         <div class="b-card" id="s-about-card"></div>
       </div>
     </aside>`;
   $('#s-appearance-card').innerHTML = appearanceCardHtml();
   $('#s-search-card').innerHTML = searchCardHtml();
+  S.chromeImport = null;
+  $('#s-import-card').innerHTML = importCardHtml();
   $('#s-default-card').innerHTML = defaultCardHtml();
   $('#s-about-card').innerHTML = aboutCardHtml();
   refreshDefaultBrowser();
+  refreshChromeImport();
 }
 
 function appearanceCardHtml() {
@@ -1703,6 +1755,124 @@ function searchCardHtml() {
       <div><div class="sl">历史保留</div><div class="sd">超期记录由后台自动清理</div></div>
       <select class="sel" id="set-history-days">${historyOptionsHtml(st.history_days)}</select>
     </div>`;
+}
+
+/* --- Chrome 书签/历史导入（一次性，P0-1） --- */
+const BOOKMARK_FILE_ROW = `<div class="b-set-row">
+    <div><div class="sl">从书签文件导入</div><div class="sd">Chrome 没安装或读不到数据时，可导入「书签管理器 → 导出书签」生成的 HTML</div></div>
+    <label class="btn" for="bm-file-input">选择文件</label>
+  </div>
+  <input type="file" id="bm-file-input" accept=".html,.htm,text/html" hidden />`;
+
+function importCardHtml() {
+  const title = `<div class="b-card-title">从 Chrome 导入 <span class="extra">一次性</span></div>`;
+  if (inIncognito()) {
+    return `${title}
+      <div class="b-set-row">
+        <div><div class="sl">无痕工作区不可导入</div><div class="sd">导入会把书签与历史写入普通工作区，请先退出无痕工作区。</div></div>
+      </div>`;
+  }
+  const p = S.chromeImport;
+  if (!p) {
+    return `${title}
+      <div class="b-set-row">
+        <div><div class="sl">正在检测 Chrome 数据</div><div class="sd">读取本机 Chrome 配置文件</div></div>
+      </div>`;
+  }
+  if (p.denied) {
+    return `${title}
+      <div class="b-set-row">
+        <div><div class="sl">无法读取 Chrome 数据</div><div class="sd">系统拒绝了目录访问，需要先授予松针「完全磁盘访问权限」。</div></div>
+        ${IS_MAC ? '<button class="btn primary" data-action="open-full-disk-access">打开系统设置</button>' : ''}
+      </div>
+      <div class="b-note">${ICONS.info}<span>在「隐私与安全性 → 完全磁盘访问权限」中勾选松针并重启应用，再回来导入。</span></div>
+      ${BOOKMARK_FILE_ROW}`;
+  }
+  if (!p.found) {
+    return `${title}
+      <div class="b-set-row">
+        <div><div class="sl">未检测到 Chrome</div><div class="sd">本机没有可导入的 Chrome 书签或历史，可以改用导出的书签文件。</div></div>
+      </div>
+      ${BOOKMARK_FILE_ROW}`;
+  }
+  return `${title}
+    <div class="b-set-row">
+      <div><div class="sl">书签与历史</div><div class="sd">书签进入当前工作区归档组，历史进入历史面板与地址栏建议</div></div>
+      <button class="btn primary" data-action="chrome-import">开始导入</button>
+    </div>
+    <div class="b-note">${ICONS.info}<span>检测到 ${p.profiles} 个配置文件、${p.bookmarks} 条书签。只读取不修改 Chrome 数据；重复导入会跳过已存在的条目。</span></div>
+    ${BOOKMARK_FILE_ROW}`;
+}
+
+let chromeProbeSeq = 0;
+
+async function refreshChromeImport() {
+  if (inIncognito()) return;
+  const seq = ++chromeProbeSeq;
+  let res = null;
+  try {
+    res = await invoke('chrome_import_probe');
+  } catch (e) {
+    res = null;
+  }
+  if (seq !== chromeProbeSeq || S.overlay !== 'settings') return;
+  S.chromeImport = res || { found: false, profiles: 0, bookmarks: 0 };
+  const card = $('#s-import-card');
+  if (card) card.innerHTML = importCardHtml();
+}
+
+function reportImportResult(r) {
+  const imported = (r.bookmarks || 0) + (r.history || 0);
+  if (imported === 0) {
+    toast('info', '没有可导入的数据', 'Chrome 里没有找到书签或历史记录。');
+  } else {
+    const skipped = (r.skipped_bookmarks || 0) + (r.skipped_history || 0);
+    let text = `已导入 ${r.bookmarks || 0} 个书签、${r.history || 0} 条历史`;
+    if (skipped > 0) text += `；跳过 ${skipped} 条已存在或超期记录`;
+    toast('success', 'Chrome 数据导入完成', text);
+  }
+  if (r.warnings && r.warnings.length) {
+    toast('warn', '部分 Chrome 数据未能读取', r.warnings.slice(0, 2).join('；'));
+  }
+}
+
+async function importChromeData() {
+  const btn = document.querySelector('[data-action="chrome-import"]');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '导入中…';
+  }
+  try {
+    reportImportResult(await invoke('chrome_import_run'));
+  } catch (e) {
+    toast('error', '导入失败', String(e && e.message ? e.message : e));
+  }
+  await refreshChromeImport();
+}
+
+/** 导入 Chrome「导出书签」生成的 HTML；不依赖本机 Chrome 数据目录。 */
+async function importBookmarkFile(file) {
+  let html = '';
+  try {
+    html = await file.text();
+  } catch (e) {
+    toast('error', '读取文件失败', String(e && e.message ? e.message : e));
+    return;
+  }
+  try {
+    const r = await invoke('chrome_import_html', { html });
+    const n = r.bookmarks || 0;
+    const skipped = r.skipped_bookmarks || 0;
+    if (n === 0) {
+      toast('info', '没有可导入的书签', '文件里没有找到新的 http/https 书签。');
+    } else {
+      let text = `已导入 ${n} 个书签`;
+      if (skipped > 0) text += `；跳过 ${skipped} 条已存在记录`;
+      toast('success', '书签文件导入完成', text);
+    }
+  } catch (e) {
+    toast('error', '导入失败', String(e && e.message ? e.message : e));
+  }
 }
 
 /* --- default browser --- */
@@ -2690,6 +2860,13 @@ async function handleAction(action, el, e) {
       if (S.renamingGroup === id) break;
       runCmd('toggle_group', { id });
       break;
+    case 'toggle-folder':
+      runCmd('toggle_folder', { id });
+      break;
+    case 'delete-folder':
+      e.stopPropagation();
+      confirmFolderDelete(id);
+      break;
     case 'group-menu':
       e.stopPropagation();
       openGroupMenu(e.clientX, e.clientY, id);
@@ -2763,6 +2940,17 @@ async function handleAction(action, el, e) {
       break;
     case 'set-default-browser':
       await setDefaultBrowser();
+      break;
+    case 'chrome-import':
+      await importChromeData();
+      break;
+    case 'open-full-disk-access':
+      try {
+        await invoke('open_full_disk_access');
+        toast('info', '已打开系统设置', '在「隐私与安全性 → 完全磁盘访问权限」中勾选松针，然后重启松针。');
+      } catch (e) {
+        toast('error', '打开失败', String(e && e.message ? e.message : e));
+      }
       break;
     case 'default-prompt-set':
       hideDefaultPrompt();
@@ -2940,18 +3128,29 @@ document.addEventListener('contextmenu', (e) => {
 });
 
 document.addEventListener('mouseover', (e) => {
-  const row = e.target.closest('.tab-row.state-cold, .tab-row.state-archived');
+  const row = e.target.closest('.tab-row.state-cold:not(.folder), .tab-row.state-archived:not(.folder)');
   if (!row) return;
   clearTimeout(hoverTimer);
   const id = row.dataset.id;
   hoverTimer = setTimeout(() => showHoverCard(id), 380);
 });
 document.addEventListener('mouseout', (e) => {
-  const row = e.target.closest ? e.target.closest('.tab-row.state-cold, .tab-row.state-archived') : null;
+  const row = e.target.closest
+    ? e.target.closest('.tab-row.state-cold:not(.folder), .tab-row.state-archived:not(.folder)')
+    : null;
   if (!row) return;
   if (e.relatedTarget && row.contains(e.relatedTarget)) return;
   clearTimeout(hoverTimer);
   hideHoverCard();
+});
+
+/* Chrome 书签 HTML 文件（设置页的「选择文件」） */
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (!t || t.id !== 'bm-file-input') return;
+  const file = t.files && t.files[0];
+  t.value = '';
+  if (file) importBookmarkFile(file);
 });
 
 /* inline inputs */
@@ -3194,7 +3393,8 @@ document.addEventListener('dragover', (e) => {
   e.preventDefault();
   e.dataTransfer.dropEffect = 'move';
   $$('.drop-child, .drop-target').forEach((el) => el.classList.remove('drop-child', 'drop-target'));
-  if (row) row.classList.add('drop-child');
+  const target = row ? findNode(row.dataset.id) : null;
+  if (row && (!target || target.kind !== 'folder')) row.classList.add('drop-child');
   else group.classList.add('drop-target');
 });
 
@@ -3209,7 +3409,10 @@ document.addEventListener('drop', (e) => {
   $$('.dragging, .drop-child, .drop-target').forEach((el) => el.classList.remove('dragging', 'drop-child', 'drop-target'));
   S.dragId = null;
   if (row && row.dataset.id !== dragId) {
-    runCmd('move_tab', { id: dragId, groupId: row.dataset.groupId || gid, parentId: row.dataset.id });
+    const target = findNode(row.dataset.id);
+    // 书签目录目前只做展示：拖到目录行时落到该分组，不建立父子关系。
+    if (target && target.kind === 'folder') runCmd('move_tab', { id: dragId, groupId: gid });
+    else runCmd('move_tab', { id: dragId, groupId: row.dataset.groupId || gid, parentId: row.dataset.id });
   } else {
     runCmd('move_tab', { id: dragId, groupId: gid });
   }

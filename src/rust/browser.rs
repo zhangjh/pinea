@@ -571,6 +571,8 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
                     workspace_id: INCOGNITO_WS.to_string(),
                     group_id: INCOGNITO_GROUP.to_string(),
                     parent_id: rt.parent_id.clone(),
+                    kind: "tab".into(),
+                    collapsed: false,
                     url: rt.current_url.clone(),
                     title: if rt.title.is_empty() {
                         domain_of(&rt.current_url)
@@ -653,6 +655,8 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             workspace_id: n.workspace_id.clone(),
             group_id: n.group_id.clone(),
             parent_id: n.parent_id.clone(),
+            kind: n.kind.clone(),
+            collapsed: n.collapsed,
             url: n.url.clone(),
             title: if n.title.is_empty() {
                 domain_of(&n.url)
@@ -718,7 +722,11 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         if in_incognito {
             incognito_views.iter().filter(|n| n.state == state).count()
         } else {
-            nodes.iter().filter(|n| n.state == state).count()
+            // 归档组里的书签目录节点不是标签，不能计入活跃/归档等计数。
+            nodes
+                .iter()
+                .filter(|n| n.kind != "folder" && n.state == state)
+                .count()
         }
     };
 
@@ -1617,6 +1625,9 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
             }
         } else {
             let node = get_node(&core.db, id).ok_or_else(|| "标签不存在".to_string())?;
+            if node.kind == "folder" {
+                return Err("书签目录不是标签，不能打开".into());
+            }
             if node.state == "archived" {
                 return Err("该标签已归档".into());
             }
@@ -1852,6 +1863,21 @@ pub fn close_tab_internal(shell: &Shell, id: &str, permanent: bool) -> Result<()
         let Some(node) = get_node(&core.db, id) else {
             return Ok(());
         };
+        // 书签目录节点：删除整棵子树（目录内都是归档书签，没有正在运行的 webview）。
+        if node.kind == "folder" {
+            let _ = core.db.execute(
+                "WITH RECURSIVE sub(id) AS (
+                     SELECT id FROM nodes WHERE id = ?1
+                     UNION ALL
+                     SELECT n.id FROM nodes n JOIN sub s ON n.parent_id = s.id
+                 )
+                 DELETE FROM nodes WHERE id IN (SELECT id FROM sub)",
+                params![id],
+            );
+            drop(core);
+            emit_state(shell);
+            return Ok(());
+        }
         let navigate = core.workspace == node.workspace_id;
         let ws = node.workspace_id.clone();
         let label = core.tabs.get(id).and_then(|r| r.label.clone());
@@ -2365,6 +2391,9 @@ fn restore_archived_locked(core: &Core, id: &str) -> Result<(), String> {
     let Some(node) = get_node(&core.db, id) else {
         return Err("节点不存在".into());
     };
+    if node.kind == "folder" {
+        return Err("书签目录不能直接打开".into());
+    }
     let inbox = inbox_group_id(&core.db, &node.workspace_id).ok_or("找不到默认分组")?;
     let now = now_ms();
     core.db
@@ -2694,6 +2723,9 @@ fn archive_node_internal(shell: &Shell, id: &str) -> Result<(), String> {
         let Some(node) = get_node(&core.db, id) else {
             return Ok(());
         };
+        if node.kind == "folder" {
+            return Ok(());
+        }
         if node.state == "archived" {
             return Ok(());
         }
@@ -2761,6 +2793,20 @@ fn move_tab_internal(
         let core = st.0.lock().unwrap();
         if core.is_incognito_tab(id) || group_id == INCOGNITO_GROUP {
             return Err("无痕标签不能移出无痕工作区".into());
+        }
+        if let Some(node) = get_node(&core.db, id) {
+            if node.kind == "folder" {
+                return Err("书签目录暂不支持拖动".into());
+            }
+        }
+        if let Some(pid) = parent_id.as_deref() {
+            if pid != id {
+                if let Some(p) = get_node(&core.db, pid) {
+                    if p.kind == "folder" {
+                        return Err("暂不支持把标签移入书签目录".into());
+                    }
+                }
+            }
         }
     }
     let target_is_archive = {
@@ -3443,6 +3489,11 @@ pub fn toggle_pin(shell: &Shell, id: String) -> Result<Snapshot, String> {
             return Ok(snapshot_now(shell));
         }
         if let Some(n) = get_node(&core.db, &id) {
+            if n.kind == "folder" {
+                drop(core);
+                emit_toast(shell, "info", "目录不支持固定", "目录只是书签的归类容器。");
+                return Ok(snapshot_now(shell));
+            }
             if n.state != "archived" {
                 let _ = core
                     .db
@@ -3538,6 +3589,11 @@ pub fn toggle_retained_internal(shell: &Shell, id: &str) -> Result<Snapshot, Str
         let st = shell.state();
         let core = st.0.lock().unwrap();
         if let Some(n) = get_node(&core.db, id) {
+            if n.kind == "folder" {
+                drop(core);
+                emit_toast(shell, "info", "目录不支持收藏", "书签本身已是收藏标记。");
+                return Ok(snapshot_now(shell));
+            }
             let next = !n.retained;
             let _ = core.db.execute(
                 "UPDATE nodes SET retained = ?1 WHERE id = ?2",
@@ -3571,6 +3627,32 @@ pub fn create_group(shell: &Shell, name: String) -> Result<Snapshot, String> {
     let name = name.trim();
     let name = if name.is_empty() { "新分组" } else { name };
     create_group_internal(shell, &ws, name)?;
+    Ok(snapshot_now(shell))
+}
+
+/// 展开/收起归档组里的书签目录节点。
+pub fn toggle_folder_internal(shell: &Shell, id: &str) -> Result<(), String> {
+    {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        let changed = core
+            .db
+            .execute(
+                "UPDATE nodes SET collapsed = CASE WHEN collapsed = 1 THEN 0 ELSE 1 END
+                 WHERE id = ?1 AND kind = 'folder'",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("目录不存在".into());
+        }
+    }
+    emit_state(shell);
+    Ok(())
+}
+
+pub fn toggle_folder(shell: &Shell, id: String) -> Result<Snapshot, String> {
+    toggle_folder_internal(shell, &id)?;
     Ok(snapshot_now(shell))
 }
 
@@ -3895,7 +3977,7 @@ pub fn search(shell: &Shell, query: String) -> SearchResults {
          FROM nodes n
          JOIN workspaces w ON w.id = n.workspace_id
          JOIN groups g ON g.id = n.group_id
-         WHERE (n.title LIKE ?1 ESCAPE '\\' OR n.url LIKE ?1 ESCAPE '\\')
+         WHERE n.kind != 'folder' AND (n.title LIKE ?1 ESCAPE '\\' OR n.url LIKE ?1 ESCAPE '\\')
          ORDER BY n.accessed_at DESC LIMIT 16",
     ) {
         if let Ok(rows) = stmt.query_map(params![pat], |r| {
@@ -3993,6 +4075,89 @@ pub fn clear_find(shell: &Shell, id: String) -> Result<(), String> {
         shell.eval(&label, "window.__qz && window.__qz.clearFind && window.__qz.clearFind()");
     }
     Ok(())
+}
+
+/// 设置页的轻量探测：只读 Chrome 的 Bookmarks JSON，不复制历史库。
+pub fn chrome_import_probe() -> crate::chrome_import::Probe {
+    crate::chrome_import::probe()
+}
+
+/// macOS：直接打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，
+/// 省去用户自己逐级翻菜单。其他平台没有这个隐私开关。
+pub fn open_full_disk_access() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("该平台不需要完全磁盘访问权限".into())
+    }
+}
+
+fn chrome_import_target(shell: &Shell) -> Result<(String, u32), String> {
+    let st = shell.state();
+    let core = st.0.lock().unwrap();
+    if core.in_incognito() {
+        return Err("无痕工作区不能导入 Chrome 数据".into());
+    }
+    Ok((core.workspace.clone(), load_settings(&core.db).history_days))
+}
+
+/// 一次性导入 Chrome 书签与历史。无痕工作区不可触发（导入必须落到普通工作区）。
+pub fn chrome_import_run(shell: &Shell) -> Result<crate::chrome_import::Report, String> {
+    let (workspace, days) = chrome_import_target(shell)?;
+    let cutoff = if days == 0 {
+        0
+    } else {
+        now_ms() - days as i64 * 86_400_000
+    };
+    // 文件 IO 放在锁外：复制/解析历史库可能较慢，不能阻塞快照读取。
+    let collected = crate::chrome_import::collect(cutoff);
+    if collected.profiles == 0 {
+        if collected.denied {
+            return Err("系统阻止读取 Chrome 数据：请在系统设置中允许松针访问 Chrome 数据（macOS 的「完全磁盘访问权限」）后重试".into());
+        }
+        return Err("未检测到 Chrome 书签或历史".into());
+    }
+    let report = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        crate::chrome_import::write(&core.db, &workspace, &collected, cutoff, now_ms(), days)?
+    };
+    emit_state(shell);
+    Ok(report)
+}
+
+/// 从 Chrome「导出书签」生成的 HTML 文件导入（本机没装 Chrome 时可用）。
+pub fn chrome_import_html(
+    shell: &Shell,
+    html: String,
+) -> Result<crate::chrome_import::Report, String> {
+    const MAX_HTML: usize = 20 * 1024 * 1024;
+    if html.len() > MAX_HTML {
+        return Err("书签文件过大（超过 20MB）".into());
+    }
+    let (workspace, days) = chrome_import_target(shell)?;
+    let bookmarks = crate::chrome_import::parse_bookmark_html(&html);
+    if bookmarks.is_empty() {
+        return Err("文件里没有找到可导入的 http/https 书签".into());
+    }
+    let collected = crate::chrome_import::Collected {
+        bookmarks,
+        ..Default::default()
+    };
+    let report = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        crate::chrome_import::write(&core.db, &workspace, &collected, 0, now_ms(), days)?
+    };
+    emit_state(shell);
+    Ok(report)
 }
 
 #[cfg(test)]

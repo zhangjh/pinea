@@ -18,6 +18,20 @@ function installMock(page, snapshot, opts = {}) {
           opts.defaultBrowser || { supported: true, isDefault: false, registered: false }
         ),
         defaultBrowserNag: !!opts.defaultBrowserNag,
+        chromeImport: clone(
+          opts.chromeImport || { found: true, profiles: 2, bookmarks: 42, roots: [] }
+        ),
+        chromeReport: clone(
+          opts.chromeReport || {
+            profiles: 2,
+            bookmarks: 10,
+            skipped_bookmarks: 2,
+            history: 120,
+            skipped_history: 8,
+            warnings: [],
+          }
+        ),
+        bookmarkReport: clone(opts.bookmarkReport || null),
         seq: 0,
         normalSnapshot: null,
       };
@@ -30,7 +44,8 @@ function installMock(page, snapshot, opts = {}) {
       const recalcCounts = () => {
         const s = state.snapshot;
         const counts = { live: 0, warm: 0, cold: 0, archived: 0 };
-        for (const n of allNodes()) counts[n.state] = (counts[n.state] || 0) + 1;
+        // 目录节点只是书签容器，与 Rust 侧一致地不计入标签状态。
+        for (const n of allNodes()) if (n.kind !== 'folder') counts[n.state] = (counts[n.state] || 0) + 1;
         s.counts = counts;
       };
       const hostOf = (url) => {
@@ -80,11 +95,28 @@ function installMock(page, snapshot, opts = {}) {
         },
         delete_node: ({ id }) => {
           const s = state.snapshot;
-          s.pinned = s.pinned.filter((n) => n.id !== id);
-          for (const g of s.groups) g.nodes = g.nodes.filter((n) => n.id !== id);
-          if (s.active_tab === id) s.active_tab = null;
+          // 目录节点删除时连带整棵子树，对齐 Rust 的递归删除。
+          const ids = new Set([id]);
+          let grew = true;
+          while (grew) {
+            grew = false;
+            for (const n of allNodes()) {
+              if (n.parent_id && ids.has(n.parent_id) && !ids.has(n.id)) {
+                ids.add(n.id);
+                grew = true;
+              }
+            }
+          }
+          s.pinned = s.pinned.filter((n) => !ids.has(n.id));
+          for (const g of s.groups) g.nodes = g.nodes.filter((n) => !ids.has(n.id));
+          if (ids.has(s.active_tab)) s.active_tab = null;
           recalcCounts();
           return clone(s);
+        },
+        toggle_folder: ({ id }) => {
+          const n = findNode(id);
+          if (n && n.kind === 'folder') n.collapsed = !n.collapsed;
+          return clone(state.snapshot);
         },
         close_tab: ({ id }) => {
           const s = state.snapshot;
@@ -135,6 +167,8 @@ function installMock(page, snapshot, opts = {}) {
               workspace_id: s.active_workspace,
               group_id: 'g-inbox',
               parent_id: null,
+              kind: 'tab',
+              collapsed: false,
               url,
               title: url,
               domain: hostOf(url),
@@ -386,6 +420,13 @@ function installMock(page, snapshot, opts = {}) {
           state.history = [];
           return null;
         },
+        chrome_import_probe: () => clone(state.chromeImport),
+        chrome_import_run: () => clone(state.chromeReport),
+        chrome_import_html: ({ html }) => {
+          state.lastBookmarkHtml = html;
+          return clone(state.bookmarkReport || state.chromeReport);
+        },
+        open_full_disk_access: () => null,
         find_in_page: () => clone(state.find),
         clear_find: () => null,
         answer_permission: () => null,

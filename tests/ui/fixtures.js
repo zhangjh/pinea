@@ -17,6 +17,8 @@ function node(over = {}) {
     workspace_id: 'ws1',
     group_id: 'g-inbox',
     parent_id: null,
+    kind: 'tab',
+    collapsed: false,
     url,
     title: 'Example Domain',
     domain,

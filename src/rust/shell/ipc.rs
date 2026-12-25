@@ -141,10 +141,10 @@ fn json<T: Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
-/// Command table: the 57 command names and argument shapes used by `ui/app.js`
-/// (the original 49 plus `report_ua_hints`, the default-browser integration
-/// commands, the startup "set me as default" prompt pair and the three
-/// in-app update commands).
+/// Command table: the command names and argument shapes used by `ui/app.js`
+/// (browsing shell, groups/workspaces, history and Chrome import, the
+/// default-browser integration commands, the startup "set me as default"
+/// prompt pair and the in-app update commands).
 pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
     let a = if a.is_null() { &Value::Null } else { a };
     match cmd {
@@ -192,6 +192,7 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         "rename_group" => json(browser::rename_group(shell, arg(a, "id")?, arg(a, "name")?)?),
         "delete_group" => json(browser::delete_group(shell, arg(a, "id")?)?),
         "toggle_group" => json(browser::toggle_group(shell, arg(a, "id")?)?),
+        "toggle_folder" => json(browser::toggle_folder(shell, arg(a, "id")?)?),
         "archive_group" => json(browser::archive_group(shell, arg(a, "id")?)?),
         "cold_group" => json(browser::cold_group(shell, arg(a, "id")?)?),
         "move_tab" => {
@@ -249,6 +250,11 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         }
         "history_delete" => json(browser::history_delete(shell, arg(a, "ids")?)?),
         "history_clear" => json(browser::history_clear(shell)?),
+        // 一次性导入本机 Chrome 书签与历史（P0-1）。
+        "chrome_import_probe" => json(browser::chrome_import_probe()),
+        "chrome_import_run" => json(browser::chrome_import_run(shell)?),
+        "chrome_import_html" => json(browser::chrome_import_html(shell, arg(a, "html")?)?),
+        "open_full_disk_access" => json(browser::open_full_disk_access()?),
         "restore_closed" => json(browser::restore_closed(shell, arg(a, "id")?)?),
         "find_in_page" => {
             let id: String = arg(a, "id")?;
