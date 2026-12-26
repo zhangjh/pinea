@@ -123,11 +123,17 @@ def main():
                 [
                     "wait 2500",
                     "newtab",
+                    # 首个标签创建时触发原生规则异步编译，此时它没有挂规则；
+                    # 编译完成后应被补挂，因此用它验证「已有标签」路径。
                     "open http://127.0.0.1:8765/blank.html",
-                    # 原生规则列表异步编译，首个标签只用来触发编译
                     "wait 6000",
+                    "pageeval window.location.href='http://127.0.0.1:8765/test.html?first'",
+                    "wait 6000",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "wait 1200",
+                    # 第二个标签走「编译完成后新建标签」路径
                     "newtab",
-                    "open http://127.0.0.1:8765/test.html",
+                    "open http://127.0.0.1:8765/test.html?second",
                     "wait 6000",
                     "tabeval window.__collect ? window.__collect() : 'no-collect'",
                     "wait 1000",
@@ -168,37 +174,43 @@ def main():
 
     compiled = any("adblock content rule list compiled" in l for l in lines)
     failed_compile = any("adblock content rule list compile failed" in l for l in lines)
-    payload = None
+    payloads = []
     for line in lines:
         if line.startswith("E2E_TABEVAL "):
             raw = line[len("E2E_TABEVAL "):].strip()
             try:
-                payload = json.loads(json.loads(raw))
+                payloads.append(json.loads(json.loads(raw)))
             except Exception:
-                payload = None
-            break
+                payloads.append(None)
 
-    checks = [
-        ("规则列表编译成功", compiled and not failed_compile),
-        ("脚本守卫已注入", bool(payload and payload.get("guard"))),
-        ("fetch 被脚本守卫拒绝", bool(payload and "Blocked by Pinea" in str(payload.get("fetch")))),
-        ("广告位被 cosmetic 隐藏", bool(payload and payload.get("adboxDisplay") == "none")),
-        ("cosmetic CSS 已注入", bool(payload and payload.get("cssInjected"))),
-        ("Cookie 横幅自动点 Reject", bool(payload and payload.get("rej", 0) >= 1)),
-        ("原生规则放行对照请求", bool(payload and payload.get("okLoad") == 1)),
-        ("原生规则拦截测试请求", bool(payload and payload.get("adLoad") == 0 and payload.get("adErr") == 1)),
-        (
-            "被拦资源未进入 resource 列表",
-            bool(payload and not any("127.0.0.2:8765/ad.css" in u for u in payload.get("res", []))),
-        ),
-    ]
+    def phase_checks(payload):
+        return [
+            ("脚本守卫已注入", bool(payload and payload.get("guard"))),
+            ("fetch 被脚本守卫拒绝", bool(payload and "Blocked by Pinea" in str(payload.get("fetch")))),
+            ("广告位被 cosmetic 隐藏", bool(payload and payload.get("adboxDisplay") == "none")),
+            ("cosmetic CSS 已注入", bool(payload and payload.get("cssInjected"))),
+            ("Cookie 横幅自动点 Reject", bool(payload and payload.get("rej", 0) >= 1)),
+            ("原生规则放行对照请求", bool(payload and payload.get("okLoad") == 1)),
+            ("原生规则拦截测试请求", bool(payload and payload.get("adLoad") == 0 and payload.get("adErr") == 1)),
+            (
+                "被拦资源未进入 resource 列表",
+                bool(payload and not any("127.0.0.2:8765/ad.css" in u for u in payload.get("res", []))),
+            ),
+        ]
+
+    checks = [("规则列表编译成功", compiled and not failed_compile)]
+    names = ["编译前已创建的首标签（补挂）", "编译后新建标签"]
+    for i, name in enumerate(names):
+        p = payloads[i] if i < len(payloads) else None
+        for label, passed in phase_checks(p):
+            checks.append((f"{name}：{label}", passed))
     print("\n=== 判定 ===")
     ok = True
     for name, passed in checks:
         print(("PASS  " if passed else "FAIL  ") + name)
         ok = ok and passed
-    if not payload:
-        print("未取到 E2E_TABEVAL 结果，检查应用是否正常启动")
+    if len(payloads) < 2:
+        print(f"仅取到 {len(payloads)} 份 E2E_TABEVAL 结果，检查应用是否正常启动")
         ok = False
     return 0 if ok else 1
 

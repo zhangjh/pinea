@@ -87,19 +87,29 @@ pub fn host_allowlisted(host: &str, allowlist: &[String]) -> bool {
     })
 }
 
+/// Whether blocking applies to a page at all: globally enabled and the page
+/// host is not on the user's allowlist.
+pub fn applies(enabled: bool, page_url: &str, allowlist: &[String]) -> bool {
+    if !enabled {
+        return false;
+    }
+    let host = url::Url::parse(page_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_default();
+    !host.is_empty() && !host_allowlisted(&host, allowlist)
+}
+
 /// Build the document-start guard script for a page, or `None` when blocking
 /// is disabled globally or the page host is allowlisted.
 pub fn guard_script(enabled: bool, page_url: &str, allowlist: &[String]) -> Option<String> {
-    if !enabled {
+    if !applies(enabled, page_url, allowlist) {
         return None;
     }
     let host = url::Url::parse(page_url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
         .unwrap_or_default();
-    if host.is_empty() || host_allowlisted(&host, allowlist) {
-        return None;
-    }
     let hosts_json = serde_json::to_string(BLOCKED_HOSTS).unwrap_or_else(|_| "[]".into());
     let mut selectors: Vec<String> = COSMETIC_SELECTORS.iter().map(|s| s.to_string()).collect();
     let rs = rules();
@@ -290,6 +300,10 @@ mod tests {
     fn guard_script_respects_toggle_and_allowlist() {
         assert!(guard_script(false, "https://example.com/", &[]).is_none());
         assert!(guard_script(true, "https://example.com/", &["example.com".into()]).is_none());
+        assert!(!applies(false, "https://example.com/", &[]));
+        assert!(!applies(true, "https://example.com/", &["example.com".into()]));
+        assert!(!applies(true, "not a url", &[]));
+        assert!(applies(true, "https://news.example.org/a", &[]));
         let js = guard_script(true, "https://news.example.org/a", &[]).unwrap();
         assert!(js.contains("doubleclick.net"));
         assert!(js.contains("ins.adsbygoogle"));
