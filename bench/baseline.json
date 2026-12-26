@@ -1,1 +1,239 @@
-{"chrome30":{"default":{"after_restore_pss_mb":2039.3,"baseline_pss_mb":428.4,"idle150_pss_mb":1851.1,"opened30_pss_mb":1909.8},"memory_saver_max":{"after_restore_pss_mb":2029.6,"baseline_pss_mb":442.7,"idle150_pss_mb":1877.7,"idle600_pss_mb_range":[1774.4,1825.0],"opened30_pss_mb":1887.4}},"chrome_runaway_memory_saver_max":{"baseline_pss_mb":443.1,"fg70_pss_mb":1599.6,"hidden200_pss_mb":1496.8},"date":"2026-12-25","engines":"WebKitGTK 2.54.5 (Pinea), Chrome 158.0.8127.107","known_issues_at_baseline":["Pinea idle CPU on Linux ~58-61% of one core vs Chrome ~1%; shell WebProcess main thread ~93% at zero tabs, ~31% with WEBKIT_DISABLE_COMPOSITING_MODE=1. Root cause unconfirmed; Windows/macOS unverified.","Single heavy page: WebKitWebProcess PSS ~168MB vs Chrome renderer ~54MB. Pinea wins on loaded cap, not per-process weight."],"machine":"dev1, Debian 13, 4 vCPU / 8GB, Xvfb 1440x900, no GPU (software rendering)","metric":"process-tree PSS MB; panel = app-reported total_mb","note":"Single run per scenario. Linux scope only; not for external claims. See README.md.","pinea30":{"post_p0_pr32":{"after_restore":{"cold":23,"loaded":7,"panel_mb":1629,"pss_mb":1629.1},"baseline":{"loaded":0,"panel_mb":392,"pss_mb":392.7},"idle150":{"cold":23,"loaded":7,"panel_mb":1554,"pss_mb":1551.7},"opened30":{"cold":23,"loaded":7,"panel_mb":1553,"pss_mb":1552.8},"restore_peak_pss_mb":1639.6},"pre_p0_master_a051b7a6":{"after_restore":{"cold":25,"loaded":5,"panel_mb":2289,"pss_mb":1315.2},"baseline":{"loaded":0,"panel_mb":558,"pss_mb":381.0},"idle150":{"cold":26,"loaded":4,"panel_mb":1901,"pss_mb":1099.8},"opened30":{"cold":24,"loaded":6,"panel_mb":2497,"pss_mb":1386.9},"restore_peak_pss_mb":1930.5}},"pinea_runaway":{"baseline_pss_mb":391.4,"fg70_pss_mb":1758.6,"hidden200_pss_mb":550.9,"reclaim_ratio":0.687}}
+{
+ "chrome30": {
+  "default": {
+   "after_restore_pss_mb": 2039.3,
+   "baseline_pss_mb": 428.4,
+   "idle150_pss_mb": 1851.1,
+   "opened30_pss_mb": 1909.8
+  },
+  "memory_saver_max": {
+   "after_restore_pss_mb": 2029.6,
+   "baseline_pss_mb": 442.7,
+   "idle150_pss_mb": 1877.7,
+   "idle600_pss_mb_range": [
+    1774.4,
+    1825.0
+   ],
+   "opened30_pss_mb": 1887.4
+  }
+ },
+ "chrome_runaway_memory_saver_max": {
+  "baseline_pss_mb": 443.1,
+  "fg70_pss_mb": 1599.6,
+  "hidden200_pss_mb": 1496.8
+ },
+ "date": "2026-12-25",
+ "engines": "WebKitGTK 2.54.5 (Pinea), Chrome 158.0.8127.107",
+ "known_issues_at_baseline": [
+  "Pinea idle CPU on Linux ~58-61% of one core vs Chrome ~1%; shell WebProcess main thread ~93% at zero tabs, ~31% with WEBKIT_DISABLE_COMPOSITING_MODE=1. Root cause unconfirmed; Windows/macOS unverified.",
+  "Single heavy page: WebKitWebProcess PSS ~168MB vs Chrome renderer ~54MB. Pinea wins on loaded cap, not per-process weight."
+ ],
+ "machine": "dev1, Debian 13, 4 vCPU / 8GB, Xvfb 1440x900, no GPU (software rendering)",
+ "metric": "process-tree PSS MB; panel = app-reported total_mb",
+ "note": "Single run per scenario. Linux scope only; not for external claims. See README.md.",
+ "pinea30": {
+  "post_p0_pr32": {
+   "after_restore": {
+    "cold": 23,
+    "loaded": 7,
+    "panel_mb": 1629,
+    "pss_mb": 1629.1
+   },
+   "baseline": {
+    "loaded": 0,
+    "panel_mb": 392,
+    "pss_mb": 392.7
+   },
+   "idle150": {
+    "cold": 23,
+    "loaded": 7,
+    "panel_mb": 1554,
+    "pss_mb": 1551.7
+   },
+   "opened30": {
+    "cold": 23,
+    "loaded": 7,
+    "panel_mb": 1553,
+    "pss_mb": 1552.8
+   },
+   "restore_peak_pss_mb": 1639.6
+  },
+  "pre_p0_master_a051b7a6": {
+   "after_restore": {
+    "cold": 25,
+    "loaded": 5,
+    "panel_mb": 2289,
+    "pss_mb": 1315.2
+   },
+   "baseline": {
+    "loaded": 0,
+    "panel_mb": 558,
+    "pss_mb": 381.0
+   },
+   "idle150": {
+    "cold": 26,
+    "loaded": 4,
+    "panel_mb": 1901,
+    "pss_mb": 1099.8
+   },
+   "opened30": {
+    "cold": 24,
+    "loaded": 6,
+    "panel_mb": 2497,
+    "pss_mb": 1386.9
+   },
+   "restore_peak_pss_mb": 1930.5
+  }
+ },
+ "pinea_runaway": {
+  "baseline_pss_mb": 391.4,
+  "fg70_pss_mb": 1758.6,
+  "hidden200_pss_mb": 550.9,
+  "reclaim_ratio": 0.687
+ },
+ "macos": {
+  "date": "2026-12-26",
+  "machine": "MacBookAir10,1, Apple M1 8 cores / 16GB, macOS 27.0.1 (26A434)",
+  "engines": "WKWebView (macOS 27.0.1 Safari engine), Chrome 159.0.8154.113",
+  "metric": "phys_footprint MB (proc_pid_rusage RUSAGE_INFO_V4) incl. WebKit XPC helpers via pre-launch baseline diff; CPU% = user+system ns delta (100% = 1 core)",
+  "power_state": "AC Power",
+  "note": "Single run per scenario. macOS real-machine scope; phys_footprint = proc_pid_rusage (Activity Monitor Memory), includes WKWebView XPC helpers attributed by pre-launch baseline diff; Chrome helpers attributed by app bundle path and launched with --no-sandbox (same flag as Linux bench); 30 origins use h1..h30.localhost since macOS does not route 127.0.0.0/8. See bench/README.md.",
+  "idle": {
+   "baseline_footprint_mb": 127.3,
+   "idle60_footprint_mb": 125.3,
+   "idle_cpu_pct": 0.4,
+   "main_cpu_pct": 0.12,
+   "shell_ui_cpu_pct": 0.17,
+   "other_helpers_cpu_pct": 0.11,
+   "window_s": 60.0
+  },
+  "pinea30": {
+   "baseline": {
+    "loaded": 0,
+    "live": 0,
+    "warm": 0,
+    "cold": 0,
+    "archived": 0,
+    "panel_mb": 123,
+    "footprint_mb": 123.1,
+    "procs": 4
+   },
+   "opened30": {
+    "loaded": 7,
+    "live": 7,
+    "warm": 0,
+    "cold": 23,
+    "archived": 0,
+    "panel_mb": 754,
+    "footprint_mb": 754.1,
+    "procs": 11
+   },
+   "idle150": {
+    "loaded": 7,
+    "live": 7,
+    "warm": 0,
+    "cold": 23,
+    "archived": 0,
+    "panel_mb": 748,
+    "footprint_mb": 747.7,
+    "procs": 11
+   },
+   "after-restore": {
+    "loaded": 7,
+    "live": 7,
+    "warm": 0,
+    "cold": 23,
+    "archived": 0,
+    "panel_mb": 755,
+    "footprint_mb": 759.0,
+    "procs": 11
+   },
+   "restore_peak_footprint_mb": 890.2,
+   "restore_p50_s": 0.19,
+   "restore_latency_s": [
+    0.18,
+    0.19,
+    0.19,
+    0.19,
+    0.18,
+    0.19,
+    0.19,
+    0.2,
+    0.23,
+    0.19,
+    0.19,
+    0.19,
+    0.19,
+    0.2,
+    0.19,
+    0.19,
+    0.19,
+    0.2,
+    0.2,
+    0.19,
+    0.2,
+    0.23,
+    0.21
+   ]
+  },
+  "pinea_runaway": {
+   "baseline_footprint_mb": 126.4,
+   "fg70_footprint_mb": 1423.4,
+   "hidden200_footprint_mb": 169.5,
+   "reclaim_ratio": 0.881,
+   "loaded_hidden": 1
+  },
+  "chrome30-max": {
+   "samples_footprint_mb": {
+    "baseline": {
+     "footprint_mb": 252.2,
+     "procs": 11
+    },
+    "opened30": {
+     "footprint_mb": 2270.0,
+     "procs": 38
+    },
+    "idle30": {
+     "footprint_mb": 2239.9,
+     "procs": 38
+    },
+    "idle60": {
+     "footprint_mb": 2256.2,
+     "procs": 38
+    },
+    "idle90": {
+     "footprint_mb": 2252.6,
+     "procs": 38
+    },
+    "idle120": {
+     "footprint_mb": 2247.7,
+     "procs": 38
+    },
+    "idle150": {
+     "footprint_mb": 2243.3,
+     "procs": 38
+    },
+    "after-restore": {
+     "footprint_mb": 2415.0,
+     "procs": 38
+    }
+   },
+   "tabs_after_idle": 31,
+   "restore_p50_s": null,
+   "pref_performance_tuning": {
+    "high_efficiency_mode": {
+     "aggressiveness": 2,
+     "state": 2,
+     "time_before_discard_in_minutes": 2
+    }
+   }
+  },
+  "chrome_runaway_memory_saver_max": {
+   "baseline_footprint_mb": 237.9,
+   "fg70_footprint_mb": 1495.7,
+   "hidden200_footprint_mb": 1374.8,
+   "reclaim_ratio": 0.081,
+   "tabs_after_hide": 12
+  }
+ }
+}

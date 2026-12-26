@@ -58,15 +58,31 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 跑前退出 Chrome 与松针（XPC 基线差分会被自有 Chrome 污染）、
 插电、关重负载、屏幕不休眠。
 
-- [ ] **自动化基准（bench_mac.py）**：脚本已备（`bench/bench_mac.py`，
+- [x] **自动化基准（bench_mac.py）**：脚本已备（`bench/bench_mac.py`，
   待随 PR #33 入仓或单独提交；未在 Mac 跑过，`footprint` 解析按
   文档格式猜测，先跑 `idle` 场景验证脚本本身）。场景：`idle`
   （0 标签 60s 稳态 CPU）、`pinea30`（30 重型标签打开/闲置 150s/
   依次激活）、`pinea-runaway`（失控标签前台+隐藏回收）、
   `chrome30-max`（Chrome Memory Saver 最高档同口径对照）。
   回传控制台输出与 `bench/out-mac/results.json`，结果回填
-  `bench/baseline.json` 的 macOS 段。
-- [ ] **基础浏览体验人工对标清单**（同机同站点，松针 vs Chrome
+  `bench/baseline.json` 的 macOS 段。（2026-12-26 完成：新增
+  `bench/bench_mac.py`——phys_footprint/CPU 用 `proc_pid_rusage`，
+  WKWebView XPC helper 按启动前基线差分归属、Chrome 按应用包路径归属；
+  macOS 不路由 `127.0.0.0/8`，30 源改用 `h*.localhost`；WKWebView 拦截
+  `pinea://`→HTTP fetch，冷恢复时间戳经 `update_settings` 落 SQLite。
+  MacBook Air M1 8 核/16GB、macOS 27.0.1、Chrome 159、插电实测：`idle`
+  合计 0.40% 单核（主进程 0.12%、外壳 UI 渲染 0.17%）、0 标签占用
+  125.3MB；`pinea30` 各阶段 loaded=7/30、闲置 150s 747.7MB（面板 748MB）
+  vs Chrome 最高档 2243.3MB、恢复峰值 890.2MB、冷恢复 p50 0.19s（n=23）；
+  `pinea-runaway` 前台 1423.4MB→隐藏 200s 169.5MB（回收 88.1%，
+  基线 126.4MB，loaded=1）；`chrome30-max` Memory Saver pref 保留。
+  13:02 插电补跑 `chrome-runaway` 同机对照：Chrome 最高档 1495.7MB→1374.8MB
+  （回收 8.1%）vs 松针 1423.4MB→169.5MB（回收 88.1%），回填
+  `chrome_runaway_memory_saver_max`；14 项阈值自检全过；控制台输出
+  `bench/out-mac/console.log`，结果入 `bench/out-mac/results.json` 与
+  `bench/baseline.json` `macos` 段；两平台对比与解读见
+  `docs/resource-bench-report.md`）
+- [ ] **基础浏览体验人工对标清单**（模板见 `docs/mac-bench-checklist.md`；同机同站点，松针 vs Chrome
   逐项记录：通过/慢于 Chrome 多少/不可用）：冷启动到可输入；
   常用站点首屏加载（20 站清单，登录/视频/支付各 ≥2）；滚动流畅度
   与长页面；视频播放（YouTube/B站，含全屏、画中画缺失影响）；
@@ -82,6 +98,9 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   冷启动 <2s、一周主力回 Chrome 次数 ≤2 且原因可修。
 
 对标不及时的修改清单（按命中项逐项立项，不预先全做）：
+（2026-12-26 Mac 自动化首测：闲置 CPU 0.40%、冷恢复 p50 0.19s、
+30 标签占用 747.7MB vs Chrome 2243.3MB、失控回收 88.1%，资源侧未命中，
+暂不立项；体验清单待人工完成后按命中项逐条立项。）
 
 - [ ] 外壳闲置 CPU 仍高：定位残余来源（GC tick 全量进程扫描降本：
   只刷新自家进程树、budget 变化才推送、预算 chip 改 textContent，

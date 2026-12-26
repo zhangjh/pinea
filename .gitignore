@@ -16,3 +16,4 @@ node_modules/
 test-results/
 # 资源回归基准输出
 bench/out/
+bench/out-mac/
