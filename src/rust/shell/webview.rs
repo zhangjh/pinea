@@ -1340,15 +1340,42 @@ fn mac_rule_list() -> Option<*mut objc2::runtime::AnyObject> {
             return None;
         }
         let json = crate::adblock::rules().content_rule_list_json();
-        let ident = objc2_foundation::NSString::from_str("pinea-adblock-v1");
+        let json_len = json.len();
+        let ident = objc2_foundation::NSString::from_str("pinea-adblock-v2");
         let encoded = objc2_foundation::NSString::from_str(&json);
         let handler = block2::RcBlock::new(
             move |list: *mut objc2::runtime::AnyObject,
-                  _err: *mut objc2::runtime::AnyObject| {
+                  err: *mut objc2::runtime::AnyObject| {
                 if !list.is_null() {
                     // Retain for process lifetime.
                     let _: *mut objc2::runtime::AnyObject = objc2::msg_send![list, retain];
                     *MAC_RULE_LIST.lock().unwrap() = Some(list as usize);
+                    eprintln!("pinea: adblock content rule list compiled ({json_len} bytes)");
+                } else {
+                    // 编译失败时 WKContentRuleList 整表不生效（此前因 url-filter 含
+                    // 不支持的 `|` 静默失败），必须把原因打出来便于定位。
+                    let msg = unsafe {
+                        if err.is_null() {
+                            "unknown error".to_string()
+                        } else {
+                            let desc: *mut objc2::runtime::AnyObject =
+                                objc2::msg_send![err, localizedDescription];
+                            if desc.is_null() {
+                                "unknown error".to_string()
+                            } else {
+                                let utf8: *const std::os::raw::c_char =
+                                    objc2::msg_send![desc, UTF8String];
+                                if utf8.is_null() {
+                                    "unknown error".to_string()
+                                } else {
+                                    std::ffi::CStr::from_ptr(utf8)
+                                        .to_string_lossy()
+                                        .into_owned()
+                                }
+                            }
+                        }
+                    };
+                    eprintln!("pinea: adblock content rule list compile failed: {msg}");
                 }
             },
         );

@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""macOS 实机端到端验证广告拦截（脚本守卫 + 原生 WKContentRuleList）。
+
+用法（先构建 debug 版本并启动过一次松针以下载规则缓存）：
+    cargo build --manifest-path src/Cargo.toml
+    python3 scripts/verify-adblock.py
+
+脚本使用隔离的 HOME 启动 src/target/debug/pinea，不会读写真实用户数据目录；
+规则缓存从真实数据目录复制。退出码 0 表示全部断言通过。
+"""
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.environ.get("PINEA_BIN", os.path.join(REPO, "src/target/debug/pinea"))
+REAL_RULES = os.path.expanduser(
+    "~/Library/Application Support/cn.zhangjh.pinea/adblock"
+)
+PORT = 8765
+
+TEST_HTML = b"""<!doctype html><html><head><meta charset="utf-8">
+<link id="okcss" rel="stylesheet" href="http://127.0.0.1:8765/ok.css" onload="window.__okLoad=1">
+<link id="adcss" rel="stylesheet" href="http://127.0.0.2:8765/ad.css" onload="window.__adLoad=1" onerror="window.__adErr=1">
+</head><body>
+<div id="adbox" class="ad-banner" style="height:20px">AD</div>
+<div id="banner" class="cookie-banner" style="width:320px;height:80px;position:fixed;bottom:0;left:0">
+<button id="rej" onclick="window.__rejected=(window.__rejected||0)+1">Reject all</button>
+</div>
+<img id="adimg" src="https://doubleclick.net/pixel.png">
+<script>
+window.__rejected = 0;
+fetch('https://doubleclick.net/fetch-test')
+  .then(()=>{window.__fetch='ok'})
+  .catch(e=>{window.__fetch=String(e && e.message)});
+window.__collect = () => JSON.stringify({
+  guard: !!window.__qzAdblock,
+  blocked: window.__qzAdblock && window.__qzAdblock.blocked,
+  fetch: window.__fetch,
+  adboxDisplay: getComputedStyle(document.getElementById('adbox')).display,
+  cssInjected: !!document.getElementById('__qz_adblock_css'),
+  okLoad: window.__okLoad||0,
+  adLoad: window.__adLoad||0,
+  adErr: window.__adErr||0,
+  rej: window.__rejected||0,
+  bannerDisplay: getComputedStyle(document.getElementById('banner')).display,
+  adimgSrc: document.getElementById('adimg').getAttribute('src'),
+  res: performance.getEntriesByType('resource').map(e=>e.name)
+});
+</script></body></html>
+"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/test.html"):
+            body, ctype = TEST_HTML, "text/html; charset=utf-8"
+        elif self.path.startswith("/ok.css"):
+            body, ctype = b"body{background:rgb(1,2,3)}", "text/css"
+        elif self.path.startswith("/ad.css"):
+            body, ctype = b"body{background:rgb(9,9,9)}", "text/css"
+        else:
+            body, ctype = b"<html><body>blank</body></html>", "text/html"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    if sys.platform != "darwin":
+        print("此脚本仅支持 macOS（Windows 见 docs/adblock-verify.md 手动步骤）")
+        return 2
+    if not os.path.isfile(BIN):
+        print(f"找不到 debug 二进制: {BIN}\n先运行: cargo build --manifest-path src/Cargo.toml")
+        return 2
+    for name in ("easylist.txt", "easyprivacy.txt"):
+        if not os.path.isfile(os.path.join(REAL_RULES, name)):
+            print(
+                f"缺少规则缓存 {os.path.join(REAL_RULES, name)}\n"
+                "先启动一次松针（npm run dev）等后台下载完成后再跑本脚本"
+            )
+            return 2
+
+    # 放 /tmp 下，避免长路径超过 Unix socket 限制导致 launch.sock 绑定失败
+    root = tempfile.mkdtemp(prefix="pinea-adblock-verify-", dir="/tmp")
+    home = os.path.join(root, "home")
+    data = os.path.join(home, "Library", "Application Support", "cn.zhangjh.pinea")
+    rules = os.path.join(data, "adblock")
+    os.makedirs(rules, exist_ok=True)
+    for name in ("easylist.txt", "easyprivacy.txt"):
+        shutil.copy2(os.path.join(REAL_RULES, name), os.path.join(rules, name))
+    # 只往隔离缓存追加测试主机 127.0.0.2，用来验证 <link> 原生拦截；
+    # 页面主框架走 127.0.0.1，脚本守卫不处理 link，所以命中即原生规则生效。
+    with open(os.path.join(rules, "easylist.txt"), "a") as f:
+        f.write("\n||127.0.0.2^\n")
+    now = time.time()
+    for name in ("easylist.txt", "easyprivacy.txt"):
+        os.utime(os.path.join(rules, name), (now, now))
+
+    srv = Server(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    script_path = os.path.join(root, "e2e.txt")
+    with open(script_path, "w") as f:
+        f.write(
+            "\n".join(
+                [
+                    "wait 2500",
+                    "newtab",
+                    "open http://127.0.0.1:8765/blank.html",
+                    # 原生规则列表异步编译，首个标签只用来触发编译
+                    "wait 6000",
+                    "newtab",
+                    "open http://127.0.0.1:8765/test.html",
+                    "wait 6000",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "wait 1000",
+                    "",
+                ]
+            )
+        )
+
+    env = dict(os.environ)
+    env["HOME"] = home
+    env["PINEA_E2E"] = script_path
+    env["PINEA_E2E_NO_MENU"] = "1"
+    proc = subprocess.Popen(
+        [BIN],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+    )
+    lines, deadline = [], time.time() + 40
+    try:
+        for line in proc.stdout:
+            line = line.rstrip()
+            lines.append(line)
+            print(line, flush=True)
+            if "E2E_DONE" in line or time.time() > deadline:
+                break
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        srv.shutdown()
+        srv.server_close()
+        shutil.rmtree(root, ignore_errors=True)
+
+    compiled = any("adblock content rule list compiled" in l for l in lines)
+    failed_compile = any("adblock content rule list compile failed" in l for l in lines)
+    payload = None
+    for line in lines:
+        if line.startswith("E2E_TABEVAL "):
+            raw = line[len("E2E_TABEVAL "):].strip()
+            try:
+                payload = json.loads(json.loads(raw))
+            except Exception:
+                payload = None
+            break
+
+    checks = [
+        ("规则列表编译成功", compiled and not failed_compile),
+        ("脚本守卫已注入", bool(payload and payload.get("guard"))),
+        ("fetch 被脚本守卫拒绝", bool(payload and "Blocked by Pinea" in str(payload.get("fetch")))),
+        ("广告位被 cosmetic 隐藏", bool(payload and payload.get("adboxDisplay") == "none")),
+        ("cosmetic CSS 已注入", bool(payload and payload.get("cssInjected"))),
+        ("Cookie 横幅自动点 Reject", bool(payload and payload.get("rej", 0) >= 1)),
+        ("原生规则放行对照请求", bool(payload and payload.get("okLoad") == 1)),
+        ("原生规则拦截测试请求", bool(payload and payload.get("adLoad") == 0 and payload.get("adErr") == 1)),
+        (
+            "被拦资源未进入 resource 列表",
+            bool(payload and not any("127.0.0.2:8765/ad.css" in u for u in payload.get("res", []))),
+        ),
+    ]
+    print("\n=== 判定 ===")
+    ok = True
+    for name, passed in checks:
+        print(("PASS  " if passed else "FAIL  ") + name)
+        ok = ok and passed
+    if not payload:
+        print("未取到 E2E_TABEVAL 结果，检查应用是否正常启动")
+        ok = False
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -513,32 +513,45 @@ impl RuleSet {
     }
 
     /// WKContentRuleList JSON for macOS native blocking. One rule per blocked
-    /// host (subdomain-aware url-filter), exceptions first with ignore
-    /// action. WebKit caps a list at 150k rules; host rules from
-    /// EasyList+EasyPrivacy are well under that.
+    /// host (subdomain-aware url-filter). WebKit's url-filter regex subset
+    /// rejects alternation (`|` -> "Disjunctions are not supported yet"),
+    /// which failed the whole list compile, so the host boundary is matched
+    /// with a character class instead. Exceptions go AFTER block rules:
+    /// ignore-previous-rules only cancels earlier rules in the same list.
+    /// WebKit caps a list at ~150k rules; EasyList+EasyPrivacy are well under.
     pub fn content_rule_list_json(&self) -> String {
         let mut rules: Vec<serde_json::Value> = Vec::new();
-        for host in self.exception_hosts.iter().take(20_000) {
-            rules.push(serde_json::json!({
-                "trigger": {"url-filter": format!("^https?://([^/]+\\.)?{}([/:?#]|$)", regex_escape(host))},
-                "action": {"type": "ignore-previous-rules"}
-            }));
-        }
         let mut hosts: Vec<&String> = self.blocked_hosts.iter().collect();
         hosts.sort();
         for host in hosts.into_iter().take(120_000) {
             rules.push(serde_json::json!({
-                "trigger": {"url-filter": format!("^https?://([^/]+\\.)?{}([/:?#]|$)", regex_escape(host)),
+                "trigger": {"url-filter": host_url_filter(host),
                             "resource-type": ["image","script","style-sheet","font","media","raw","svg-document","ping","websocket","other"]},
                 "action": {"type": "block"}
+            }));
+        }
+        let mut exceptions: Vec<&String> = self.exception_hosts.iter().collect();
+        exceptions.sort();
+        for host in exceptions.into_iter().take(20_000) {
+            rules.push(serde_json::json!({
+                "trigger": {"url-filter": host_url_filter(host)},
+                "action": {"type": "ignore-previous-rules"}
             }));
         }
         serde_json::Value::Array(rules).to_string()
     }
 }
 
+/// url-filter for a host, matching the host itself and its subdomains.
+/// Note: no `|` alternation (unsupported by WebKit content blockers); the
+/// host boundary `[/:?#]` is always present because HTTP(S) URLs have at
+/// least a `/` after the authority.
+fn host_url_filter(host: &str) -> String {
+    format!("^https?://([^/]+\\.)?{}[/:?#]", regex_escape(host))
+}
+
 fn regex_escape(s: &str) -> String {
-    s.replace('.', "\\.").replace('-', "\\-")
+    s.replace('.', "\\.")
 }
 
 /// Rule lists fetched and cached under the app data dir.
@@ -660,8 +673,43 @@ example.com#@#.not-this
         let json = rs.content_rule_list_json();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let arr = v.as_array().unwrap();
-        assert!(arr.iter().any(|r| r["action"]["type"] == "ignore-previous-rules"));
-        assert!(arr.iter().any(|r| r["action"]["type"] == "block"
-            && r["trigger"]["url-filter"].as_str().unwrap().contains("ads\\.example\\.com")));
+        let block_idx = arr
+            .iter()
+            .position(|r| {
+                r["action"]["type"] == "block"
+                    && r["trigger"]["url-filter"]
+                        .as_str()
+                        .unwrap()
+                        .contains("ads\\.example\\.com")
+            })
+            .expect("缺少 ads.example.com 的 block 规则");
+        // ignore-previous-rules 只对排在它之前的规则生效，例外必须排在拦截之后
+        let exc_idx = arr
+            .iter()
+            .position(|r| {
+                r["action"]["type"] == "ignore-previous-rules"
+                    && r["trigger"]["url-filter"]
+                        .as_str()
+                        .unwrap()
+                        .contains("allowed\\.ads\\.example\\.com")
+            })
+            .expect("缺少 allowed.ads.example.com 的例外规则");
+        assert!(block_idx < exc_idx, "例外规则必须排在 block 规则之后");
+        // WebKit 内容拦截器不支持正则 `|` 交替，出现即整表编译失败
+        for r in arr {
+            let f = r["trigger"]["url-filter"].as_str().unwrap();
+            assert!(!f.contains('|'), "url-filter 含 WebKit 不支持的交替: {f}");
+            assert!(!f.contains("\\-"), "url-filter 含多余转义: {f}");
+        }
+    }
+
+    #[test]
+    fn host_url_filter_matches_host_and_subdomains() {
+        let f = host_url_filter("doubleclick.net");
+        assert_eq!(f, "^https?://([^/]+\\.)?doubleclick\\.net[/:?#]");
+        // 子域可选组 + 主机边界字符类；无 `|` 交替（WebKit 不支持）
+        assert!(!f.contains('|'));
+        // 真实 JSON 不含多余转义（WebKit 严格解析 `\-` 之外的转义）
+        assert!(!f.contains("\\-"));
     }
 }
