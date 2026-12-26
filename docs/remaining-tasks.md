@@ -193,9 +193,10 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 - [ ] 建立「所有 / 条件适用 / 手动 / 关闭」四态激活配置与能力白名单（网络拦截、脚本注入、读页面、系统动作），支持资源面板单独记账与一键熔断；后续模块复用此框架。
 
 ### P2-2 广告与追踪拦截
-- [ ] adblock-rust + EasyList/EasyPrivacy 规则加载与更新；Windows 走 WebView2 请求拦截，macOS 走 `WKContentRuleList`（单列表上限 15 万条）。
-- [ ] Cookie 弹窗自动拒绝，误杀回归（登录/支付流程可用）。
-- 依赖：P2-1；无痕工作区照常启用拦截。
+- [x] 第一阶段（脚本级守卫，2026-12-26）：内置保守种子名单（主要广告网络/分析追踪域名），document-start 注入拦截 fetch/XHR/sendBeacon 与动态插入的 img/iframe/script，cosmetic 广告位隐藏，Cookie 横幅自动点「拒绝」或隐藏；设置页开关 + 放行站点名单，无痕工作区照常启用，OAuth/支付弹窗不拦截。
+- [ ] 第二阶段（平台原生拦截）：adblock-rust + EasyList/EasyPrivacy 规则加载与更新；Windows 走 WebView2 请求拦截，macOS 走 `WKContentRuleList`（单列表上限 15 万条）。脚本级守卫挡不住静态 HTML 里的首屏广告请求，原生拦截补齐这一层。
+- [ ] 误杀回归（登录/支付流程可用）：20 站清单逐站验证拦截开启时登录/支付/视频不受影响，命中误杀先加放行名单再修规则。
+- 依赖：P2-1 模块框架仍未做，第一阶段先以设置开关+放行名单落地；后续模块复用时再抽框架。
 
 ### P2-3 Windows M5 回归
 - [ ] 按 `mvp-phase1.md` 的平台顺序，在 Windows 节点回归拦截实现与误杀清单；macOS 同步验收。
