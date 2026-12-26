@@ -61,6 +61,126 @@ pub fn capture_baseline() {
     *baseline().lock().unwrap() = set;
 }
 
+/// Proportional/private resident bytes for one process.
+///
+/// Summing RSS across the process tree double-counts shared pages (engine
+/// DLLs/frameworks mapped into every renderer), which inflated the budget
+/// panel to ~1.7x the real footprint in the 2026-12-25 dev1 benchmark and
+/// made the memory-budget trigger fire earlier than designed. Each platform
+/// has a resident measure that does not double-count:
+/// - Linux: `Pss` from `/proc/<pid>/smaps_rollup` (shared pages split
+///   proportionally, so the tree sum is the true total).
+/// - Windows: private working set via `QueryWorkingSetEx` (valid pages whose
+///   Shared bit is clear) — the Task Manager "Memory" column.
+/// - macOS: `ri_phys_footprint` via `proc_pid_rusage` — the Activity Monitor
+///   "Memory" column.
+/// Falls back to RSS (`rss_fallback`) when the platform call fails, so the
+/// panel degrades to the old estimate instead of reading zero.
+fn private_memory_bytes(pid: u32, rss_fallback: u64) -> u64 {
+    platform_private_memory(pid, rss_fallback).unwrap_or(rss_fallback)
+}
+
+/// Parse the `Pss:` line (kB) out of `smaps_rollup` content.
+#[cfg(any(target_os = "linux", test))]
+fn parse_pss_kb(rollup: &str) -> Option<u64> {
+    rollup.lines().find_map(|line| {
+        let rest = line.strip_prefix("Pss:")?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn platform_private_memory(pid: u32, _rss_fallback: u64) -> Option<u64> {
+    let rollup = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    parse_pss_kb(&rollup).map(|kb| kb * 1024)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_private_memory(pid: u32, _rss_fallback: u64) -> Option<u64> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
+    }
+    // rusage_info_v4 (RUSAGE_INFO_V4 = 4): ri_uuid[16] followed by u64 fields
+    // ri_user_time, ri_system_time, ri_pkg_idle_wkups, ri_interrupt_wkups,
+    // ri_pageins, ri_wired_size, ri_resident_size, ri_phys_footprint, ...
+    // so phys_footprint sits at byte offset 16 + 7*8 = 72 (u64 index 9).
+    let mut buf = [0u64; 128];
+    let rc = unsafe { proc_pid_rusage(pid as i32, 4, buf.as_mut_ptr() as *mut c_void) };
+    if rc == 0 && buf[9] > 0 {
+        Some(buf[9])
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn platform_private_memory(pid: u32, rss_fallback: u64) -> Option<u64> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct WsExInfo {
+        virtual_address: *mut c_void,
+        flags: usize,
+    }
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn QueryWorkingSetEx(process: *mut c_void, info: *mut WsExInfo, cb: u32) -> i32;
+        fn GetSystemInfo(info: *mut u8);
+    }
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_VM_READ: u32 = 0x0010;
+    // PSAPI_WORKING_SET_EX_BLOCK flag bits: Valid:1, ShareCount:3,
+    // Win32Protection:11, Shared:1, ... so Shared is bit 15.
+    const FLAG_VALID: usize = 1;
+    const FLAG_SHARED: usize = 1 << 15;
+    unsafe {
+        // SYSTEM_INFO: dwPageSize is the u32 at byte offset 4.
+        let mut sysinfo = [0u8; 64];
+        GetSystemInfo(sysinfo.as_mut_ptr());
+        let page_size = u32::from_ne_bytes(sysinfo[4..8].try_into().ok()?) as u64;
+        if page_size == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        // Size the buffer from the RSS estimate; entries past the working
+        // set come back with Valid clear. Grow on failure (the set can grow
+        // between the RSS sample and this call).
+        let mut capacity = (rss_fallback / page_size) as usize + 1024;
+        let mut result = None;
+        for _ in 0..4 {
+            let mut entries: Vec<WsExInfo> = (0..capacity)
+                .map(|_| WsExInfo {
+                    virtual_address: std::ptr::null_mut(),
+                    flags: 0,
+                })
+                .collect();
+            let cb = (capacity * std::mem::size_of::<WsExInfo>()) as u32;
+            if QueryWorkingSetEx(handle, entries.as_mut_ptr(), cb) != 0 {
+                let private_pages = entries
+                    .iter()
+                    .filter(|e| e.flags & FLAG_VALID != 0 && e.flags & FLAG_SHARED == 0)
+                    .count() as u64;
+                if private_pages > 0 {
+                    result = Some(private_pages * page_size);
+                }
+                break;
+            }
+            capacity *= 2;
+        }
+        CloseHandle(handle);
+        result
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn platform_private_memory(_pid: u32, _rss_fallback: u64) -> Option<u64> {
+    None
+}
+
 pub fn memory_stats() -> MemStats {
     let mut sys = sys_mutex().lock().unwrap();
     // `refresh_processes` does not request cmd line; renderer detection needs it.
@@ -111,13 +231,16 @@ pub fn memory_stats() -> MemStats {
     let mut renderers: Vec<(Pid, u64, u64)> = Vec::new();
     for pid in &picked {
         if let Some(p) = sys.process(*pid) {
-            total += p.memory();
+            // Private/proportional resident bytes, not RSS: summing RSS
+            // double-counts shared engine pages in every renderer.
+            let mem = private_memory_bytes(pid.as_u32(), p.memory());
+            total += mem;
             cpu += p.cpu_usage();
             if *pid == me {
-                self_bytes = p.memory();
+                self_bytes = mem;
             }
             if is_renderer_process(p) {
-                renderers.push((*pid, p.start_time(), p.memory()));
+                renderers.push((*pid, p.start_time(), mem));
             }
         }
     }
@@ -314,6 +437,78 @@ fn over_budget_candidate(
                 .then_with(|| ib.as_str().cmp(ia.as_str()))
         })
         .map(|(id, _)| id.clone())
+}
+
+/// Least valuable loaded tab to cold-store before activating another one.
+/// Same exemptions as the cap sweep (active tab, GC Roots), plus the tab
+/// being activated itself. Largest effective idle wins, so recently restored
+/// tabs (inside their grace window) are reaped last.
+fn cap_candidate(core: &Core, now: i64, activating: &str, wl: &[String]) -> Option<String> {
+    let active = core.active_id();
+    core.tabs
+        .iter()
+        .filter(|(id, rt)| {
+            rt.label.is_some()
+                && id.as_str() != activating
+                && active.as_deref() != Some(id.as_str())
+                && root_reason(core, id.as_str(), rt, active.as_deref(), wl).is_none()
+        })
+        .max_by(|(ia, ra), (ib, rb)| {
+            effective_idle(core, ia.as_str(), ra, now)
+                .cmp(&effective_idle(core, ib.as_str(), rb, now))
+                .then_with(|| ib.as_str().cmp(ia.as_str()))
+        })
+        .map(|(id, _)| id.clone())
+}
+
+/// Enforce the loaded-tab cap synchronously before a cold tab's webview is
+/// created. The GC tick alone cannot bound the peak: it runs every 4s and
+/// the budget sweep reaps at most one tab per 15s cooldown, so activating
+/// cold tabs in quick succession (2026-12-25 benchmark: 26 restores) pushed
+/// the process count and footprint far past the cap before reclamation
+/// caught up. Reaping here, before creation, keeps loaded <= cap at all
+/// times unless every other loaded tab is a GC Root. Returns tabs reaped.
+pub fn enforce_cap_before_activation(shell: &Shell, activating: &str) -> usize {
+    let mut reaped = 0usize;
+    // Bounded: each iteration cold-stores one tab or stops.
+    for _ in 0..64 {
+        let candidate = {
+            let st = shell.state();
+            let core = st.0.lock().unwrap();
+            let settings = load_settings(&core.db);
+            let loaded = core.tabs.values().filter(|rt| rt.label.is_some()).count();
+            if loaded < settings.loaded_cap as usize {
+                None
+            } else {
+                cap_candidate(&core, now_ms(), activating, &settings.whitelist)
+            }
+        };
+        let Some(id) = candidate else { break };
+        if !make_cold(shell, &id) {
+            // e.g. the Windows incognito keeper: make_cold refuses, and
+            // retrying would spin. Leave the cap exceeded rather than block
+            // the activation the user asked for.
+            break;
+        }
+        reaped += 1;
+        // Clear workspace active pointers at the reaped tab, mirroring the
+        // GC tick, so a workspace does not point at a cold tab.
+        let st = shell.state();
+        let mut core = st.0.lock().unwrap();
+        let mut cleared: Vec<String> = Vec::new();
+        for (ws, act) in core.active.iter_mut() {
+            if act.as_deref() == Some(id.as_str()) {
+                *act = None;
+                cleared.push(ws.clone());
+            }
+        }
+        for ws in cleared {
+            if ws != INCOGNITO_WS {
+                let _ = set_setting(&core.db, "last_active", &format!("{ws}|"));
+            }
+        }
+    }
+    reaped
 }
 
 pub fn root_reason(core: &Core, id: &str, rt: &Runtime, active: Option<&str>, wl: &[String]) -> Option<String> {
@@ -1215,6 +1410,79 @@ mod tests {
         assert_eq!(
             effective_idle(&core, "t1", core.tabs.get("t1").unwrap(), now),
             15 * 60_000
+        );
+    }
+
+    #[test]
+    fn parse_pss_reads_rollup_line() {
+        let rollup = "Rss:              348248 kB\nPss:              270112 kB\nPss_Anon:         200000 kB\nShared_Clean:      60000 kB\n";
+        assert_eq!(parse_pss_kb(rollup), Some(270112));
+        assert_eq!(parse_pss_kb("Rss: 1 kB\n"), None);
+        assert_eq!(parse_pss_kb(""), None);
+    }
+
+    #[test]
+    fn private_memory_of_self_is_positive_and_bounded() {
+        // On every supported platform the private/proportional measure of
+        // this test process must exist and not exceed a generous RSS bound.
+        // A bogus FFI offset or bit position would read garbage here.
+        let rss_bound = 4u64 * 1024 * 1024 * 1024;
+        let bytes = private_memory_bytes(std::process::id(), rss_bound);
+        assert!(bytes > 0, "private memory read as zero");
+        assert!(bytes <= rss_bound, "private memory {bytes} over bound");
+    }
+
+    #[test]
+    fn cap_candidate_skips_active_roots_and_activating() {
+        let (mut core, ws) = seeded_core();
+        let now = 1_800_000_000_000;
+
+        let mut active_rt = rt_for(&core, "t1", "live", Some("w1"));
+        active_rt.hidden_since = Some(now - 60 * 60_000);
+        core.tabs.insert("t1".into(), active_rt);
+        core.active.insert(ws, Some("t1".into()));
+
+        // Longest idle, but pinned: a Root, never the candidate.
+        core.db
+            .execute("UPDATE nodes SET pinned = 1 WHERE id = 't4'", [])
+            .unwrap();
+        let mut pinned_rt = rt_for(&core, "t4", "live", Some("w4"));
+        pinned_rt.hidden_since = Some(now - 60 * 60_000);
+        core.tabs.insert("t4".into(), pinned_rt);
+
+        // Plain idle tab: the only eligible candidate.
+        let mut idle_rt = rt_for(&core, "t2", "warm", Some("w2"));
+        idle_rt.hidden_since = Some(now - 20 * 60_000);
+        core.tabs.insert("t2".into(), idle_rt);
+
+        assert_eq!(
+            cap_candidate(&core, now, "t3", &[]).as_deref(),
+            Some("t2")
+        );
+        // The tab being activated is never reaped to make room for itself.
+        assert!(cap_candidate(&core, now, "t2", &[]).is_none());
+    }
+
+    #[test]
+    fn cap_candidate_reaps_oldest_before_recently_restored() {
+        let (mut core, ws) = seeded_core();
+        let now = 1_800_000_000_000;
+        core.active.insert(ws, Some("t3".into()));
+
+        let mut old_rt = rt_for(&core, "t1", "live", Some("w1"));
+        old_rt.hidden_since = Some(now - 30 * 60_000);
+        core.tabs.insert("t1".into(), old_rt);
+
+        // Hidden just as long, but restored a minute ago: grace protects it
+        // during a rapid restore sequence.
+        let mut fresh_rt = rt_for(&core, "t2", "live", Some("w2"));
+        fresh_rt.hidden_since = Some(now - 30 * 60_000);
+        fresh_rt.restored_at = now - 60_000;
+        core.tabs.insert("t2".into(), fresh_rt);
+
+        assert_eq!(
+            cap_candidate(&core, now, "t3", &[]).as_deref(),
+            Some("t1")
         );
     }
 }
