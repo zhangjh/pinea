@@ -855,6 +855,10 @@ fn create_webview(
         let st = shell.state();
         let core = st.0.lock().unwrap();
         let settings = load_settings(&core.db);
+        crate::adblock::set_live_settings(
+            settings.adblock_enabled,
+            settings.adblock_allowlist.clone(),
+        );
         (
             core.sidebar_w,
             core.ui_zoom,
@@ -4061,6 +4065,10 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
                 core.sidebar_w = SIDEBAR_W * ui_zoom;
             }
         }
+        // Native interception consults the live cache per request, so a
+        // toggle/allowlist change applies to already-open tabs.
+        let now = load_settings(&core.db);
+        crate::adblock::set_live_settings(now.adblock_enabled, now.adblock_allowlist);
         // Apply retention immediately so shrinking the window is observable.
         prune_history(&core.db, history_days);
     }
