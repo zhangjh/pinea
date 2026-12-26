@@ -28,7 +28,8 @@ fn is_engine_name(name: &str) -> bool {
 /// per loaded tab (plus any cross-site subframes).
 fn is_renderer_process(p: &sysinfo::Process) -> bool {
     let name = p.name().to_string_lossy();
-    if name.contains("WebContent") || name.contains("WebKitWebProcess") {
+    // Linux comm is truncated to 15 chars: "WebKitWebProces".
+    if name.contains("WebContent") || name.contains("WebKitWebProces") {
         return true;
     }
     p.cmd()
@@ -285,6 +286,24 @@ fn whitelist_match(url: &str, list: &[String]) -> bool {
 /// Protection window after a tab is rebuilt from its cold descriptor, so the
 /// GC cannot immediately reap the tab the user just reopened.
 pub const RESTORE_GRACE_MS: i64 = 10 * 60_000;
+
+/// Hard deadline slack past `cold_min`: protection bonuses (restore grace,
+/// visit/access/reload-cost keep) may order reaps and delay the timer path,
+/// but a tab hidden for `cold_min` + this slack is cold-stored regardless.
+/// Without the deadline, a restored runaway page stayed loaded for the
+/// whole grace + cold window (2026-12-25 benchmark: hidden 200s at an
+/// accelerated cold_min=2, PSS 1877MB, loaded=5; production cold_min=15
+/// would retain it ~20min). Per-tab CPU attribution is not available to
+/// reap it sooner: no engine exposes a tab->renderer-pid mapping, and
+/// WebKit process-pool reuse breaks creation-order pairing (observed on
+/// dev1: the hottest renderer was not the most recently created tab's).
+pub const COLD_DEADLINE_SLACK_MS: i64 = 60_000;
+
+/// Whether a hidden tab is due for cold storage: effective idle past the
+/// cold threshold, or raw hidden time past the hard deadline.
+fn cold_due(eff_idle_ms: i64, idle_ms: i64, cold_ms: i64) -> bool {
+    eff_idle_ms >= cold_ms || idle_ms >= cold_ms + COLD_DEADLINE_SLACK_MS
+}
 
 /// Minimum gap between budget-driven reaps. macOS tears down WebContent
 /// asynchronously, so the measured total can still read over budget right
@@ -948,7 +967,7 @@ fn gc_tick(shell: &Shell) {
             } else {
                 state_now == "live" || state_now == "warm" || warmed_now
             };
-            if cold_ready && eff >= cold_ms && !root {
+            if cold_ready && cold_due(eff, idle, cold_ms) && !root {
                 to_cold.push(id.clone());
             }
         }
@@ -1484,5 +1503,17 @@ mod tests {
             cap_candidate(&core, now, "t3", &[]).as_deref(),
             Some("t1")
         );
+    }
+
+    #[test]
+    fn cold_due_timer_path_and_hard_deadline() {
+        let cold = 15 * 60_000;
+        // Timer path: effective idle past threshold.
+        assert!(cold_due(cold, cold, cold));
+        assert!(!cold_due(cold - 1, cold - 1, cold));
+        // Grace/keep bonuses hold effective idle negative, but the hard
+        // deadline still reaps at cold_min + slack.
+        assert!(!cold_due(-600_000, cold + COLD_DEADLINE_SLACK_MS - 1, cold));
+        assert!(cold_due(-600_000, cold + COLD_DEADLINE_SLACK_MS, cold));
     }
 }
