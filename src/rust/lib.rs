@@ -1,3 +1,4 @@
+mod adblock;
 mod browser;
 mod cache;
 mod chrome_import;
