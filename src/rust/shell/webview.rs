@@ -1285,7 +1285,7 @@ fn windows_request_type(
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => Some("font"),
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => Some("script"),
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => Some("stylesheet"),
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XMLHTTPREQUEST
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
         | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => Some("xmlhttprequest"),
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => Some("websocket"),
         _ => Some("other"),
@@ -1322,14 +1322,18 @@ fn install_windows_adblock(
             }
             let url = uri.to_string().unwrap_or_default();
             windows_sys::Win32::System::Com::CoTaskMemFree(uri.as_ptr() as *const _);
-            let ctx = args.ResourceContext().unwrap_or(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+            if args.ResourceContext(&mut ctx).is_err() {
+                return Ok(());
+            }
             let Some(req_type) = windows_request_type(ctx) else {
                 return Ok(());
             };
             let page = page_url.lock().map(|u| u.clone()).unwrap_or_default();
             if crate::adblock::should_block(&url, &page, req_type) {
+                let no_body: Option<&windows::Win32::System::Com::IStream> = None;
                 if let Ok(resp) = environment.CreateWebResourceResponse(
-                    None,
+                    no_body,
                     403,
                     PCWSTR(HSTRING::from("Blocked by Pinea").as_ptr()),
                     PCWSTR(HSTRING::from("").as_ptr()),

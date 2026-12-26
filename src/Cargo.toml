@@ -60,3 +60,6 @@ webview2-com = "0.39"
 # re-export the loader free functions).
 webview2-com-sys = "0.39"
 windows-core = "0.62"
+# 同版本 windows crate（webview2-com-sys 传递依赖），用于传递无响应体的
+# IStream 空参数给 CreateWebResourceResponse。
+windows = { version = "0.62", features = ["Win32_System_Com"] }
