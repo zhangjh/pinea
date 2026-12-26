@@ -851,9 +851,10 @@ fn create_webview(
     zoom: f64,
     visible: bool,
 ) -> Result<(), String> {
-    let (sidebar_w, ui_zoom, page_scale, incognito, script_opened, overlay) = {
+    let (sidebar_w, ui_zoom, page_scale, incognito, script_opened, overlay, adblock_js) = {
         let st = shell.state();
         let core = st.0.lock().unwrap();
+        let settings = load_settings(&core.db);
         (
             core.sidebar_w,
             core.ui_zoom,
@@ -861,6 +862,11 @@ fn create_webview(
             core.is_incognito_tab(id),
             core.tabs.get(id).map(|rt| rt.script_opened).unwrap_or(false),
             core.overlay,
+            crate::adblock::guard_script(
+                settings.adblock_enabled,
+                url,
+                &settings.adblock_allowlist,
+            ),
         )
     };
     let bounds = bounds_for(shell, sidebar_w, ui_zoom);
@@ -878,6 +884,7 @@ fn create_webview(
         close_token: close_token.clone(),
         script_opened,
         bounds,
+        adblock_js,
     };
     let build_label = label.to_string();
     let a = shell.clone();
@@ -3998,6 +4005,8 @@ pub struct SettingsPatch {
     pub search_engine: Option<String>,
     pub history_days: Option<u32>,
     pub font_size: Option<String>,
+    pub adblock_enabled: Option<bool>,
+    pub adblock_allowlist: Option<Vec<String>>,
 }
 
 pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, String> {
@@ -4028,6 +4037,20 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
         let _ = set_setting(&core.db, "search_engine", &engine);
         let _ = set_setting(&core.db, "history_days", &history_days.to_string());
         let _ = set_setting(&core.db, "font_size", &font_size);
+        if let Some(on) = patch.adblock_enabled {
+            let _ = set_setting(&core.db, "adblock_enabled", if on { "1" } else { "0" });
+        }
+        if let Some(list) = &patch.adblock_allowlist {
+            let cleaned: Vec<String> = list
+                .iter()
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .take(200)
+                .collect();
+            if let Ok(json) = serde_json::to_string(&cleaned) {
+                let _ = set_setting(&core.db, "adblock_allowlist", &json);
+            }
+        }
         if font_changed {
             // Shell zoom drives both the UI's typography/spacing and the bounds
             // of child page webviews, so update the cached layout zoom together.
