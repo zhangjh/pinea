@@ -194,7 +194,7 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 
 ### P2-2 广告与追踪拦截
 - [x] 第一阶段（脚本级守卫，2026-12-26）：内置保守种子名单（主要广告网络/分析追踪域名），document-start 注入拦截 fetch/XHR/sendBeacon 与动态插入的 img/iframe/script，cosmetic 广告位隐藏，Cookie 横幅自动点「拒绝」或隐藏；设置页开关 + 放行站点名单，无痕工作区照常启用，OAuth/支付弹窗不拦截。
-- [ ] 第二阶段（平台原生拦截）：adblock-rust + EasyList/EasyPrivacy 规则加载与更新；Windows 走 WebView2 请求拦截，macOS 走 `WKContentRuleList`（单列表上限 15 万条）。脚本级守卫挡不住静态 HTML 里的首屏广告请求，原生拦截补齐这一层。
+- [x] 第二阶段（平台原生拦截，2026-12-26 代码完成、真机待验）：EasyList/EasyPrivacy 下载缓存（7 天更新、校验后原子替换，失败保留旧缓存）；自研规则解析（||host^、@@例外、通配片段、generic/站点 cosmetic；regex/scriptlet/受限规则跳过不放大）；Windows WebView2 WebResourceRequested 原生拦截（403 合成响应）；macOS WKContentRuleList 编译缓存后挂到每个标签配置；cosmetic 全量分块注入。实测规则规模（2026-12-26 列表）：EasyPrivacy 主机规则约 7.8k、EasyList generic cosmetic 约 13k。
 - [ ] 误杀回归（登录/支付流程可用）：20 站清单逐站验证拦截开启时登录/支付/视频不受影响，命中误杀先加放行名单再修规则。
 - 依赖：P2-1 模块框架仍未做，第一阶段先以设置开关+放行名单落地；后续模块复用时再抽框架。
 
