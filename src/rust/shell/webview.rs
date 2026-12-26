@@ -797,6 +797,8 @@ pub struct TabSpec {
     pub script_opened: bool,
     /// Child webview bounds in logical pixels.
     pub bounds: (f64, f64, f64, f64),
+    /// Adblock guard script for this page, when blocking applies.
+    pub adblock_js: Option<String>,
 }
 
 /// Tab webview: engine-clean remote page. No IPC handler (so no `window.ipc`),
@@ -817,6 +819,7 @@ pub fn build_tab_webview(
         close_token,
         script_opened,
         bounds,
+        adblock_js,
     } = spec;
     let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
     let (bx, by, bw, bh) = bounds;
@@ -836,6 +839,9 @@ pub fn build_tab_webview(
         // fallback path where no custom configuration could be built.
         .with_incognito(incognito)
         .with_devtools(true);
+    if let Some(js) = adblock_js {
+        builder = builder.with_initialization_script(js);
+    }
 
     #[cfg(not(target_os = "windows"))]
     {
