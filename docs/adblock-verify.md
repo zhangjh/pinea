@@ -45,23 +45,21 @@ python3 scripts/verify-adblock.py
 - 在 `/tmp` 下建隔离 HOME 启动 `src/target/debug/pinea`，不读写真实数据目录；从真实目录复制规则缓存。
 - 只向隔离缓存追加测试规则 `||127.0.0.2^`（真实缓存不动）。
 - 本地 HTTP 页面含：`fetch('https://doubleclick.net/...')`、`.ad-banner` 广告位、Cookie 横幅 + Reject 按钮，以及两个 `<link rel=stylesheet>`——`127.0.0.1:8765/ok.css`（对照）与 `127.0.0.2:8765/ad.css`（测试）。`<link>` 不受脚本守卫处理，命中即证明原生规则生效。
-- 通过 `PINEA_E2E` 开两个标签：第一个触发规则异步编译，等待 6 秒后第二个标签才挂载编译好的规则列表。
+- 通过 `PINEA_E2E` 开两个标签：第一个标签创建时触发规则异步编译，等待 6 秒后在同一个标签内导航到测试页（验证编译完成后给**已有标签**补挂）；再新开第二个标签（验证编译完成后新建标签）。
+- 两个阶段均断言 8 项：脚本守卫、fetch 拒绝、cosmetic 隐藏、CSS 注入、Cookie 横幅、对照资源加载、原生拦截、被拦资源未入 resource 列表；加编译成功共 17 项。
 
 期望输出关键行：
 
 ```text
 pinea: adblock content rule list compiled (22161401 bytes)
 E2E_TABEVAL "{\"guard\":true,\"blocked\":2,\"fetch\":\"Blocked by Pinea adblock\",\"adboxDisplay\":\"none\",\"cssInjected\":true,\"okLoad\":1,\"adLoad\":0,\"adErr\":1,\"rej\":1,...}"
+E2E_TABEVAL "{\"guard\":true,...同类结果...}"
 === 判定 ===
 PASS  规则列表编译成功
-PASS  脚本守卫已注入
-PASS  fetch 被脚本守卫拒绝
-PASS  广告位被 cosmetic 隐藏
-PASS  cosmetic CSS 已注入
-PASS  Cookie 横幅自动点 Reject
-PASS  原生规则放行对照请求
-PASS  原生规则拦截测试请求
-PASS  被拦资源未进入 resource 列表
+PASS  编译前已创建的首标签（补挂）：脚本守卫已注入
+...（该阶段共 8 项）
+PASS  编译后新建标签：脚本守卫已注入
+...（该阶段共 8 项）
 ```
 
 说明：编译字节数随规则缓存变化；全量 EasyList + EasyPrivacy 约 22MB，若只有几万字节通常说明缓存未加载（只剩种子名单）。退出码 0 即全部通过。
@@ -100,7 +98,7 @@ fetch('https://doubleclick.net/x')
    pinea: adblock content rule list compiled (<字节数> bytes)
    ```
    出现 `adblock content rule list compile failed: ...` 即整表失效，需按错误修 `content_rule_list_json`。
-2. **等日志出现后新开标签**再验证。规则列表异步编译，首启标签和启动恢复的标签创建时列表还没编译完，不挂载原生规则（只有脚本守卫）；此后新开的标签才带原生规则。
+2. 规则列表异步编译；编译完成时会给当时所有已打开且未放行的标签补挂规则列表（含首启标签和启动恢复的标签），此后新开标签也会直接挂载。注意：补挂前页面已加载的资源不会回溯拦截，补挂后刷新或重新导航即可生效。
 3. 在新标签打开含广告的页面，DevTools Console 检查：
    ```js
    performance.getEntriesByType('resource')
@@ -142,7 +140,7 @@ Windows 节点验证（本次未在 Windows 实机执行）：
 | 页面无 `window.__qzAdblock` | 开关关闭 / 当前站点在放行名单 / 标签是改设置前开的 / 无痕误判 | 确认设置，新开标签再测 |
 | 有守卫但无 `compiled` 日志 | 未从终端启动看不到 stderr；或还没创建任何标签；或规则编译失败 | 终端启动并开一个标签；搜 `compile failed` |
 | `compiled` 字节数很小 | 规则缓存缺失或校验失败，只剩种子名单 | 检查缓存文件大小与 `Adblock` 头；重启后再看 |
-| 日志已编译但原生拦截无效 | 验证的是编译完成前创建/恢复的旧标签；请求是顶层导航或同站；测试主机为无点单标签（规则解析会跳过） | 新开标签；用跨站子资源验证 |
+| 日志已编译但原生拦截无效 | 补挂前该页已加载的资源不会回溯拦截；请求是顶层导航或同站；测试主机为无点单标签（规则解析会跳过） | 刷新页面或重新导航；用跨站子资源验证 |
 | 规则更新不生效 | 新规则设计为下次启动生效 | 重启松针 |
 | `compile failed: Disjunctions are not supported yet` | `url-filter` 含 WebKit 不支持的正则语法（如 `\|` 交替） | 检查 `host_url_filter`，跑 `cargo test adblock` |
 | Windows 拦截请求无 403 | 放行/关闭开关；WebView2 运行时过旧；请求同站被跳过 | 新开标签复测；查设置与 `should_block` 逻辑 |
@@ -153,5 +151,5 @@ Windows 节点验证（本次未在 Windows 实机执行）：
 - 只实现 EasyList/EasyPrivacy 的常用子集：`||host^`、`@@` 例外、`##` generic/站点 cosmetic、部分片段规则；`$domain=`、`first-party`、`~third-party`、regex、scriptlet、`#@#` 等跳过不应用（宁可不拦，不可误杀）。
 - macOS 原生层只生成 host 规则与例外；片段规则仅在 Windows `should_block` 中生效，脚本守卫只拦内置种子名单。
 - Cookie 横幅处理为启发式（匹配 reject/拒绝类按钮或隐藏整块），不保证覆盖所有站点。
-- 无痕工作区照常启用；页面 `window.open` 打开的弹窗/登录窗口是独立标签，同样受拦截（当前代码未按弹窗类型豁免），若遇 OAuth/支付误杀先加放行站点。
-- 规则缓存 7 天刷新一次；刷新后需重启生效。
+- 无痕工作区照常启用；`window.open` 打开的无尺寸新标签同样受拦截并注入脚本守卫；有尺寸的 OAuth/支付弹窗不注入脚本守卫，Windows 也不走原生拦截，macOS 会随父 webview 配置继承原生规则列表。若遇登录/支付误杀，先把站点加入放行站点。
+- 规则缓存 7 天刷新一次，刷新后需重启生效；每次启动会重新编译全量规则列表（未复用 WKContentRuleListStore 磁盘编译缓存），编译完成前仅脚本守卫生效。

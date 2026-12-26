@@ -375,6 +375,8 @@ function installMock(page, snapshot, opts = {}) {
           if (patch.searchEngine != null) st.search_engine = patch.searchEngine;
           if (patch.historyDays != null) st.history_days = patch.historyDays;
           if (patch.fontSize != null) st.font_size = patch.fontSize;
+          if (patch.adblockEnabled != null) st.adblock_enabled = patch.adblockEnabled;
+          if (patch.adblockAllowlist != null) st.adblock_allowlist = patch.adblockAllowlist;
           return clone(state.snapshot);
         },
         default_browser_status: () => clone(state.defaultBrowser),

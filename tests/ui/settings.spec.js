@@ -1,5 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const h = require('./helpers');
+const { makeSnapshot } = require('./fixtures');
 const { boot, lastCall, callsOf, pushSnapshot } = h;
 
 test.describe('设置页', () => {
@@ -64,6 +65,43 @@ test.describe('设置页', () => {
     await expect
       .poll(async () => (await callsOf(page, 'update_settings')).map((c) => c.args.patch))
       .toEqual([{ searchEngine: 'duckduckgo' }, { historyDays: 30 }]);
+  });
+
+  test('广告与追踪拦截卡片：默认开启，切换开关与编辑放行站点', async ({ page }) => {
+    await boot(page);
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-adblock-card');
+    await expect(card.locator('.b-card-title')).toHaveText('广告与追踪拦截');
+    await expect(page.locator('#set-adblock')).toHaveValue('1');
+    await expect(page.locator('#set-adblock-allow')).toHaveValue('');
+
+    await page.locator('#set-adblock').selectOption('0');
+    await expect.poll(async () => callsOf(page, 'update_settings')).toEqual([
+      { cmd: 'update_settings', args: { patch: { adblockEnabled: false } } },
+    ]);
+    await expect(page.locator('#set-adblock')).toHaveValue('0');
+
+    await page.locator('#set-adblock-allow').fill('example.com\n  sub.example.org  \n');
+    await page.locator('#set-adblock-allow').evaluate((el) => el.blur());
+    await expect
+      .poll(async () => (await callsOf(page, 'update_settings')).map((c) => c.args.patch))
+      .toEqual([
+        { adblockEnabled: false },
+        { adblockAllowlist: ['example.com', 'sub.example.org'] },
+      ]);
+  });
+
+  test('广告放行站点回显，状态推送同步开关', async ({ page }) => {
+    const snap = makeSnapshot();
+    snap.settings.adblock_enabled = true;
+    snap.settings.adblock_allowlist = ['example.com'];
+    await boot(page, snap);
+    await page.locator('[data-action="open-settings"]').click();
+
+    await expect(page.locator('#set-adblock-allow')).toHaveValue('example.com');
+    await pushSnapshot(page, `snap.settings.adblock_enabled = false;`);
+    await expect(page.locator('#set-adblock')).toHaveValue('0');
   });
 
   test('状态推送只同步表单值，不重建设置表单 DOM', async ({ page }) => {

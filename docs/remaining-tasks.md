@@ -194,12 +194,12 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 
 ### P2-2 广告与追踪拦截
 - [x] 第一阶段（脚本级守卫，2026-12-26）：内置保守种子名单（主要广告网络/分析追踪域名），document-start 注入拦截 fetch/XHR/sendBeacon 与动态插入的 img/iframe/script，cosmetic 广告位隐藏，Cookie 横幅自动点「拒绝」或隐藏；设置页开关 + 放行站点名单，无痕工作区照常启用，OAuth/支付弹窗不拦截。
-- [x] 第二阶段（平台原生拦截，2026-12-26 代码完成、真机待验）：EasyList/EasyPrivacy 下载缓存（7 天更新、校验后原子替换，失败保留旧缓存）；自研规则解析（||host^、@@例外、通配片段、generic/站点 cosmetic；regex/scriptlet/受限规则跳过不放大）；Windows WebView2 WebResourceRequested 原生拦截（403 合成响应）；macOS WKContentRuleList 编译缓存后挂到每个标签配置；cosmetic 全量分块注入。实测规则规模（2026-12-26 列表）：EasyPrivacy 主机规则约 7.8k、EasyList generic cosmetic 约 13k。
+- [x] 第二阶段（平台原生拦截，2026-12-26 macOS 真机验证通过、Windows 实机待验）：EasyList/EasyPrivacy 下载缓存（7 天更新、校验后原子替换，失败保留旧缓存）；自研规则解析（||host^、@@例外、通配片段、generic/站点 cosmetic；regex/scriptlet/受限规则跳过不放大）；Windows WebView2 WebResourceRequested 原生拦截（403 合成响应，页面主机随导航更新）；macOS WKContentRuleList 编译后挂到每个标签配置，编译完成时给已有标签（含启动恢复标签与首标签）补挂；cosmetic 全量分块注入。实测（2026-12-26 缓存）：阻断主机约 10.2 万、generic cosmetic 约 1.36 万、站点 cosmetic 8000 域 1.7 万条；验证步骤见 `docs/adblock-verify.md`。
 - [ ] 误杀回归（登录/支付流程可用）：20 站清单逐站验证拦截开启时登录/支付/视频不受影响，命中误杀先加放行名单再修规则。
 - 依赖：P2-1 模块框架仍未做，第一阶段先以设置开关+放行名单落地；后续模块复用时再抽框架。
 
 ### P2-3 Windows M5 回归
-- [ ] 按 `mvp-phase1.md` 的平台顺序，在 Windows 节点回归拦截实现与误杀清单；macOS 同步验收。
+- [ ] 按 `mvp-phase1.md` 的平台顺序，在 Windows 节点回归拦截实现与误杀清单；macOS 验证步骤与自动化脚本见 `docs/adblock-verify.md`。
 - 降级预案：失败可降级为仅 Win 拦截 + Mac 规则子集，不阻塞前四项交付。
 
 ---
