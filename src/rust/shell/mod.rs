@@ -479,6 +479,7 @@ pub fn run() {
         single_instance::queue(url);
     }
     single_instance::serve();
+    crate::adblock::refresh_rules_in_background();
 
     let data_dir = app_data_dir();
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
