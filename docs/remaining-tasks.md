@@ -151,7 +151,9 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 
 ### P1-6 内置密码保险库（2026-12-26 定版，design.md §7.4）
 - [ ] 本地加密保险库：随机 DEK + XChaCha20-Poly1305 条目级加密，
-  条目密文存应用数据目录（不存系统钥匙串）；DEK 三重包裹——
+  条目密文存独立数据库 `vault.db`（不存系统钥匙串、不混 `pinea.db`；
+  不丢靠同步+导出导入，钥匙串只管免密解锁与防数据库拷走离线破解，
+  DEK 禁止明文落盘）；DEK 三重包裹——
   macOS Keychain/Touch ID、Windows DPAPI/Windows Hello、主密码
   Argon2id 派生；恢复码生成与明示。
 - [ ] 保存提示、自动填充、强密码生成、TOTP、按域名手动填充兜底；
