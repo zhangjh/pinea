@@ -194,7 +194,7 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 
 ### P2-2 广告与追踪拦截
 - [x] 第一阶段（脚本级守卫，2026-12-26）：内置保守种子名单（主要广告网络/分析追踪域名），document-start 注入拦截 fetch/XHR/sendBeacon 与动态插入的 img/iframe/script，cosmetic 广告位隐藏，Cookie 横幅自动点「拒绝」或隐藏；设置页开关 + 放行站点名单，无痕工作区照常启用，OAuth/支付弹窗不拦截。
-- [x] 第二阶段（平台原生拦截，2026-12-26 macOS 真机验证通过、Windows 实机待验）：EasyList/EasyPrivacy 下载缓存（7 天更新、校验后原子替换，失败保留旧缓存）；自研规则解析（||host^、@@例外、通配片段、generic/站点 cosmetic；regex/scriptlet/受限规则跳过不放大）；Windows WebView2 WebResourceRequested 原生拦截（403 合成响应，页面主机随导航更新）；macOS WKContentRuleList 编译后挂到每个标签配置，编译完成时给已有标签（含启动恢复标签与首标签）补挂；cosmetic 全量分块注入。实测（2026-12-26 缓存）：阻断主机约 10.2 万、generic cosmetic 约 1.36 万、站点 cosmetic 8000 域 1.7 万条；验证步骤见 `docs/adblock-verify.md`。
+- [x] 第二阶段（通用规则引擎，2026-12-26 macOS 真机验证通过、Windows 实机待验）：EasyList / EasyPrivacy / AdGuard Chinese 三列表 + uBO 1.46 scriptlets 下载缓存（7 天更新、校验后原子替换，失败保留旧缓存）；接入 adblock-rust（Brave 同款）替换自研解析，支持 `$domain=`/`$third-party`/regex/`@@` 例外；页面脚本注入通用与站点 cosmetic 选择器、procedural 动作（`:has-text` 等）与 uBO scriptlet；Windows WebView2 WebResourceRequested 按资源类型查引擎合成 403（页面 URL 随导航更新）；macOS WKContentRuleList 按 120k 条分块、编译缓存落盘复用（hash 失效重编译），编译完成时给已有标签（含启动恢复标签与首标签）补挂；原生层只下发网络规则（cosmetic 避免 `#@#` 误隐藏）。实测（2026-12-26 缓存）：block 规则 127,127 条、例外 2,309 条、每页通用 cosmetic 14,420 条、原生规则分 2 块（约 12.5MB + 1.4MB）；**不含针对单一站点的专用模块**。验证步骤见 `docs/adblock-verify.md`。
 - [ ] 误杀回归（登录/支付流程可用）：20 站清单逐站验证拦截开启时登录/支付/视频不受影响，命中误杀先加放行名单再修规则。
 - 依赖：P2-1 模块框架仍未做，第一阶段先以设置开关+放行名单落地；后续模块复用时再抽框架。
 

@@ -32,6 +32,13 @@ png = "0.18"
 # 锁在 3.1.4：更新版本的默认 rustls 特性改用 aws-lc-rs（依赖 cmake/NASM，
 # 编译时间翻数倍），这里要的是基于 ring 的默认 TLS。
 ureq = { version = "=3.1.4", default-features = false, features = ["rustls", "gzip"] }
+# 广告拦截引擎：Brave 的 adblock-rust（MPL-2.0）。关闭 single-thread 让它
+# Send+Sync（进程级共享静态规则），content-blocking 用于生成 macOS
+# WKContentRuleList，resource-assembler 用于解析 uBO 脚本资源，
+# css-validation 启用 procedural/action 规则（:has-text、:upward、:style 等）的解析。
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "content-blocking", "resource-assembler", "css-validation"] }
+# 修正旧版 uBO 脚本资源（set-constant）在注入上下文中的兼容性
+base64 = "0.23"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"

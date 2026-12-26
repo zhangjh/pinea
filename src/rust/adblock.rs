@@ -1,19 +1,28 @@
-//! Built-in ad & tracker blocking (stage 1: script-level guard + cosmetic
-//! filtering). Platform-native request interception (WKContentRuleList on
-//! macOS, WebView2 WebResourceRequested on Windows) and EasyList/EasyPrivacy
-//! rule downloads are stage 2 — see docs/remaining-tasks.md P2.
+//! Built-in ad & tracker blocking.
 //!
-//! Stage 1 blocks, at document start:
-//! - fetch / XMLHttpRequest / sendBeacon to known ad & tracker domains
-//! - dynamically inserted img/iframe/script elements pointing at those domains
-//! - cosmetic ad containers (CSS hide) and cookie-consent banners
-//!   (auto-click "reject" when a reject button is recognisable, else hide)
+//! Generic engine only (no per-site / per-service special cases):
+//! - Network filtering: adblock-rust (Brave's engine) over EasyList,
+//!   EasyPrivacy and the AdGuard Chinese list. Full ABP/uBO syntax is
+//!   honoured: `$domain=`, `$third-party`, `$important`, regex rules,
+//!   exceptions, `@@||host^$document` etc.
+//! - Cosmetic filtering: engine site-specific / procedural hide rules, a
+//!   document-start CSS sheet with the generic selectors, uBO scriptlets
+//!   (`##+js`) executed by the engine's injected-script builder, and a small
+//!   in-page runtime for procedural / action filters (`:has-text`,
+//!   `:upward`, `:style`, `:remove`, ...).
+//! - Platform-native request blocking: WKContentRuleList on macOS (rules
+//!   converted by adblock-rust's content-blocking exporter, split across
+//!   several lists, compiled once and reused from WKContentRuleListStore),
+//!   WebView2 WebResourceRequested on Windows.
+//! - Cookie-consent banner auto-reject / hide (heuristic, in the guard).
 //!
-//! The domain/selector seed list is deliberately conservative: major ad
-//! networks and analytics endpoints only, nothing that login/payment flows
-//! depend on. Per-site allowlist and the global toggle live in settings.
+//! A small seed host list is kept in the guard script for the defensive
+//! fetch/XHR wrapper (and as an offline fallback before lists are cached).
+//! Per-site allowlist and the global toggle live in settings.
 
-/// Ad / tracker host suffixes blocked by the network guard.
+/// Ad / tracker host suffixes blocked by the defensive script guard.
+/// The full lists (the engine) cover far more; this seed only feeds the
+/// in-page fetch/XHR wrapper and works before any list is cached.
 pub const BLOCKED_HOSTS: &[&str] = &[
     "doubleclick.net",
     "googlesyndication.com",
@@ -53,7 +62,7 @@ pub const BLOCKED_HOSTS: &[&str] = &[
     "talkingdata.com",
 ];
 
-/// Cosmetic selectors hidden on every page (generic ad containers).
+/// Cosmetic seed selectors hidden on every page (also valid with no lists).
 pub const COSMETIC_SELECTORS: &[&str] = &[
     "ins.adsbygoogle",
     ".adsbygoogle",
@@ -106,45 +115,59 @@ pub fn guard_script(enabled: bool, page_url: &str, allowlist: &[String]) -> Opti
     if !applies(enabled, page_url, allowlist) {
         return None;
     }
-    let host = url::Url::parse(page_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()))
-        .unwrap_or_default();
     let hosts_json = serde_json::to_string(BLOCKED_HOSTS).unwrap_or_else(|_| "[]".into());
-    let mut selectors: Vec<String> = COSMETIC_SELECTORS.iter().map(|s| s.to_string()).collect();
+
     let rs = rules();
-    // Generic cosmetic rules number in the thousands (EasyList ~13k); they
-    // are injected as chunked CSS rules below so one invalid selector
-    // cannot void the whole sheet.
-    selectors.extend(rs.generic_cosmetic.iter().cloned());
-    let mut h = host.to_ascii_lowercase();
-    loop {
-        if let Some(v) = rs.site_cosmetic.get(&h) {
-            selectors.extend(v.iter().cloned());
-        }
-        match h.find('.') {
-            Some(i) => h = h[i + 1..].to_string(),
-            None => break,
-        }
+    let cosmetic = rs.cosmetic_for(page_url);
+
+    // Cosmetic CSS: seeds + generic list selectors + engine site rules
+    // (which also include the engine's non-class/id generic rules).
+    let mut selectors: Vec<String> = COSMETIC_SELECTORS.iter().map(|s| s.to_string()).collect();
+    if !cosmetic.generichide {
+        selectors.extend(rs.generic_selectors.iter().cloned());
     }
-    selectors.retain(|sel| !sel.contains('`') && !sel.contains("${") && !sel.contains("</"));
+    selectors.extend(cosmetic.hide_selectors.iter().cloned());
+    selectors.retain(|sel| {
+        !sel.contains('`')
+            && !sel.contains("${")
+            && !sel.contains("</")
+            && !sel.contains('{')
+            && !sel.contains('}')
+            && !cosmetic.exceptions.contains(sel)
+    });
+    selectors.sort();
+    selectors.dedup();
     let css = selectors
-        .chunks(500)
+        .chunks(200)
         .map(|chunk| format!("{} {{ display: none !important; }}", chunk.join(",\n")))
         .collect::<Vec<_>>()
         .join("\n");
-    Some(
-        GUARD_JS
-            .replace("__PINEA_AD_HOSTS__", &hosts_json)
-            .replace("__PINEA_AD_CSS__", &css),
-    )
+
+    // Procedural / action filters: the engine hands out JSON-encoded objects.
+    let proc: Vec<serde_json::Value> = cosmetic
+        .procedural_actions
+        .iter()
+        .map(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()))
+        })
+        .collect();
+    let proc_json = serde_json::to_string(&proc).unwrap_or_else(|_| "[]".into());
+
+    let mut js = GUARD_JS
+        .replace("__PINEA_AD_HOSTS__", &hosts_json)
+        .replace("__PINEA_AD_CSS__", &css)
+        .replace("__PINEA_PROC_ACTIONS__", &proc_json);
+    // Scriptlets last so their code cannot collide with our placeholders.
+    js = js.replace("/*__PINEA_SCRIPTLETS__*/", &cosmetic.injected_script);
+    Some(js)
 }
 
 const GUARD_JS: &str = r##"
 (() => {
   if (window.__qzAdblock) return;
   const HOSTS = __PINEA_AD_HOSTS__;
-  const state = window.__qzAdblock = { blocked: 0 };
+  const state = window.__qzAdblock = { blocked: 0, procedural: 0 };
   const blockedHost = (h) => {
     if (!h) return false;
     h = String(h).toLowerCase().replace(/\.$/, '');
@@ -154,13 +177,13 @@ const GUARD_JS: &str = r##"
     try {
       const url = new URL(String(u), location.href);
       if (!/^https?:$/.test(url.protocol)) return false;
-      // Never block same-site requests: first-party paths are the site's own.
+      // Never block same-site requests in the defensive wrapper.
       if (url.hostname === location.hostname) return false;
       return blockedHost(url.hostname);
     } catch (e) { return false; }
   };
 
-  // --- network guard: fetch / XHR / beacon ---
+  // --- network guard: fetch / XHR / beacon (seed domains) ---
   try {
     const origFetch = window.fetch;
     if (origFetch) {
@@ -200,6 +223,11 @@ const GUARD_JS: &str = r##"
     }
   } catch (e) {}
 
+  // --- uBO scriptlets (injected by the engine for this page) ---
+  try {
+/*__PINEA_SCRIPTLETS__*/
+  } catch (e) {}
+
   // --- cosmetic filtering + dynamic element guard ---
   const CSS = `__PINEA_AD_CSS__`;
   const injectCss = () => {
@@ -222,6 +250,141 @@ const GUARD_JS: &str = r##"
         }
       });
     } catch (e) {}
+  };
+
+  // --- procedural / action cosmetic filters ---
+  const ACTIONS = __PINEA_PROC_ACTIONS__;
+  const regexArg = (s) => {
+    s = String(s).trim();
+    const m = /^\/(.*)\/([a-z]*)$/.exec(s);
+    if (!m) return null;
+    try { return new RegExp(m[1], m[2]); } catch (e) { return null; }
+  };
+  const stripQuotes = (s) => {
+    s = String(s).trim();
+    if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))) {
+      return s.slice(1, -1);
+    }
+    return s;
+  };
+  const textMatches = (el, arg) => {
+    const t = el.innerText || el.textContent || '';
+    const re = regexArg(arg);
+    if (re) return re.test(t);
+    return t.toLowerCase().indexOf(stripQuotes(arg).toLowerCase()) !== -1;
+  };
+  const attrMatches = (el, arg) => {
+    if (!el.getAttribute) return false;
+    let name = String(arg), val = null;
+    const eq = name.indexOf('=');
+    if (eq > 0) { val = name.slice(eq + 1).trim().replace(/^["']|["']$/g, ''); name = name.slice(0, eq).trim(); }
+    let has = false;
+    try { has = el.hasAttribute(name); } catch (e) { return false; }
+    if (!has) return false;
+    if (val === null) return true;
+    const got = el.getAttribute(name) || '';
+    const re = regexArg(val);
+    if (re) return re.test(got);
+    return got === stripQuotes(val);
+  };
+  const cssMatches = (el, arg, pseudo) => {
+    const i = String(arg).indexOf(':');
+    if (i < 0) return false;
+    const prop = String(arg).slice(0, i).trim();
+    const want = String(arg).slice(i + 1).trim();
+    let got = '';
+    try { got = getComputedStyle(el, pseudo).getPropertyValue(prop) || ''; } catch (e) { return false; }
+    const re = regexArg(want);
+    if (re) return re.test(got);
+    const wanted = stripQuotes(want);
+    if (got === wanted) return true;
+    const a = parseFloat(got), b = parseFloat(wanted);
+    return !isNaN(a) && a === b;
+  };
+  const applyOp = (nodes, op) => {
+    const t = op && op.type, arg = op && op.arg;
+    switch (t) {
+      case 'css-selector': {
+        const out = [];
+        for (const n of nodes) {
+          if (!n.querySelectorAll) continue;
+          try { n.querySelectorAll(arg).forEach((e) => out.push(e)); } catch (e) {}
+        }
+        return out;
+      }
+      case 'has-text': return nodes.filter((el) => textMatches(el, arg));
+      case 'matches-attr': return nodes.filter((el) => attrMatches(el, arg));
+      case 'matches-css': return nodes.filter((el) => el.nodeType === 1 && cssMatches(el, arg, null));
+      case 'matches-css-before': return nodes.filter((el) => el.nodeType === 1 && cssMatches(el, arg, '::before'));
+      case 'matches-css-after': return nodes.filter((el) => el.nodeType === 1 && cssMatches(el, arg, '::after'));
+      case 'matches-path': {
+        const p = location.pathname + location.search;
+        const re = regexArg(String(arg));
+        if (re) return re.test(p) ? nodes : [];
+        return p.indexOf(String(arg)) !== -1 ? nodes : [];
+      }
+      case 'min-text-length': {
+        const n = parseInt(arg, 10);
+        if (isNaN(n)) return nodes;
+        return nodes.filter((el) => ((el.textContent || '').length >= n));
+      }
+      case 'upward': {
+        const num = parseInt(arg, 10);
+        const sel = String(arg).trim();
+        const out = [];
+        for (const el of nodes) {
+          if (/^\d+$/.test(sel) && !isNaN(num)) {
+            let cur = el;
+            for (let i = 0; i < num && cur; i++) cur = cur.parentElement;
+            if (cur) out.push(cur);
+          } else if (el.closest) {
+            const c = el.closest(sel);
+            if (c) out.push(c);
+          }
+        }
+        return out;
+      }
+      case 'xpath': {
+        const out = [];
+        for (const n of nodes) {
+          try {
+            const r = document.evaluate(arg, n, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+            for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
+          } catch (e) {}
+        }
+        return out;
+      }
+      default: return nodes;
+    }
+  };
+  const runAction = (els, action) => {
+    for (const el of els) {
+      if (!el || el.nodeType !== 1) continue;
+      try {
+        if (!action) {
+          if (el.style.getPropertyValue('display') !== 'none') state.procedural += 1;
+          el.style.setProperty('display', 'none', 'important');
+        } else if (action.type === 'remove') {
+          el.remove(); state.procedural += 1;
+        } else if (action.type === 'style') {
+          el.style.cssText += ';' + action.arg; state.procedural += 1;
+        } else if (action.type === 'remove-attr') {
+          el.removeAttribute(action.arg); state.procedural += 1;
+        } else if (action.type === 'remove-class') {
+          el.classList.remove(action.arg); state.procedural += 1;
+        }
+      } catch (e) {}
+    }
+  };
+  const runProcedural = () => {
+    if (!ACTIONS || !ACTIONS.length) return;
+    for (const f of ACTIONS) {
+      try {
+        let nodes = [document];
+        for (const op of (f.selector || [])) nodes = applyOp(nodes, op);
+        if (nodes.length) runAction(nodes, f.action || null);
+      } catch (e) {}
+    }
   };
 
   // --- cookie-consent banners: prefer clicking "reject", else hide ---
@@ -247,10 +410,21 @@ const GUARD_JS: &str = r##"
     } catch (e) {}
   };
 
-  const start = () => {
-    injectCss();
+  let scheduled = false;
+  const sweep = () => {
+    scheduled = false;
     scrub(document);
     handleBanners();
+    runProcedural();
+  };
+  const schedule = () => {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(sweep, 120);
+  };
+  const start = () => {
+    injectCss();
+    sweep();
     try {
       const mo = new MutationObserver((muts) => {
         for (const m of muts) {
@@ -258,20 +432,383 @@ const GUARD_JS: &str = r##"
             if (n.nodeType === 1) scrub(n.parentElement || document);
           });
         }
-        handleBanners();
+        schedule();
       });
       mo.observe(document.documentElement, { childList: true, subtree: true });
-      setTimeout(() => mo.disconnect(), 30000);
+      // Stop watching after a while so long-lived tabs do not keep paying
+      // for DOM mutation callbacks; applied filters remain in effect.
+      setTimeout(() => mo.disconnect(), 120000);
     } catch (e) {}
   };
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start);
     injectCss();
+    runProcedural();
   } else {
     start();
   }
 })();
 "##;
+
+// ---------------------------------------------------------------------------
+// Rule engine: adblock-rust + cached filter lists.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Filter lists fetched and cached under the app data dir.
+pub const RULE_LISTS: &[(&str, &str)] = &[
+    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+    (
+        "easyprivacy.txt",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+    // AdGuard Chinese filter (id 224) includes EasyList China.
+    (
+        "adguard-chinese.txt",
+        "https://filters.adtidy.org/extension/ublock/filters/224.txt",
+    ),
+];
+
+/// uBO scriptlet resources in the legacy template format that adblock-rust
+/// can parse directly. Pinned to a tag: newer uBO splits scriptlets into ESM
+/// modules that need a JS build step (see docs/adblock-verify.md).
+pub const SCRIPTLET_RESOURCES: (&str, &str) = (
+    "scriptlets.js",
+    "https://raw.githubusercontent.com/gorhill/uBlock/1.46.0/assets/resources/scriptlets.js",
+);
+
+pub struct Rules {
+    pub engine: adblock::Engine,
+    /// Content hash of the cached lists (keys native compiled rules).
+    pub hash: String,
+    /// List file names that were actually loaded.
+    list_names: Vec<String>,
+    /// Generic (site-agnostic) CSS hide selectors, extracted verbatim from
+    /// the lists. adblock-rust hands these out per DOM class/id instead, which
+    /// would need a native round-trip per page; injecting the sheet once is
+    /// cheaper and equivalent.
+    generic_selectors: Vec<String>,
+}
+
+impl Rules {
+    /// Network decision for one request. `page_url` is the top-level page URL
+    /// (drives `$domain=` / third-party matching); `request_type` is an ABP
+    /// style type string (`script`, `image`, `xmlhttprequest`, ...).
+    pub fn should_block(&self, url: &str, page_url: &str, request_type: &str) -> bool {
+        if request_type == "document" || request_type == "main_frame" {
+            return false;
+        }
+        let source = page_url
+            .parse::<url::Url>()
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|_| page_url)
+            .unwrap_or("");
+        let Ok(req) = adblock::request::Request::new(url, source, request_type, "GET") else {
+            return false;
+        };
+        self.engine.check_network_request(&req).should_block()
+    }
+
+    fn cosmetic_for(&self, page_url: &str) -> adblock::cosmetic_filter_cache::UrlSpecificResources {
+        self.engine.url_cosmetic_resources(page_url)
+    }
+}
+
+/// Network decision using the process-wide engine (Windows native path).
+pub fn should_block(url: &str, page_url: &str, request_type: &str) -> bool {
+    rules().should_block(url, page_url, request_type)
+}
+
+fn data_dir() -> PathBuf {
+    crate::shell::app_data_dir().join("adblock")
+}
+
+static RULES: OnceLock<Rules> = OnceLock::new();
+
+/// The process-wide rule set: parsed from the on-disk cache at first use.
+/// Before any list is cached this is an empty engine (the guard's seed list
+/// still applies).
+pub fn rules() -> &'static Rules {
+    RULES.get_or_init(|| {
+        let dir = data_dir();
+        let mut set = adblock::FilterSet::new(false);
+        let mut names = Vec::new();
+        let mut generic = HashSet::new();
+        // Version the hash so changes in native-rule conversion invalidate
+        // cached JSON / compiled WKContentRuleList identifiers.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in b"pinea-adblock-v3" {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for (name, _) in RULE_LISTS {
+            let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            // FNV-1a over name + bytes: stable across runs and cheap.
+            for b in name.bytes().chain(text.bytes()) {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            extract_generic_selectors(&text, &mut generic);
+            set.add_filter_list(text, adblock::lists::ParseOptions::default());
+            names.push(name.to_string());
+        }
+        let mut engine = adblock::Engine::new_with_filter_set(set);
+        let scriptlets_path = dir.join(SCRIPTLET_RESOURCES.0);
+        if let Some(resources) = load_scriptlet_resources(&scriptlets_path) {
+            engine.use_resources(resources);
+        }
+        let mut generic_selectors: Vec<String> = generic.into_iter().collect();
+        generic_selectors.sort();
+        let hash = format!("{hash:016x}");
+        eprintln!(
+            "pinea: adblock engine ready (lists={} generic-cosmetic={} hash={})",
+            names.len(),
+            generic_selectors.len(),
+            hash
+        );
+        Rules {
+            engine,
+            hash,
+            list_names: names,
+            generic_selectors,
+        }
+    })
+}
+
+fn load_scriptlet_resources(path: &Path) -> Option<Vec<adblock::resources::Resource>> {
+    if !path.exists() {
+        return None;
+    }
+    #[allow(deprecated)]
+    let mut resources = adblock::resources::resource_assembler::assemble_scriptlet_resources(path);
+    if resources.is_empty() {
+        eprintln!("pinea: adblock scriptlet resources failed to parse (empty)");
+        return None;
+    }
+    for res in resources.iter_mut() {
+        // The legacy uBO template writes `document.currentScript === thisScript`
+        // to tell its own script tag from page scripts. In an injected
+        // user-script both sides are `null`, so the getter would keep
+        // returning the pre-existing value instead of the constant. Guard the
+        // comparison so set-constant works in the injected context too.
+        if res.name == "set-constant.js" {
+            use base64::Engine as _;
+            let engine = base64::engine::general_purpose::STANDARD;
+            if let Ok(bytes) = engine.decode(res.content.as_bytes()) {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    let patched = text.replace(
+                        "return document.currentScript === thisScript",
+                        "return thisScript !== null && document.currentScript === thisScript",
+                    );
+                    if patched != text {
+                        res.content = engine.encode(patched.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "pinea: adblock scriptlet resources loaded ({})",
+        resources.len()
+    );
+    Some(resources)
+}
+
+/// Collect generic `##selector` hide rules (no domain prefix) that are plain
+/// CSS. Scriptlets (`##+js`), procedural operators and action filters
+/// (`:style`, `:remove`, ...) are handled by the engine, so they are skipped
+/// here; leaving them in a CSS sheet would void the whole chunk on parse.
+fn extract_generic_selectors(text: &str, out: &mut HashSet<String>) {
+    const SKIP: &[&str] = &[
+        "+js(",
+        ":has-text(",
+        ":contains(",
+        ":matches-",
+        ":min-text-length(",
+        ":upward(",
+        ":xpath(",
+        ":style(",
+        ":remove(",
+        ":remove-attr(",
+        ":remove-class(",
+        ":watch-attr(",
+        ":nth-ancestor(",
+        ":others(",
+        ":if(",
+        ":if-not(",
+    ];
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(sel) = line.strip_prefix("##") else {
+            continue;
+        };
+        if sel.is_empty() || sel.len() > 512 {
+            continue;
+        }
+        if sel.starts_with('^') || sel.starts_with('+') || sel.contains('{') || sel.contains('}') {
+            continue;
+        }
+        if SKIP.iter().any(|k| sel.contains(k)) {
+            continue;
+        }
+        out.insert(sel.to_string());
+    }
+}
+
+/// Download rule lists (and scriptlet resources) when the cache is missing
+/// or older than 7 days. Runs on a background thread; failures keep the
+/// previous cache. New rules apply from the next app start.
+pub fn refresh_rules_in_background() {
+    std::thread::spawn(|| {
+        let dir = data_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        for (name, url) in RULE_LISTS {
+            download_if_stale(&dir, name, url, |text| {
+                text.len() > 50_000 && text.contains("Adblock")
+            });
+        }
+        let (name, url) = SCRIPTLET_RESOURCES;
+        download_if_stale(&dir, name, url, |text| {
+            text.len() > 5_000 && text.contains("/// ")
+        });
+    });
+}
+
+fn download_if_stale(dir: &Path, name: &str, url: &str, valid: impl Fn(&str) -> bool) {
+    let path = dir.join(name);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|d| d.as_secs() < 7 * 24 * 3600).unwrap_or(false))
+        .unwrap_or(false);
+    if fresh {
+        return;
+    }
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .build()
+        .new_agent();
+    match agent.get(url).call() {
+        Ok(mut resp) => {
+            if let Ok(text) = resp.body_mut().read_to_string() {
+                if valid(&text) {
+                    let tmp = dir.join(format!("{name}.tmp"));
+                    if std::fs::write(&tmp, &text).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                } else {
+                    eprintln!("pinea: adblock rule download {name} rejected (unexpected content)");
+                }
+            }
+        }
+        Err(e) => eprintln!("pinea: adblock rule download {name} failed: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS native content blockers: convert the engine rule set to Safari
+// content-blocking rules, split across lists (WebKit caps a list at 150k
+// rules; each chunk repeats the ignore-previous-rules so exceptions stay
+// effective within the chunk they apply to), and cache the JSON under the
+// list hash so only changed lists are recompiled.
+// ---------------------------------------------------------------------------
+
+/// WebKit per-list rule limit is 150k; leave headroom.
+const MAX_CB_RULES: usize = 120_000;
+
+fn cb_dir() -> PathBuf {
+    data_dir().join("cb")
+}
+
+/// Returns `(rules_hash, list_count)`. Generates and caches the chunk files
+/// on first use for this list hash.
+pub fn content_blocking_plan() -> (String, usize) {
+    let rs = rules();
+    let dir = cb_dir();
+    let count_path = dir.join(format!("{}.count", rs.hash));
+    if let Ok(s) = std::fs::read_to_string(&count_path) {
+        if let Ok(n) = s.trim().parse::<usize>() {
+            if n > 0 {
+                return (rs.hash.clone(), n);
+            }
+        }
+    }
+    match generate_content_blocking_chunks(rs, &dir) {
+        Ok(n) => {
+            let _ = std::fs::write(&count_path, n.to_string());
+            (rs.hash.clone(), n)
+        }
+        Err(e) => {
+            eprintln!("pinea: adblock content blocker conversion failed: {e}");
+            (rs.hash.clone(), 0)
+        }
+    }
+}
+
+/// Cached content-blocking JSON for chunk `index` of `hash`.
+pub fn content_blocking_chunk(hash: &str, index: usize) -> Option<String> {
+    std::fs::read_to_string(cb_dir().join(format!("{hash}-{index}.json"))).ok()
+}
+
+fn generate_content_blocking_chunks(rs: &Rules, dir: &Path) -> Result<usize, String> {
+    use adblock::content_blocking::CbType;
+    if rs.list_names.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create cache dir: {e}"))?;
+    let mut set = adblock::FilterSet::new(true);
+    for name in &rs.list_names {
+        if let Ok(text) = std::fs::read_to_string(data_dir().join(name)) {
+            if !text.trim().is_empty() {
+                set.add_filter_list(text, adblock::lists::ParseOptions::default());
+            }
+        }
+    }
+    let (rules, _used) = set
+        .into_content_blocking()
+        .map_err(|_| "content blocking requires a debug filter set".to_string())?;
+    // Only network rules go into WKContentRuleList. Cosmetic rules are handled
+    // in-page (guard CSS / scriptlets / procedural runtime), because the
+    // content-blocking export turns unhide exceptions into broad
+    // `unless-domain` css-display-none rules that hide elements on every
+    // other site as well (e.g. a site exception for `#banner` hides #banner
+    // everywhere else).
+    let (ignores, blocks): (Vec<_>, Vec<_>) = rules
+        .into_iter()
+        .filter(|r| matches!(r.action.typ, CbType::Block | CbType::IgnorePreviousRules))
+        .partition(|r| matches!(r.action.typ, CbType::IgnorePreviousRules));
+    if blocks.is_empty() {
+        return Ok(0);
+    }
+    let per_chunk = MAX_CB_RULES.saturating_sub(ignores.len()).max(1);
+    let chunks: Vec<&[_]> = blocks.chunks(per_chunk).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let mut rules: Vec<_> = chunk.to_vec();
+        rules.extend(ignores.iter().cloned());
+        let json = serde_json::to_string(&rules).map_err(|e| format!("serialize: {e}"))?;
+        let path = dir.join(format!("{}-{i}.json", rs.hash));
+        let tmp = dir.join(format!("{}-{i}.json.tmp", rs.hash));
+        std::fs::write(&tmp, json).map_err(|e| format!("write chunk: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("rename chunk: {e}"))?;
+    }
+    eprintln!(
+        "pinea: adblock content blocker generated ({} block rules, {} exceptions, {} list(s))",
+        blocks.len(),
+        ignores.len(),
+        chunks.len()
+    );
+    Ok(chunks.len())
+}
 
 #[cfg(test)]
 mod tests {
@@ -309,421 +846,140 @@ mod tests {
         assert!(js.contains("ins.adsbygoogle"));
         assert!(!js.contains("__PINEA_AD_HOSTS__"));
         assert!(!js.contains("__PINEA_AD_CSS__"));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Stage 2: EasyList / EasyPrivacy rule engine + native interception data.
-//
-// The parser intentionally implements the subset of Adblock Plus syntax that
-// carries the overwhelming majority of EasyList/EasyPrivacy effect:
-//   ||host^            block host and subdomains (options after $ ignored
-//                      except ~third-party / domain= restrictions we cannot
-//                      honour are skipped rather than over-applied)
-//   @@||host^          exception: never block this host
-//   ##selector         generic cosmetic hide
-//   host##selector     site-specific cosmetic hide
-//   /path-fragment     substring network rules containing a dot or slash
-// Regex rules (/.../ ), scriptlets (##+js), and element-hiding exceptions
-// (#@#) are skipped. Skipping is the safe direction: a rule we do not
-// understand must not turn into a broader block than its author intended.
-// ---------------------------------------------------------------------------
-
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-
-#[derive(Default, Debug)]
-pub struct RuleSet {
-    pub blocked_hosts: HashSet<String>,
-    pub exception_hosts: HashSet<String>,
-    /// Lowercase URL fragment rules as ordered segment lists (`*` and `^`
-    /// in the source rule become segment boundaries); a rule matches when
-    /// every segment appears in the URL in order.
-    pub blocked_fragments: Vec<Vec<String>>,
-    pub generic_cosmetic: Vec<String>,
-    pub site_cosmetic: HashMap<String, Vec<String>>,
-    pub source_lines: usize,
-}
-
-impl RuleSet {
-    pub fn parse(text: &str) -> RuleSet {
-        let mut rs = RuleSet::default();
-        for raw in text.lines() {
-            rs.source_lines += 1;
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
-                continue;
-            }
-            // Cosmetic rules.
-            if let Some(idx) = line.find("##") {
-                if line.contains("#@#") || line.contains("##+js") {
-                    continue;
-                }
-                let (domains, selector) = line.split_at(idx);
-                let selector = &selector[2..];
-                if selector.is_empty() || selector.len() > 512 {
-                    continue;
-                }
-                if domains.is_empty() {
-                    rs.generic_cosmetic.push(selector.to_string());
-                } else {
-                    for d in domains.split(',') {
-                        let d = d.trim().trim_start_matches('~');
-                        if !d.is_empty() && !d.contains('*') {
-                            rs.site_cosmetic
-                                .entry(d.to_ascii_lowercase())
-                                .or_default()
-                                .push(selector.to_string());
-                        }
-                    }
-                }
-                continue;
-            }
-            if line.contains("#@#") || line.contains("#$#") || line.contains("#%#") {
-                continue;
-            }
-            let (exception, rest) = match line.strip_prefix("@@") {
-                Some(r) => (true, r),
-                None => (false, line),
-            };
-            // Options: honour only rules without restrictions we cannot model.
-            let (pattern, options) = match rest.split_once('$') {
-                Some((p, o)) => (p, Some(o)),
-                None => (rest, None),
-            };
-            if let Some(opts) = options {
-                // domain= / ~third-party / first-party restrict where the rule
-                // applies; applying them everywhere would over-block.
-                if opts.contains("domain=")
-                    || opts.contains("~third-party")
-                    || opts.contains("first-party")
-                    || opts.contains("document")
-                    || opts.contains("elemhide")
-                    || opts.contains("generichide")
-                {
-                    continue;
-                }
-            }
-            if let Some(hostpart) = pattern.strip_prefix("||") {
-                let host: String = hostpart
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                    .collect();
-                let host = host.trim_end_matches('.').to_ascii_lowercase();
-                // Only pure host rules: ||host^ or ||host/ handled as fragment
-                // below when a path follows.
-                let after = &hostpart[host.len()..];
-                if host.contains('.') && (after.is_empty() || after.starts_with('^')) {
-                    if exception {
-                        rs.exception_hosts.insert(host);
-                    } else {
-                        rs.blocked_hosts.insert(host);
-                    }
-                    continue;
-                }
-                if !exception && host.contains('.') && after.starts_with('/') && after.len() > 1 {
-                    rs.blocked_fragments.push(vec![format!(
-                        "{host}{}",
-                        after.to_ascii_lowercase()
-                    )]);
-                    continue;
-                }
-                continue;
-            }
-            // Plain fragment rules, including `*` wildcards and `^`
-            // separators. Regex rules (/.../ ) stay skipped. Require enough
-            // total specificity that a segment match cannot be accidental.
-            if !exception && !(pattern.starts_with('/') && pattern.ends_with('/')) {
-                let cleaned = pattern.trim_start_matches('|').trim_end_matches('|');
-                let segments: Vec<String> = cleaned
-                    .split(['*', '^'])
-                    .map(|seg| seg.to_ascii_lowercase())
-                    .filter(|seg| seg.len() >= 3)
-                    .collect();
-                let total: usize = segments.iter().map(|seg| seg.len()).sum();
-                if total >= 8 && segments.iter().any(|seg| seg.len() >= 5) {
-                    rs.blocked_fragments.push(segments);
-                }
-            }
-        }
-        rs
+        assert!(!js.contains("__PINEA_PROC_ACTIONS__"));
+        assert!(!js.contains("/*__PINEA_SCRIPTLETS__*/"));
     }
 
-    pub fn merge(&mut self, other: RuleSet) {
-        self.blocked_hosts.extend(other.blocked_hosts);
-        self.exception_hosts.extend(other.exception_hosts);
-        self.blocked_fragments.extend(other.blocked_fragments);
-        self.generic_cosmetic.extend(other.generic_cosmetic);
-        for (k, v) in other.site_cosmetic {
-            self.site_cosmetic.entry(k).or_default().extend(v);
-        }
-        self.source_lines += other.source_lines;
+    #[test]
+    fn generic_selectors_skip_procedural_and_scriptlets() {
+        let text = "\
+##.generic-ad
+##.ad-box
+##+js(abort-on-property-read, foo)
+##.promo:has-text(Sponsored)
+example.com##.site-ad
+##^script:has-text(ad)
+##.styled:style(color: red)
+";
+        let mut out = HashSet::new();
+        extract_generic_selectors(text, &mut out);
+        assert!(out.contains(".generic-ad"));
+        assert!(out.contains(".ad-box"));
+        assert!(!out.contains(".promo:has-text(Sponsored)"));
+        assert!(!out.contains(".site-ad"));
+        assert!(!out.contains("^script:has-text(ad)"));
+        assert!(!out.contains(".styled:style(color: red)"));
+        assert_eq!(out.len(), 2);
     }
 
-    fn host_in(set: &HashSet<String>, host: &str) -> bool {
-        let mut h = host;
-        loop {
-            if set.contains(h) {
-                return true;
-            }
-            match h.find('.') {
-                Some(i) => h = &h[i + 1..],
-                None => return false,
-            }
-        }
-    }
-
-    /// Network decision for one request URL. `page_host` is the top-level
-    /// page host; same-site requests are never blocked (first-party paths
-    /// are the site's own, and blocking them breaks login/payment).
-    pub fn should_block(&self, url: &str, page_host: &str) -> bool {
-        let parsed = match url::Url::parse(url) {
-            Ok(u) => u,
-            Err(_) => return false,
-        };
-        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
-            return false;
-        }
-        let host = match parsed.host_str() {
-            Some(h) => h.to_ascii_lowercase(),
-            None => return false,
-        };
-        let page = page_host.to_ascii_lowercase();
-        if !page.is_empty() && (host == page || host.ends_with(&format!(".{page}"))) {
-            return false;
-        }
-        if Self::host_in(&self.exception_hosts, &host) {
-            return false;
-        }
-        if Self::host_in(&self.blocked_hosts, &host) || host_blocked(&host) {
-            return true;
-        }
-        let lower = url.to_ascii_lowercase();
-        self.blocked_fragments.iter().any(|segments| {
-            let mut pos = 0usize;
-            segments.iter().all(|seg| match lower[pos..].find(seg.as_str()) {
-                Some(i) => {
-                    pos += i + seg.len();
-                    true
-                }
-                None => false,
-            })
-        })
-    }
-
-    pub fn cosmetic_for(&self, page_host: &str) -> Vec<String> {
-        let mut out = self.generic_cosmetic.clone();
-        let mut h = page_host.to_ascii_lowercase();
-        loop {
-            if let Some(v) = self.site_cosmetic.get(&h) {
-                out.extend(v.iter().cloned());
-            }
-            match h.find('.') {
-                Some(i) => h = h[i + 1..].to_string(),
-                None => break,
-            }
-        }
-        out
-    }
-
-    /// WKContentRuleList JSON for macOS native blocking. One rule per blocked
-    /// host (subdomain-aware url-filter). WebKit's url-filter regex subset
-    /// rejects alternation (`|` -> "Disjunctions are not supported yet"),
-    /// which failed the whole list compile, so the host boundary is matched
-    /// with a character class instead. Exceptions go AFTER block rules:
-    /// ignore-previous-rules only cancels earlier rules in the same list.
-    /// WebKit caps a list at ~150k rules; EasyList+EasyPrivacy are well under.
-    pub fn content_rule_list_json(&self) -> String {
-        let mut rules: Vec<serde_json::Value> = Vec::new();
-        let mut hosts: Vec<&String> = self.blocked_hosts.iter().collect();
-        hosts.sort();
-        for host in hosts.into_iter().take(120_000) {
-            rules.push(serde_json::json!({
-                "trigger": {"url-filter": host_url_filter(host),
-                            "resource-type": ["image","script","style-sheet","font","media","raw","svg-document","ping","websocket","other"]},
-                "action": {"type": "block"}
-            }));
-        }
-        let mut exceptions: Vec<&String> = self.exception_hosts.iter().collect();
-        exceptions.sort();
-        for host in exceptions.into_iter().take(20_000) {
-            rules.push(serde_json::json!({
-                "trigger": {"url-filter": host_url_filter(host)},
-                "action": {"type": "ignore-previous-rules"}
-            }));
-        }
-        serde_json::Value::Array(rules).to_string()
-    }
-}
-
-/// url-filter for a host, matching the host itself and its subdomains.
-/// Note: no `|` alternation (unsupported by WebKit content blockers); the
-/// host boundary `[/:?#]` is always present because HTTP(S) URLs have at
-/// least a `/` after the authority.
-fn host_url_filter(host: &str) -> String {
-    format!("^https?://([^/]+\\.)?{}[/:?#]", regex_escape(host))
-}
-
-fn regex_escape(s: &str) -> String {
-    s.replace('.', "\\.")
-}
-
-/// Rule lists fetched and cached under the app data dir.
-pub const RULE_LISTS: &[(&str, &str)] = &[
-    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
-    (
-        "easyprivacy.txt",
-        "https://easylist.to/easylist/easyprivacy.txt",
-    ),
-];
-
-static RULES: OnceLock<RuleSet> = OnceLock::new();
-
-/// The process-wide rule set: parsed from the on-disk cache at first use.
-/// Before any download completes this is the seed list only (empty RuleSet;
-/// `should_block` still consults BLOCKED_HOSTS).
-pub fn rules() -> &'static RuleSet {
-    RULES.get_or_init(|| {
-        let dir = crate::shell::app_data_dir().join("adblock");
-        let mut rs = RuleSet::default();
-        for (name, _) in RULE_LISTS {
-            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-                rs.merge(RuleSet::parse(&text));
-            }
-        }
-        rs
-    })
-}
-
-/// Download rule lists when the cache is missing or older than 7 days.
-/// Runs on a background thread; failures keep the previous cache. New rules
-/// apply from the next app start (native lists are compiled per webview
-/// config, and swapping the process-wide set mid-flight would need
-/// recompilation on both platforms).
-pub fn refresh_rules_in_background() {
-    std::thread::spawn(|| {
-        let dir = crate::shell::app_data_dir().join("adblock");
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        for (name, url) in RULE_LISTS {
-            let path = dir.join(name);
-            let fresh = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .map(|t| t.elapsed().map(|d| d.as_secs() < 7 * 24 * 3600).unwrap_or(false))
-                .unwrap_or(false);
-            if fresh {
-                continue;
-            }
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(std::time::Duration::from_secs(60)))
-                .build()
-                .new_agent();
-            match agent.get(*url).call() {
-                Ok(mut resp) => {
-                    if let Ok(text) = resp.body_mut().read_to_string() {
-                        // Sanity: a real list is hundreds of KB with the
-                        // Adblock Plus header; never cache an error page.
-                        if text.len() > 50_000 && text.contains("Adblock") {
-                            let tmp = dir.join(format!("{name}.tmp"));
-                            if std::fs::write(&tmp, &text).is_ok() {
-                                let _ = std::fs::rename(&tmp, &path);
-                            }
-                        }
-                    }
-                }
-                Err(e) => eprintln!("pinea: adblock rule download {name} failed: {e}"),
-            }
-        }
-    });
-}
-
-#[cfg(test)]
-mod stage2_tests {
-    use super::*;
-
-    const SAMPLE: &str = "\
-! comment
-[Adblock Plus 2.0]
+    fn sample_rules() -> Rules {
+        const SAMPLE: &str = "\
 ||ads.example.com^
 ||tracker.example.net^$third-party
 ||restricted.example.org^$domain=foo.com
-@@||allowed.ads.example.com^
-||cdn.example.com/banner/
-##.generic-ad
-news.example.com##.site-ad
-example.com#@#.not-this
-/regex.*rule/
 ||firstparty.example.com^$~third-party
+||cdn.example.com/banner/
+@@||allowed.ads.example.com^
+/ads[0-9]+\\.js/
+##.generic-ad
+example.com##.site-ad
+example.com##.promo:has-text(Sponsored)
+example.com##.promo2:has-text('Sponsored')
+example.com##.promo3:has-text(/sponsored/i)
+example.com##.promo4:upward(2)
+example.com##.box:style(color: red)
+example.com##+js(abort-on-property-read, __adFlag)
 ";
-
-    #[test]
-    fn parses_host_exception_and_cosmetic_rules() {
-        let rs = RuleSet::parse(SAMPLE);
-        assert!(rs.blocked_hosts.contains("ads.example.com"));
-        assert!(rs.blocked_hosts.contains("tracker.example.net"));
-        assert!(!rs.blocked_hosts.contains("restricted.example.org"));
-        assert!(!rs.blocked_hosts.contains("firstparty.example.com"));
-        assert!(rs.exception_hosts.contains("allowed.ads.example.com"));
-        assert_eq!(rs.generic_cosmetic, vec![".generic-ad".to_string()]);
-        assert!(rs.cosmetic_for("news.example.com").contains(&".site-ad".to_string()));
-    }
-
-    #[test]
-    fn should_block_respects_exceptions_and_first_party() {
-        let rs = RuleSet::parse(SAMPLE);
-        assert!(rs.should_block("https://ads.example.com/x.js", "news.site"));
-        assert!(rs.should_block("https://sub.ads.example.com/x.js", "news.site"));
-        assert!(!rs.should_block("https://allowed.ads.example.com/x.js", "news.site"));
-        assert!(!rs.should_block("https://ads.example.com/x.js", "example.com"));
-        assert!(rs.should_block("https://cdn.example.com/banner/a.png", "news.site"));
-        assert!(!rs.should_block("https://example.com/index.html", "news.site"));
-        assert!(!rs.should_block("data:text/plain,hi", "news.site"));
-    }
-
-    #[test]
-    fn content_rule_list_json_shape() {
-        let rs = RuleSet::parse(SAMPLE);
-        let json = rs.content_rule_list_json();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let arr = v.as_array().unwrap();
-        let block_idx = arr
-            .iter()
-            .position(|r| {
-                r["action"]["type"] == "block"
-                    && r["trigger"]["url-filter"]
-                        .as_str()
-                        .unwrap()
-                        .contains("ads\\.example\\.com")
-            })
-            .expect("缺少 ads.example.com 的 block 规则");
-        // ignore-previous-rules 只对排在它之前的规则生效，例外必须排在拦截之后
-        let exc_idx = arr
-            .iter()
-            .position(|r| {
-                r["action"]["type"] == "ignore-previous-rules"
-                    && r["trigger"]["url-filter"]
-                        .as_str()
-                        .unwrap()
-                        .contains("allowed\\.ads\\.example\\.com")
-            })
-            .expect("缺少 allowed.ads.example.com 的例外规则");
-        assert!(block_idx < exc_idx, "例外规则必须排在 block 规则之后");
-        // WebKit 内容拦截器不支持正则 `|` 交替，出现即整表编译失败
-        for r in arr {
-            let f = r["trigger"]["url-filter"].as_str().unwrap();
-            assert!(!f.contains('|'), "url-filter 含 WebKit 不支持的交替: {f}");
-            assert!(!f.contains("\\-"), "url-filter 含多余转义: {f}");
+        let mut set = adblock::FilterSet::new(false);
+        set.add_filter_list(SAMPLE.to_string(), adblock::lists::ParseOptions::default());
+        let mut engine = adblock::Engine::new_with_filter_set(set);
+        engine.use_resources(vec![adblock::resources::Resource {
+            name: "abort-on-property-read.js".to_string(),
+            aliases: vec![],
+            kind: adblock::resources::ResourceType::Template,
+            content: "Y29uc29sZS5sb2coe3sxfX0pOw==".to_string(),
+            dependencies: vec![],
+            permission: Default::default(),
+        }]);
+        Rules {
+            engine,
+            hash: "test".into(),
+            list_names: Vec::new(),
+            generic_selectors: Vec::new(),
         }
     }
 
     #[test]
-    fn host_url_filter_matches_host_and_subdomains() {
-        let f = host_url_filter("doubleclick.net");
-        assert_eq!(f, "^https?://([^/]+\\.)?doubleclick\\.net[/:?#]");
-        // 子域可选组 + 主机边界字符类；无 `|` 交替（WebKit 不支持）
-        assert!(!f.contains('|'));
-        // 真实 JSON 不含多余转义（WebKit 严格解析 `\-` 之外的转义）
-        assert!(!f.contains("\\-"));
+    fn engine_honours_options_exceptions_and_regex() {
+        let rs = sample_rules();
+        let page = "https://news.site/article";
+        // 主机规则 + 子域
+        assert!(rs.should_block("https://ads.example.com/x.js", page, "script"));
+        assert!(rs.should_block("https://sub.ads.example.com/x.js", page, "image"));
+        // @@ 例外
+        assert!(!rs.should_block("https://allowed.ads.example.com/x.js", page, "script"));
+        // $third-party：跨站拦，同站放行
+        assert!(rs.should_block("https://tracker.example.net/p.gif", page, "image"));
+        assert!(!rs.should_block(
+            "https://tracker.example.net/p.gif",
+            "https://www.example.net/",
+            "image"
+        ));
+        // $domain=foo.com：只在 foo.com 页面拦
+        assert!(rs.should_block(
+            "https://restricted.example.org/x.js",
+            "https://foo.com/",
+            "script"
+        ));
+        assert!(!rs.should_block(
+            "https://restricted.example.org/x.js",
+            "https://bar.com/",
+            "script"
+        ));
+        // $~third-party：只拦第一方
+        assert!(rs.should_block(
+            "https://firstparty.example.com/x.js",
+            "https://firstparty.example.com/page",
+            "script"
+        ));
+        assert!(!rs.should_block(
+            "https://firstparty.example.com/x.js",
+            page,
+            "script"
+        ));
+        // 路径片段与正则规则
+        assert!(rs.should_block("https://cdn.example.com/banner/a.png", page, "image"));
+        assert!(rs.should_block("https://news.site/ads12.js", page, "script"));
+        // 顶层文档永不拦（避免空白页）
+        assert!(!rs.should_block("https://ads.example.com/", "https://news.site/", "document"));
+        // 非法 URL / 非 http(s) 不拦
+        assert!(!rs.should_block("data:text/plain,x", page, "other"));
     }
+
+    #[test]
+    fn cosmetic_exposes_hide_procedural_and_scriptlet() {
+        let rs = sample_rules();
+        let res = rs.cosmetic_for("https://example.com/page");
+        assert!(!res.generichide);
+        assert!(res.hide_selectors.contains(".site-ad"));
+        assert!(!res.hide_selectors.contains(".generic-ad")); // 通用类规则由 CSS 表注入
+        let procs: Vec<serde_json::Value> = res
+            .procedural_actions
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert!(procs
+            .iter()
+            .any(|p| p["selector"].as_array().map(|a| a.iter().any(|o| o["type"] == "has-text" && o["arg"] == "Sponsored")).unwrap_or(false)));
+        assert!(procs
+            .iter()
+            .any(|p| p["action"]["type"] == "style" && p["action"]["arg"] == "color: red"));
+        assert!(res.injected_script.contains("__adFlag"));
+        // 其他站点不应拿到 example.com 的隐藏规则
+        let other = rs.cosmetic_for("https://other.example/page");
+        assert!(!other.hide_selectors.contains(".site-ad"));
+        assert!(other.procedural_actions.is_empty());
+    }
+
 }
+

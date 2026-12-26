@@ -31,12 +31,16 @@ TEST_HTML = b"""<!doctype html><html><head><meta charset="utf-8">
 <link id="adcss" rel="stylesheet" href="http://127.0.0.2:8765/ad.css" onload="window.__adLoad=1" onerror="window.__adErr=1">
 </head><body>
 <div id="adbox" class="ad-banner" style="height:20px">AD</div>
-<div id="banner" class="cookie-banner" style="width:320px;height:80px;position:fixed;bottom:0;left:0">
+<div id="sitead" class="qz-site-ad">site ad</div>
+<div id="promo" class="qz-promo" style="height:20px">Sponsored content</div>
+<div id="banner" class="qzconsent" style="width:320px;height:80px;position:fixed;bottom:0;left:0">
 <button id="rej" onclick="window.__rejected=(window.__rejected||0)+1">Reject all</button>
 </div>
 <img id="adimg" src="https://doubleclick.net/pixel.png">
 <script>
 window.__rejected = 0;
+window.__qzAdBlockedRead = false;
+try { void window.__qzAdRead; } catch (e) { window.__qzAdBlockedRead = true; }
 fetch('https://doubleclick.net/fetch-test')
   .then(()=>{window.__fetch='ok'})
   .catch(e=>{window.__fetch=String(e && e.message)});
@@ -52,6 +56,10 @@ window.__collect = () => JSON.stringify({
   rej: window.__rejected||0,
   bannerDisplay: getComputedStyle(document.getElementById('banner')).display,
   adimgSrc: document.getElementById('adimg').getAttribute('src'),
+  siteAdDisplay: getComputedStyle(document.getElementById('sitead')).display,
+  promoDisplay: getComputedStyle(document.getElementById('promo')).display,
+  procCount: window.__qzAdblock && window.__qzAdblock.procedural,
+  scriptletFlag: window.__qzAdBlockedRead === true && window.__qzAdConst === 1,
   res: performance.getEntriesByType('resource').map(e=>e.name)
 });
 </script></body></html>
@@ -104,15 +112,25 @@ def main():
     data = os.path.join(home, "Library", "Application Support", "cn.zhangjh.pinea")
     rules = os.path.join(data, "adblock")
     os.makedirs(rules, exist_ok=True)
-    for name in ("easylist.txt", "easyprivacy.txt"):
-        shutil.copy2(os.path.join(REAL_RULES, name), os.path.join(rules, name))
+    for name in os.listdir(REAL_RULES):
+        src = os.path.join(REAL_RULES, name)
+        if os.path.isfile(src) and not name.endswith(".tmp"):
+            shutil.copy2(src, os.path.join(rules, name))
     # 只往隔离缓存追加测试主机 127.0.0.2，用来验证 <link> 原生拦截；
     # 页面主框架走 127.0.0.1，脚本守卫不处理 link，所以命中即原生规则生效。
     with open(os.path.join(rules, "easylist.txt"), "a") as f:
         f.write("\n||127.0.0.2^\n")
+    # 站点级规则、procedural 与 scriptlet 的端到端验证（只作用于测试主机）
+    with open(os.path.join(rules, "adguard-chinese.txt"), "a") as f:
+        f.write("\n127.0.0.1##.qz-site-ad\n")
+        f.write("127.0.0.1##.qz-promo:has-text(Sponsored)\n")
+        f.write("127.0.0.1##+js(abort-on-property-read, __qzAdRead)\n")
+        f.write("127.0.0.1##+js(set-constant, __qzAdConst, 1)\n")
     now = time.time()
-    for name in ("easylist.txt", "easyprivacy.txt"):
-        os.utime(os.path.join(rules, name), (now, now))
+    for name in os.listdir(rules):
+        path = os.path.join(rules, name)
+        if os.path.isfile(path):
+            os.utime(path, (now, now))
 
     srv = Server(("0.0.0.0", PORT), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -126,7 +144,7 @@ def main():
                     # 首个标签创建时触发原生规则异步编译，此时它没有挂规则；
                     # 编译完成后应被补挂，因此用它验证「已有标签」路径。
                     "open http://127.0.0.1:8765/blank.html",
-                    "wait 6000",
+                    "wait 12000",
                     "pageeval window.location.href='http://127.0.0.1:8765/test.html?first'",
                     "wait 6000",
                     "tabeval window.__collect ? window.__collect() : 'no-collect'",
@@ -154,7 +172,7 @@ def main():
         stdin=subprocess.DEVNULL,
         text=True,
     )
-    lines, deadline = [], time.time() + 40
+    lines, deadline = [], time.time() + 90
     try:
         for line in proc.stdout:
             line = line.rstrip()
@@ -172,8 +190,11 @@ def main():
         srv.server_close()
         shutil.rmtree(root, ignore_errors=True)
 
-    compiled = any("adblock content rule list compiled" in l for l in lines)
-    failed_compile = any("adblock content rule list compile failed" in l for l in lines)
+    compiled = any(
+        "adblock content rule list" in l and (" compiled (" in l or " reused" in l)
+        for l in lines
+    )
+    failed_compile = any("adblock content rule list" in l and "compile failed" in l for l in lines)
     payloads = []
     for line in lines:
         if line.startswith("E2E_TABEVAL "):
@@ -190,6 +211,9 @@ def main():
             ("广告位被 cosmetic 隐藏", bool(payload and payload.get("adboxDisplay") == "none")),
             ("cosmetic CSS 已注入", bool(payload and payload.get("cssInjected"))),
             ("Cookie 横幅自动点 Reject", bool(payload and payload.get("rej", 0) >= 1)),
+            ("站点级 cosmetic 隐藏", bool(payload and payload.get("siteAdDisplay") == "none")),
+            ("procedural :has-text 隐藏", bool(payload and payload.get("promoDisplay") == "none" and payload.get("procCount", 0) >= 1)),
+            ("scriptlet 注入执行（abort-on-property-read + set-constant）", bool(payload and payload.get("scriptletFlag"))),
             ("原生规则放行对照请求", bool(payload and payload.get("okLoad") == 1)),
             ("原生规则拦截测试请求", bool(payload and payload.get("adLoad") == 0 and payload.get("adErr") == 1)),
             (
