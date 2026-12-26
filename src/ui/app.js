@@ -1853,6 +1853,7 @@ function renderSettings() {
       <div class="sheet-body" id="settings-body">
         <div class="b-card" id="s-appearance-card"></div>
         <div class="b-card" id="s-search-card"></div>
+        <div class="b-card" id="s-adblock-card"></div>
         <div class="b-card" id="s-import-card"></div>
         <div class="b-card" id="s-default-card"></div>
         <div class="b-card" id="s-about-card"></div>
@@ -1860,6 +1861,7 @@ function renderSettings() {
     </aside>`;
   $('#s-appearance-card').innerHTML = appearanceCardHtml();
   $('#s-search-card').innerHTML = searchCardHtml();
+  $('#s-adblock-card').innerHTML = adblockCardHtml();
   S.chromeImport = null;
   $('#s-import-card').innerHTML = importCardHtml();
   $('#s-default-card').innerHTML = defaultCardHtml();
@@ -1892,6 +1894,24 @@ function searchCardHtml() {
     <div class="b-set-row">
       <div><div class="sl">历史保留</div><div class="sd">超期记录由后台自动清理</div></div>
       <select class="sel" id="set-history-days">${historyOptionsHtml(st.history_days)}</select>
+    </div>`;
+}
+
+function adblockCardHtml() {
+  const st = S.snap.settings;
+  const on = st.adblock_enabled !== false;
+  const list = st.adblock_allowlist || [];
+  return `<div class="b-card-title">广告与追踪拦截</div>
+    <div class="b-set-row">
+      <div><div class="sl">拦截广告与追踪器</div><div class="sd">拦截主要广告网络与分析追踪请求，隐藏广告位，自动拒绝 Cookie 横幅；无痕工作区同样生效</div></div>
+      <select class="sel" id="set-adblock">
+        <option value="1" ${on ? 'selected' : ''}>开启</option>
+        <option value="0" ${on ? '' : 'selected'}>关闭</option>
+      </select>
+    </div>
+    <div class="b-set-row stack">
+      <div><div class="sl">放行站点</div><div class="sd">这些站点不拦截（每行一个域名），改动对新打开的标签生效</div></div>
+      <textarea class="sel" id="set-adblock-allow" rows="3" spellcheck="false" placeholder="example.com">${esc(list.join('\n'))}</textarea>
     </div>`;
 }
 
@@ -2195,6 +2215,8 @@ function syncSettingsUi() {
   if (eng) eng.value = st.search_engine || 'bing';
   const hd = $('#set-history-days');
   if (hd) hd.value = String(st.history_days);
+  const ab = $('#set-adblock');
+  if (ab) ab.value = st.adblock_enabled === false ? '0' : '1';
 }
 
 function wlCardHtml() {
@@ -3431,6 +3453,10 @@ document.addEventListener('change', (e) => {
   else if (t.id === 'set-cache') updateSettings({ cacheQuotaMb: +t.value });
   else if (t.id === 'set-engine') updateSettings({ searchEngine: t.value });
   else if (t.id === 'set-history-days') updateSettings({ historyDays: +t.value });
+  else if (t.id === 'set-adblock') updateSettings({ adblockEnabled: t.value === '1' });
+  else if (t.id === 'set-adblock-allow') {
+    updateSettings({ adblockAllowlist: t.value.split(/\s+/).map((x) => x.trim()).filter(Boolean) });
+  }
 });
 
 document.addEventListener('keydown', (e) => {

@@ -80,6 +80,10 @@ pub struct SettingsView {
     /// Global font-size tier: "small" | "standard" | "large" | "larger".
     /// Drives the shell UI webview zoom and every page webview's base scale.
     pub font_size: String,
+    /// Built-in ad/tracker blocking (stage 1 script guard). Default on.
+    pub adblock_enabled: bool,
+    /// Hosts exempt from ad blocking (exact host or subdomain match).
+    pub adblock_allowlist: Vec<String>,
 }
 
 /// Font-size tiers. "standard" is the default and maps to 16px body text
@@ -610,6 +614,12 @@ pub fn load_settings(conn: &Connection) -> SettingsView {
         font_size: normalize_font_size(
             &get_setting(conn, "font_size").unwrap_or_else(|| FONT_SIZE_STANDARD.into()),
         ),
+        adblock_enabled: get_setting(conn, "adblock_enabled")
+            .map(|v| v != "0")
+            .unwrap_or(true),
+        adblock_allowlist: get_setting(conn, "adblock_allowlist")
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default(),
     }
 }
 
