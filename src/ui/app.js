@@ -2892,7 +2892,7 @@ function syncCardHtml() {
     return `${title}<div class="b-set-row"><div><div class="sl">正在读取同步状态</div></div></div>`;
   }
   const last = st.last_sync_at ? new Date(st.last_sync_at).toLocaleString() : '尚未同步';
-  const stateText = !st.configured ? '未配置' : st.unlocked ? '已解锁 · 自动同步中' : '已配置 · 未解锁';
+  const stateText = !st.configured ? '未配置' : st.unlocked ? '自动同步中' : st.auto_unlock ? '已配置 · 启动自动同步' : '已暂停 · 需主密码重新开启';
   const presetOpts = SYNC_PRESETS.map(
     ([key, label]) => `<option value="${key}" ${st.preset === key ? 'selected' : ''}>${label}</option>`
   ).join('');
@@ -2908,8 +2908,8 @@ function syncCardHtml() {
       <input class="sel" id="sync-base-url" placeholder="WebDAV 地址" value="${esc(st.base_url || presetUrl)}" spellcheck="false" />
       <input class="sel" id="sync-username" placeholder="账号" value="${esc(st.username || '')}" spellcheck="false" autocomplete="off" />
       <input class="sel" id="sync-dav-password" type="password" placeholder="应用密码" autocomplete="off" />
-      <input class="sel" id="sync-master-password" type="password" placeholder="主密码（与保险库相同）" autocomplete="off" />
-      <input class="sel" id="sync-recovery-code" placeholder="恢复码（可选，首次设置时填入可作第二恢复方式）" spellcheck="false" autocomplete="off" />
+      ${st.unlocked ? '' : `<input class="sel" id="sync-master-password" type="password" placeholder="主密码（与保险库相同，首次设置/加入时填一次）" autocomplete="off" />
+      <input class="sel" id="sync-recovery-code" placeholder="恢复码（可选，首次设置时填入可作第二恢复方式）" spellcheck="false" autocomplete="off" />`}
     </div>
     <div class="b-set-row">
       <div><div class="sl">同步历史记录</div><div class="sd">默认关闭；开启后同步最近 90 天历史（同样加密）</div></div>
@@ -2922,14 +2922,14 @@ function syncCardHtml() {
       <div><div class="sl">上次同步</div><div class="sd">${esc(last)}${st.pending_events ? ` · 待推送 ${st.pending_events} 条变更` : ''}${st.last_error ? ` · 上次失败：${esc(st.last_error)}` : ''}</div></div>
       <div>
         <button class="btn" data-action="sync-test" ${S.sync.busy ? 'disabled' : ''}>测试连接</button>
-        <button class="btn primary" data-action="sync-configure" ${S.sync.busy ? 'disabled' : ''}>${st.configured ? '保存并解锁同步' : '开启同步'}</button>
-        ${st.configured && !st.unlocked ? `<button class="btn" data-action="sync-unlock" ${S.sync.busy ? 'disabled' : ''}>只输主密码解锁</button>` : ''}
+        <button class="btn primary" data-action="sync-configure" ${S.sync.busy ? 'disabled' : ''}>${st.configured ? (st.unlocked ? '保存配置' : '保存并开启同步') : '开启同步'}</button>
+        ${st.configured && !st.unlocked ? `<button class="btn" data-action="sync-unlock" ${S.sync.busy ? 'disabled' : ''}>输主密码开启同步</button>` : ''}
         ${st.unlocked ? `<button class="btn" data-action="sync-now" ${S.sync.busy ? 'disabled' : ''}>立即同步</button>
-        <button class="btn" data-action="sync-lock">锁定</button>` : ''}
+        <button class="btn" data-action="sync-lock">暂停同步</button>` : ''}
       </div>
     </div>
     ${S.sync.msg ? `<div class="b-note">${ICONS.info}<span>${esc(S.sync.msg)}</span></div>` : ''}
-    <div class="b-note">${ICONS.info}<span>主密码与恢复码全丢则同步数据不可恢复（与保险库同一口径）。官方中继服务器为后续付费备选，WebDAV 同步长期免费。</span></div>`;
+    <div class="b-note">${ICONS.info}<span>首次开启输一次主密码，此后同步密钥由系统钥匙串托管、启动自动同步；暂停同步会清除本机免密。主密码与恢复码全丢则同步数据不可恢复。WebDAV 同步长期免费。</span></div>`;
 }
 
 async function refreshSyncStatus() {
@@ -4679,7 +4679,7 @@ async function handleAction(action, el, e) {
       const f = syncFormValues();
       await syncRun(
         () => invoke('sync_unlock', { masterPassword: f.masterPassword }),
-        '同步已解锁'
+        '同步已开启，此后自动同步'
       );
       break;
     }
@@ -4687,7 +4687,7 @@ async function handleAction(action, el, e) {
       await syncRun(() => invoke('sync_now'), '同步完成');
       break;
     case 'sync-lock':
-      await syncRun(() => invoke('sync_lock'), '同步已锁定，后台自动同步暂停');
+      await syncRun(() => invoke('sync_lock'), '同步已暂停，本机免密已清除');
       break;
     case 'vault-os-enable':
       await vaultOsToggle(true);
