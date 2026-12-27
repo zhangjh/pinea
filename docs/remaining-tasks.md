@@ -163,8 +163,11 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   再定 ¥29/月、¥199/年参考价是否成立。
 - [ ] 订阅额度服务：账号、支付、模型路由（便宜/强模型分层）、
   按任务次数计量、单任务上限与异常熔断；不留存页面正文与浏览数据。
-- [ ] 端到端加密云同步（替代/并行于 Drive 方案，见 design.md §8
-  与 §9.5 叙事修正）：标签树/工作区/设置跨设备，密钥用户持有。
+- [x] WebDAV 端到端加密同步（2026-12-27 实现，design.md §8）：
+  标签树/工作区/设置/保险库密文跨设备，历史可选默认关（90 天）；
+  国内预设坚果云、海外 Nextcloud/Koofr 同一代码路径；同步免费，
+  官方中继付费备选未实现。字段级事件合并+墓碑+批次/快照，
+  真机坚果云实测待补（见 docs/sync-verify.md）。
 - [ ] 买断版离线签名 License Key；BYOK 用户订阅折扣档。
 - [ ] 团队版后置：共享工作区、统一配置、管理员策略。
 
@@ -179,8 +182,8 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   表单识别启发式（多步登录、SPA、跨域 iframe）与误填回归清单。（2026-12-27 完成：`src/rust/vault/autofill.rs` 注入脚本 + `pinea-bridge://vault` 桥；Rust 只信标签实际 `current_url`，域名精确/后缀匹配；页内 closed Shadow DOM 下拉、锁定态「解锁保险库并填充密码」经系统免密或外壳解锁后自动填；保存/更新提示改为页面右上角非阻断浮动卡片（open Shadow DOM，无遮罩不阻断页面操作，页面只拿 token/站点/用户名、不含明文，Rust 按当前标签实际主机校验 token）；锁定时点「解锁并保存」先试系统免密，否则开外壳解锁面板（主密码只在壳内输入），解锁后自动保存并收起提示；提交同任务导航会顶掉 bridge，故加同源同标签 30 秒 `sessionStorage` 凭据交接（`landed`）修复保存提示丢失；手动填充 `vault_fill_active` 兜底；已知不识别跨域 iframe / closed Shadow DOM / contenteditable。启发式与误填回归清单见 `docs/vault-verify.md`；Playwright `tests/ui/vault.spec.js` 23 项通过（含直接加载 `autofill.js` 的右上角保存提示 3 项），实机保存提示链路已通）
 - [x] 导入 Chrome/Bitwarden/1Password 导出文件；加密导出。（2026-12-27 完成：`src/rust/vault/import.rs` 自动识别 Chrome/Bitwarden/1Password CSV 与 Bitwarden JSON、拒绝加密 Bitwarden JSON；导出为独立口令加密的 `pinea-vault-export` JSON，写下载目录；界面导入/导出面板 + 回显报告与路径）
 - [ ] Bitwarden 可选桥接保留（存量用户不强制迁移）。（本轮未做：存量用户先走导出导入迁移；导出不设限，用户随时可带数据走）
-- [ ] E2E 同步接入（随 P1-5）：密文条目 + 主密码包裹 DEK 同步，
-  新设备登录 + 主密码恢复；未开同步时卸载前提示导出备份。（未做，依赖 P1-5 同步）
+- [x] E2E 同步接入：保险库密文条目 + 主密码包裹 DEK 随 WebDAV 同步，
+  新设备填 WebDAV + 主密码恢复；未开同步时靠加密导出备份。
 - [ ] Passkey 走系统 WebAuthn；信用卡/地址填充、弱密码检查后置；
   移动端、家庭共享、泄露监测不做或远期（不要求用户全平台用松针）。（未做，按定版后置）
 - [ ] 同步上线前外部安全审计；加密方案公开设计文档。（加密方案公开设计文档已完成：`docs/vault-crypto.md`（2026-12-27）；外部安全审计未做，同步上线前进行）
