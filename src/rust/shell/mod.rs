@@ -526,6 +526,7 @@ pub fn run() {
     }
 
     crate::shortcuts::install(&shell);
+    crate::sync::start_background(shell.clone());
 
     let mut main_state: Option<MainState> = None;
     let mut main_window_id: Option<tao::window::WindowId> = None;
