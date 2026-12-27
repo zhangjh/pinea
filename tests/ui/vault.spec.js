@@ -524,7 +524,17 @@ test.describe('密码保险库 · 页面内右上角保存提示', () => {
 </body></html>`,
       })
     );
-    await page.addInitScript({ path: AUTOFILL_JS });
+    // Simulate the Rust shell cancelling pinea-bridge:// navigations:
+    // in plain Chrome the unknown-protocol navigation stays pending and
+    // blocks all further page input, so later clicks never land.
+    const fs = require('fs');
+    const src = fs.readFileSync(AUTOFILL_JS, 'utf8');
+    const stubbed = src.replace(
+      "window.location.href = 'pinea-bridge://vault?d=' + encodeURIComponent(JSON.stringify(Object.assign({ t }, data || {})));",
+      "(window.__bridge = window.__bridge || []).push(Object.assign({ t }, data || {}));"
+    );
+    if (stubbed === src) throw new Error('bridge send stub did not apply');
+    await page.addInitScript({ content: stubbed });
     await page.goto('http://127.0.0.1:4173/vault-fixture.html');
     await page.waitForFunction(() => !!window.__qzVault);
   }
@@ -612,5 +622,8 @@ test.describe('密码保险库 · 页面内右上角保存提示', () => {
 
     await page.locator('[data-pinea-vault="save"] .btn[data-save-act="dismiss"]').click();
     await expect(page.locator('[data-pinea-vault="save"]')).toHaveCount(0);
+    await expect
+      .poll(() => page.evaluate(() => window.__bridge || []))
+      .toContainEqual(expect.objectContaining({ t: 'save', token: 'vs_3', action: 'dismiss' }));
   });
 });
