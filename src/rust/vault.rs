@@ -164,20 +164,6 @@ pub struct PendingSave {
     pub at: i64,
 }
 
-/// 保存提示推送给外壳 UI 的事件负载（不含明文密码）。
-#[derive(Serialize, Clone, Debug)]
-pub struct SavePromptEvent {
-    pub token: String,
-    pub tab_id: String,
-    pub origin: String,
-    pub host: String,
-    pub username: String,
-    pub mode: String, // "save" | "update"
-    /// 当前保险库是否锁定；锁定时确认保存需要先解锁
-    pub locked: bool,
-    pub can_os_unlock: bool,
-}
-
 pub struct Vault {
     path: Option<PathBuf>,
     conn: Option<Connection>,
@@ -1264,6 +1250,12 @@ pub fn cmd_import(
 
 /// 自动锁定巡检（由 GC 每 4 秒调用）。
 pub fn tick(shell: &Shell) {
+    // 调试版自动化 E2E（隔离环境可能处于锁屏会话）可跳过自动锁定，
+    // 否则设置/解锁后下一次 tick 会立刻按「锁屏」把保险库锁回去。
+    #[cfg(debug_assertions)]
+    if std::env::var_os("PINEA_E2E_NO_AUTOLOCK").is_some() {
+        return;
+    }
     let now = now_ms();
     let mut should_lock = false;
     {

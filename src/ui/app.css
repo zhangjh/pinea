@@ -2008,10 +2008,6 @@ body.incognito .cap-chev { color: var(--incognito-bright); }
 .vault-export-done span { min-width: 0; overflow-wrap: anywhere; }
 .vault-export-done code { font-family: var(--mono); font-size: 10.5px; }
 
-/* save / update prompt */
-.vault-save-prompt .perm-ico { background: var(--pine-soft); color: var(--pine); }
-.vault-save-unlock { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
-.vault-save-prompt .vault-msg { color: var(--danger); }
 .vault-card > .btn,
 .vault-form-actions .btn { display: inline-flex; align-items: center; gap: 5px; }
 .vault-card > .btn svg,

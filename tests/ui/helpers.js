@@ -617,13 +617,9 @@ function installMock(page, snapshot, opts = {}) {
           );
         },
         vault_fill_active: () => ({ count: state.vault.fillCount }),
-        vault_save_prompt_answer: ({ token, action, password }) => {
-          state.lastSaveAnswer = { token, action, password: password || '' };
-          if (action === 'save' && !state.vault.unlocked) {
-            if (password !== state.vault.password) throw new Error('主密码不正确');
-            state.vault.unlocked = true;
-            emitVault();
-          }
+        vault_save_prompt_answer: ({ token, action }) => {
+          state.lastSaveAnswer = { token, action };
+          if (action === 'save' && !state.vault.unlocked) throw new Error('保险库已锁定');
           return null;
         },
       };

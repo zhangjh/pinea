@@ -24,7 +24,7 @@
 
 - `vault.db` 或整盘备份被拷走：没有主密码 / 恢复码 / 本机系统账号，无法解出条目；密码学保护不依赖文件权限。
 - 离线暴力破解主密码：Argon2id 内存硬 + 每条目独立密钥 + 高熵恢复码；且系统钥匙串那条路把 DEK 绑到 Secure Enclave / TPM 与本机系统账号（`kSecAccessControlUserPresence` / DPAPI CurrentUser），拷走数据库后无此硬件路径可走。
-- 页面脚本伪造来源：保存提示与填充候选由 Rust 侧按标签实际 `current_url` 判定域名，不信任页面自报的 origin；页面只能拿到「同域名候选列表」或保存/不保存的结论。
+- 页面脚本伪造来源：保存提示的展示与填充候选均由 Rust 侧按标签实际 `current_url` 判定域名，不信任页面自报的 origin；页面只能拿到「同域名候选列表」，以及自己这个标签待确认保存的 token 与站点/用户名（无密码）。
 - 无痕工作区泄漏：无痕标签不注入页面脚本、不读写保险库、不弹保存提示。
 - 离开电脑未锁屏：闲置超时（默认 15 分钟，可调 5/15/30/60/不自动锁）+ 系统锁屏 / 休眠触发锁定。
 
@@ -146,7 +146,11 @@ AAD 里的版本前缀（`:v1`）为后续升级算法或格式留出空间。
 - **下拉查询**（`q`）：页面在密码框获焦时上报请求 id，Rust 只回本域名条目（解锁态）或 `locked: true` / `{closed:true}`；页面把候选渲染在 closed Shadow DOM 且不发起任何网络请求。页面从下拉选条目时外壳 `touch_entry` 记录 `last_used_at`。
 - **页面内解锁**（`unlock`）：点「解锁保险库并填充密码」→ Rust 先在锁内尝试系统免密解锁（`try_os_unlock`），成功直接回传同域名条目；失败/不可用则关下拉并弹外壳解锁面板，解锁成功后自动填充当前页面。
 - **凭据候选**（`cred` / `landed`）：页面输入时防抖上报用户名+密码，Rust 只在保险库已初始化且标签非无痕时保存（120 秒 TTL）；密码 ≤1024、用户名 ≤320。表单提交同步触发的顶层导航可能顶掉同一任务的 bridge 导航，因此提交瞬间页面把凭据暂存**同源、同标签**的 `sessionStorage`（键 `__pinea_vcred`，30 秒内有效），同源新文档在 document-start 读取后立即 `removeItem` 并通过 `landed` 上报，无可见密码框即视为登录完成。跨域重定向读不到该键，等同于不生效；无提交动作的离页（`pagehide`）会清掉暂存。
-- **保存 / 更新提示**：`maybe_prompt_save` 只把 `{token, tab_id, origin, host, username, mode, locked, can_os_unlock}` 推给外壳，**不含明文密码**；token 是仅存在于外壳与 Rust 之间的随机 id，页面脚本拿不到也猜不到；用户点「保存密码」才由 Rust 在 `pending_saves` 中取出密文并加密落库。已有同 `domain+username` 且密码相同则不再提示；不同则提示「更新已保存的密码？」。锁定时可在提示框内输入主密码，解锁后完成保存（也可以关闭提示、解锁后重新登录）。
+- **保存 / 更新提示**：`maybe_prompt_save` 生成随机 token 后调用页面内 `window.__qzVault.showSave({token, mode, origin, host, username, locked, canOsUnlock})`，在页面右上角以 **open Shadow DOM 浮动卡片**展示（无全屏遮罩、不阻断页面操作、不自动抢焦点），**不含明文密码**；卡片只有站点、用户名和操作按钮，页面 DOM 里没有任何秘密。已有同 `domain+username` 且密码相同则不再提示；不同则提示「更新已保存的密码？」。
+  - 用户点「保存密码 / 更新密码 / 不保存」时，页面只通过 `pinea-bridge://vault` 的 `save` 消息回传 `{token, action}`；Rust 校验 token 属于**当前标签且当前主机一致**后才处理。`save`/`dismiss` 仅作用于该页面自己刚刚上报的 pending 凭据，不泄露条目密码；页面即使伪造 token 也只能影响自己的待保存项。
+  - 锁定时卡片只显示「解锁并保存」：Rust 先尝试系统免密解锁（成功则直接落库）；不可用或失败则打开外壳解锁面板（**主密码从不在页面内输入**），由外壳在解锁后调用 `vault_save_prompt_answer` 完成保存并收起页面提示。
+  - 保存成功/失败通过 `window.__qzVault.saveResult(token, {ok, done, updated, msg})` 回写卡片状态；外壳解锁路径带回 `hideNow` 立即收起，改用外壳 toast 确认，避免重复提示。
+  - 被页面脚本强删 DOM 隐藏提示：页面本来就能遮挡自己的 UI，最坏结果是用户这次没被提示保存；不会导致错误填充、读到已有密码或把凭据发送出去。
 - **手动填充兜底**：`vault_fill_active` 由外壳「填充当前页面」触发，仅在当前标签为 http(s) 非无痕页面时按主机匹配条目并注入 DOM（先尝试系统免密解锁，锁定且不可用则报错）。无外壳 IPC、无明文回传外壳。
 
 ## 9. 导入、导出与来源

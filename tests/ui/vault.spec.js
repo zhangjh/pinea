@@ -432,77 +432,16 @@ test.describe('密码保险库 · 安全设置与导入导出', () => {
 });
 
 test.describe('密码保险库 · 自动填充与保存提示', () => {
-  test('登录后外壳弹出保存提示，确认保存', async ({ page }) => {
-    await boot(page, makeSnapshot(), { vault: { initialized: true, unlocked: true } });
-    await emit(page, 'vault-save-request', {
-      token: 'vs_1',
-      tab_id: 'n1',
-      origin: 'https://example.com',
-      host: 'example.com',
-      username: 'alice',
-      mode: 'save',
-      locked: false,
-      can_os_unlock: false,
-    });
-    const prompt = page.locator('.vault-save-prompt');
-    await expect(prompt).toBeVisible();
-    await expect(prompt.locator('h3')).toHaveText('保存密码到保险库？');
-    await expect(prompt.locator('.perm-copy p')).toHaveText('example.com · alice');
-    await page.locator('[data-action="vault-save-confirm"]').click();
+  test('调用解锁请求（带 saveToken）：解锁后自动完成保存', async ({ page }) => {
+    await boot(page, makeSnapshot(), { vault: { initialized: true, unlocked: false, entries: [entry()] } });
+    await emit(page, 'vault-unlock-request', { host: 'github.com', saveToken: 'vs_9' });
+    await expect(page.locator('#vault-sheet')).toBeVisible();
+    await expect(page.locator('#vault-unlock-pass')).toBeVisible();
+    await page.locator('#vault-unlock-pass').fill('master-pass-1');
+    await page.locator('[data-action="vault-unlock"]').click();
+    await expect(page.locator('#vault-sheet')).toHaveCount(0);
     await expect.poll(async () => (await callsOf(page, 'vault_save_prompt_answer')).length).toBe(1);
-    expect(await lastCall(page, 'vault_save_prompt_answer')).toEqual({ token: 'vs_1', action: 'save' });
-    await expect(prompt).toHaveCount(0);
-  });
-
-  test('锁定时保存需在提示内输入主密码，更新提示使用更新文案', async ({ page }) => {
-    await boot(page, makeSnapshot(), { vault: { initialized: true, unlocked: false } });
-    await emit(page, 'vault-save-request', {
-      token: 'vs_2',
-      tab_id: 'n1',
-      origin: 'https://example.com',
-      host: 'example.com',
-      username: 'alice',
-      mode: 'update',
-      locked: true,
-      can_os_unlock: false,
-    });
-    const prompt = page.locator('.vault-save-prompt');
-    await expect(prompt.locator('h3')).toHaveText('更新已保存的密码？');
-    await page.locator('[data-action="vault-save-confirm"]').click();
-    await expect(page.locator('#vault-save-msg')).toHaveText('保险库已锁定，请输入主密码后再保存');
-    expect(await callsOf(page, 'vault_save_prompt_answer')).toEqual([]);
-
-    await page.locator('#vault-save-pass').fill('bad-pass');
-    await page.locator('#vault-save-pass').press('Enter');
-    await expect(page.locator('#vault-save-msg')).toHaveText('主密码不正确');
-
-    await page.locator('#vault-save-pass').fill('master-pass-1');
-    await page.locator('#vault-save-pass').press('Enter');
-    await expect(prompt).toHaveCount(0);
-    expect(await lastCall(page, 'vault_save_prompt_answer')).toEqual({
-      token: 'vs_2',
-      action: 'save',
-      password: 'master-pass-1',
-    });
-  });
-
-  test('不保存会回传 dismiss 并关闭提示', async ({ page }) => {
-    await boot(page, makeSnapshot(), { vault: { initialized: true, unlocked: true } });
-    await emit(page, 'vault-save-request', {
-      token: 'vs_3',
-      tab_id: 'n1',
-      origin: 'https://example.com',
-      host: 'example.com',
-      username: 'bob',
-      mode: 'save',
-      locked: false,
-      can_os_unlock: false,
-    });
-    await expect(page.locator('.vault-save-prompt')).toBeVisible();
-    await page.locator('[data-action="vault-save-dismiss"]').click();
-    await expect(page.locator('.vault-save-prompt')).toHaveCount(0);
-    await expect.poll(async () => (await callsOf(page, 'vault_save_prompt_answer')).length).toBe(1);
-    expect((await lastCall(page, 'vault_save_prompt_answer'))).toEqual({ token: 'vs_3', action: 'dismiss' });
+    expect(await lastCall(page, 'vault_save_prompt_answer')).toEqual({ token: 'vs_9', action: 'save' });
   });
 
   test('页面下拉请求解锁后：解锁成功自动填充当前页面', async ({ page }) => {
@@ -566,5 +505,112 @@ test.describe('密码保险库 · 自动填充与保存提示', () => {
     await page.keyboard.press('Escape');
     await page.locator('[data-action="open-settings"]').click();
     await expect(page.locator('#s-vault-card')).toContainText('密码保险库 · 已锁定');
+  });
+});
+
+
+test.describe('密码保险库 · 页面内右上角保存提示', () => {
+  const path = require('path');
+  const AUTOFILL_JS = path.join(__dirname, '../../src/rust/vault/autofill.js');
+
+  async function bootToastPage(page) {
+    await page.route('**/vault-fixture.html', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: `<!doctype html><html><head><meta charset="utf-8"><title>Fixture</title></head>
+<body><button id="under">underlying</button><button id="under2">underlying2</button>
+<script>window.__clicks=0;document.querySelector('#under').addEventListener('click',()=>window.__clicks++);</script>
+</body></html>`,
+      })
+    );
+    await page.addInitScript({ path: AUTOFILL_JS });
+    await page.goto('http://127.0.0.1:4173/vault-fixture.html');
+    await page.waitForFunction(() => !!window.__qzVault);
+  }
+
+  test('右上角展示提示且不阻断页面操作，保存成功后自动收起', async ({ page }) => {
+    await bootToastPage(page);
+    await page.evaluate(() =>
+      window.__qzVault.showSave({
+        token: 'vs_1',
+        mode: 'save',
+        origin: 'https://example.com',
+        host: 'example.com',
+        username: 'alice',
+        locked: false,
+        canOsUnlock: false,
+      })
+    );
+    const host = page.locator('[data-pinea-vault="save"]');
+    await expect(host).toBeVisible();
+    await expect(page.locator('[data-pinea-vault="save"] .title')).toHaveText('保存密码到保险库？');
+    await expect(page.locator('[data-pinea-vault="save"] .sub')).toHaveText('example.com · alice');
+    await expect(page.locator('[data-pinea-vault="save"] .btn.primary')).toHaveText('保存密码');
+
+    // 右上角定位，且页面其余区域仍可交互（无全屏遮罩）
+    const box = await page.locator('[data-pinea-vault="save"] .card').boundingBox();
+    expect(box.width).toBeLessThan(360);
+    expect(box.y).toBeLessThan(30);
+    expect(box.x + box.width).toBeGreaterThan(1280 - 30);
+    await page.locator('#under').click();
+    expect(await page.evaluate(() => window.__clicks)).toBe(1);
+
+    await page.locator('[data-pinea-vault="save"] [data-save-act="confirm"]').click();
+    await expect(page.locator('[data-pinea-vault="save"] .btn.primary')).toHaveText('保存中…');
+    await page.evaluate(() => window.__qzVault.saveResult('vs_1', { ok: true, done: true, updated: false }));
+    await expect(page.locator('[data-pinea-vault="save"] .title')).toHaveText('已保存密码');
+    await expect(host).toHaveCount(0, { timeout: 3500 });
+  });
+
+  test('锁定态提示解锁并保存，更新成功后显示已更新密码', async ({ page }) => {
+    await bootToastPage(page);
+    await page.evaluate(() =>
+      window.__qzVault.showSave({
+        token: 'vs_2',
+        mode: 'update',
+        origin: 'https://example.com:8443',
+        host: 'example.com',
+        username: 'alice',
+        locked: true,
+        canOsUnlock: true,
+      })
+    );
+    await expect(page.locator('[data-pinea-vault="save"] .title')).toHaveText('更新已保存的密码？');
+    await expect(page.locator('[data-pinea-vault="save"] .sub')).toHaveText('example.com:8443 · alice');
+    await expect(page.locator('[data-pinea-vault="save"] .hint')).toHaveText('保险库已锁定，解锁后保存');
+    await expect(page.locator('[data-pinea-vault="save"] .btn.primary')).toHaveText('解锁并保存');
+    await page.locator('[data-pinea-vault="save"] [data-save-act="unlock"]').click();
+    await expect(page.locator('[data-pinea-vault="save"] .btn.primary')).toHaveText('解锁中…');
+    await page.evaluate(() => window.__qzVault.saveResult('vs_2', { ok: true, done: true, updated: true }));
+    await expect(page.locator('[data-pinea-vault="save"] .title')).toHaveText('已更新密码');
+  });
+
+  test('保存失败回落锁定态并展示错误，关闭按钮可收起提示', async ({ page }) => {
+    await bootToastPage(page);
+    await page.evaluate(() =>
+      window.__qzVault.showSave({
+        token: 'vs_3',
+        mode: 'save',
+        origin: 'https://example.com',
+        host: 'example.com',
+        username: 'bob',
+        locked: false,
+        canOsUnlock: false,
+      })
+    );
+    await page.locator('[data-pinea-vault="save"] [data-save-act="confirm"]').click();
+    await page.evaluate(() => window.__qzVault.saveResult('vs_3', { ok: false, locked: true, msg: '' }));
+    await expect(page.locator('[data-pinea-vault="save"] .btn.primary')).toHaveText('解锁并保存');
+    await expect(page.locator('[data-pinea-vault="save"] .hint')).toBeVisible();
+    await expect(page.locator('[data-pinea-vault="save"] .btn.primary')).toBeEnabled();
+
+    await page.locator('[data-pinea-vault="save"] [data-save-act="unlock"]').click();
+    await page.evaluate(() => window.__qzVault.saveResult('vs_3', { ok: false, locked: true, msg: '系统验证未完成' }));
+    await expect(page.locator('[data-pinea-vault="save"] .msg')).toHaveText('系统验证未完成');
+    await expect(page.locator('[data-pinea-vault="save"] .btn.primary')).toBeEnabled();
+
+    await page.locator('[data-pinea-vault="save"] .btn[data-save-act="dismiss"]').click();
+    await expect(page.locator('[data-pinea-vault="save"]')).toHaveCount(0);
   });
 });

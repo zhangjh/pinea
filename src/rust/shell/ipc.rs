@@ -363,13 +363,7 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         "vault_save_prompt_answer" => {
             let token: String = arg(a, "token")?;
             let action: String = arg(a, "action")?;
-            let password: Option<String> = opt_arg(a, &["password"])?;
-            crate::vault::autofill::cmd_save_prompt_answer(
-                shell,
-                &token,
-                &action,
-                password.as_deref(),
-            )?;
+            crate::vault::autofill::cmd_save_prompt_answer(shell, &token, &action)?;
             json(())
         }
         other => Err(format!("unknown command: {other}")),

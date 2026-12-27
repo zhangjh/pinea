@@ -158,7 +158,14 @@ impl Shell {
         {
             return None;
         }
-        match rx.recv_timeout(Duration::from_secs(10)) {
+        // 调试版 E2E 下首次打开页面会同步生成 macOS 内容拦截规则（debug 构建
+        // 可能超过 10s），给主线程留足时间；正常运行时保持 10s 超时。
+        let timeout = if cfg!(debug_assertions) && std::env::var_os("PINEA_E2E").is_some() {
+            Duration::from_secs(45)
+        } else {
+            Duration::from_secs(10)
+        };
+        match rx.recv_timeout(timeout) {
             Ok(v) => Some(v),
             Err(_) => None,
         }

@@ -218,8 +218,7 @@ const S = {
     exportPath: '',
     busy: false,
     timer: null,
-    saveQueue: [], // 待确认的保存/更新请求（SavePromptEvent）
-    saveCurrent: null,
+    pendingSave: null, // 解锁后要保存的凭据 token（页面右上角保存提示触发）
   },
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
   update: null,
@@ -1291,7 +1290,6 @@ async function closeOverlay() {
   }
   await setNativeOverlay(false);
   if (S.find.open) $('#find-input')?.focus();
-  if (was !== 'vault-save') maybeShowVaultSavePrompt();
 }
 
 /** Close the current overlay, run an action that may switch the active webview,
@@ -1315,7 +1313,6 @@ async function closeOverlayThen(fn) {
   }
   await setNativeOverlay(false);
   if (S.find.open) $('#find-input')?.focus();
-  if (was !== 'vault-save') maybeShowVaultSavePrompt();
   return res;
 }
 
@@ -1334,7 +1331,6 @@ function renderOverlay() {
   else if (S.overlay === 'tabs') renderTabsPanel();
   else if (S.overlay === 'permission') renderPermission();
   else if (S.overlay === 'vault') renderVault();
-  else if (S.overlay === 'vault-save') renderVaultSavePrompt();
 }
 
 /* --- omnibox --- */
@@ -2942,6 +2938,7 @@ function resetVaultUi() {
   v.importResult = null;
   v.exportPath = '';
   v.busy = false;
+  v.pendingSave = null;
 }
 
 async function loadVaultEntries() {
@@ -3382,6 +3379,19 @@ async function finishVaultUnlock(st) {
   S.vault.retryUntil = 0;
   S.vault.authMode = 'password';
   await loadVaultEntries();
+  if (S.vault.pendingSave) {
+    const token = S.vault.pendingSave;
+    S.vault.pendingSave = null;
+    S.vault.pendingFill = false;
+    S.vault.unlockHost = '';
+    if (S.overlay) await closeOverlay();
+    try {
+      await invoke('vault_save_prompt_answer', { token, action: 'save' });
+    } catch (e) {
+      toast('error', '保存失败', String(e && e.message ? e.message : e));
+    }
+    return;
+  }
   if (S.vault.pendingFill) {
     S.vault.pendingFill = false;
     S.vault.unlockHost = '';
@@ -3405,6 +3415,7 @@ async function vaultLock() {
     const st = await invoke('vault_lock');
     S.vault.retryUntil = 0;
     S.vault.pendingFill = false;
+    S.vault.pendingSave = null;
     applyVaultStatus(st || { available: true, initialized: true, unlocked: false });
     toast('info', '密码保险库已锁定', '解锁后才能自动填充和保存密码');
   } catch (e) {
@@ -3779,97 +3790,11 @@ function vaultTick() {
   if (S.vault.status && S.vault.status.unlocked && S.vault.view === 'list') updateVaultTotpDom();
 }
 
-/* --- 保存 / 更新密码提示 --- */
-function onVaultSaveRequest(p) {
-  if (!p || !p.token) return;
-  if (S.vault.saveQueue.some((x) => x.token === p.token)) return;
-  S.vault.saveQueue.push(p);
-  if (!S.overlay) maybeShowVaultSavePrompt();
-}
-
-function maybeShowVaultSavePrompt() {
-  if (S.overlay) return;
-  const next = S.vault.saveQueue[0];
-  if (!next) return;
-  S.vault.saveCurrent = next;
-  openOverlay('vault-save');
-}
-
-function renderVaultSavePrompt() {
-  const p = S.vault.saveCurrent;
-  if (!p) {
-    overlayRoot.innerHTML = '';
-    return;
-  }
-  const isUpdate = p.mode === 'update';
-  const origin = originLabel(p.origin || p.host);
-  overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
-    <div class="confirm perm-prompt vault-save-prompt" role="dialog" aria-modal="true">
-      <div class="perm-head">
-        <span class="perm-ico">${ICONS.key}</span>
-        <div class="perm-copy">
-          <h3>${isUpdate ? '更新已保存的密码？' : '保存密码到保险库？'}</h3>
-          <p>${esc(origin)} · ${esc(p.username || '（无用户名）')}</p>
-        </div>
-      </div>
-      ${p.locked
-        ? `<div class="vault-save-unlock">
-             <input class="sel vault-input" id="vault-save-pass" type="password" placeholder="保险库已锁定，输入主密码以保存" data-enter="vault-save-confirm" autocomplete="current-password" spellcheck="false">
-             <div class="vault-msg" id="vault-save-msg">${p.can_os_unlock ? '' : '也可以先关闭本提示，解锁保险库后再登录保存。'}</div>
-           </div>`
-        : `<div class="vault-msg" id="vault-save-msg"></div>`}
-      <div class="confirm-actions">
-        <button class="btn" data-action="vault-save-dismiss">不保存</button>
-        <button class="btn primary" data-action="vault-save-confirm">${isUpdate ? '更新密码' : '保存密码'}</button>
-      </div>
-    </div>`;
-  const input = $('#vault-save-pass');
-  if (input) input.focus();
-  else {
-    const btn = overlayRoot.querySelector('[data-action="vault-save-confirm"]');
-    if (btn) btn.focus();
-  }
-}
-
-async function answerVaultSaveRequest(action) {
-  const cur = S.vault.saveCurrent;
-  if (!cur) {
-    if (S.overlay === 'vault-save') await closeOverlay();
-    return;
-  }
-  if (action === 'save') {
-    const passEl = $('#vault-save-pass');
-    const pass = passEl ? passEl.value : '';
-    if (cur.locked && !pass) {
-      setVaultMsg('#vault-save-msg', '保险库已锁定，请输入主密码后再保存');
-      if (passEl) passEl.focus();
-      return;
-    }
-    try {
-      const args = { token: cur.token, action: 'save' };
-      if (cur.locked && pass) args.password = pass;
-      await invoke('vault_save_prompt_answer', args);
-    } catch (e) {
-      setVaultMsg('#vault-save-msg', String(e && e.message ? e.message : e));
-      return;
-    }
-  } else {
-    invoke('vault_save_prompt_answer', { token: cur.token, action: 'dismiss' }).catch(() => {});
-  }
-  S.vault.saveQueue = S.vault.saveQueue.filter((x) => x.token !== cur.token);
-  S.vault.saveCurrent = null;
-  const next = S.vault.saveQueue[0];
-  if (next) {
-    S.vault.saveCurrent = next;
-    renderOverlay();
-    return;
-  }
-  await closeOverlay();
-}
-
 async function onVaultUnlockRequest(p) {
   if (inIncognito()) return;
-  S.vault.pendingFill = true;
+  const saveToken = p && p.saveToken ? String(p.saveToken) : '';
+  S.vault.pendingSave = saveToken || null;
+  S.vault.pendingFill = !saveToken;
   S.vault.unlockHost = (p && p.host) || '';
   S.vault.authMode = 'password';
   S.vault.view = 'list';
@@ -3879,6 +3804,17 @@ async function onVaultUnlockRequest(p) {
   if (!st || !st.available) return;
   if (st.unlocked) {
     S.vault.pendingFill = false;
+    if (saveToken) {
+      S.vault.pendingSave = null;
+      S.vault.unlockHost = '';
+      if (S.overlay === 'vault') await closeOverlay();
+      try {
+        await invoke('vault_save_prompt_answer', { token: saveToken, action: 'save' });
+      } catch (e) {
+        toast('error', '保存失败', String(e && e.message ? e.message : e));
+      }
+      return;
+    }
     if (S.overlay === 'vault') renderVault();
     else await vaultFillActive();
     return;
@@ -4642,12 +4578,6 @@ async function handleAction(action, el, e) {
     case 'vault-copy-export-path':
       await vaultCopy(S.vault.exportPath, '导出路径');
       break;
-    case 'vault-save-confirm':
-      await answerVaultSaveRequest('save');
-      break;
-    case 'vault-save-dismiss':
-      await answerVaultSaveRequest('dismiss');
-      break;
     default:
       break;
   }
@@ -4657,7 +4587,6 @@ document.addEventListener('click', (e) => {
   const closer = e.target.closest('[data-close-overlay]');
   if (closer) {
     if (S.overlay === 'permission') answerPermission(false);
-    else if (S.overlay === 'vault-save') answerVaultSaveRequest('dismiss');
     else if (S.overlay === 'vault' && S.vault.recoveryCode) {
       // 恢复码只展示一次，必须确认保存后才能离开。
       toast('warn', '请先保存恢复码', '点击「我已妥善保存」后即可继续');
@@ -4879,7 +4808,6 @@ document.addEventListener('keydown', (e) => {
     if (S.overlay) {
       e.preventDefault();
       if (S.overlay === 'permission') answerPermission(false);
-      else if (S.overlay === 'vault-save') answerVaultSaveRequest('dismiss');
       else if (S.overlay === 'vault') {
         if (S.vault.recoveryCode) {
           toast('warn', '请先保存恢复码', '点击「我已妥善保存」后即可继续');
@@ -5169,7 +5097,6 @@ async function boot() {
     stopVaultTimer();
     if (!S.vault.status || S.vault.status.unlocked) refreshVaultStatus();
   });
-  await listen('vault-save-request', (e) => onVaultSaveRequest(e.payload));
   await listen('vault-unlock-request', (e) => {
     onVaultUnlockRequest(e.payload).catch(() => {});
   });
