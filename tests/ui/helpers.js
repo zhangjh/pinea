@@ -54,6 +54,14 @@ function installMock(page, snapshot, opts = {}) {
           };
         })(),
         vaultImportReport: clone(opts.vaultImportReport || null),
+        sync: Object.assign(
+          {
+            configured: false, unlocked: false, preset: '', base_url: '',
+            username: '', device_id: 'dev-test', history_enabled: false,
+            last_sync_at: 0, last_error: '', pending_events: 0,
+          },
+          clone(opts.sync || {})
+        ),
         seq: 0,
         normalSnapshot: null,
       };
@@ -469,6 +477,39 @@ function installMock(page, snapshot, opts = {}) {
         go_back: () => clone(state.snapshot),
         go_forward: () => clone(state.snapshot),
         // ---- 密码保险库（P1-6） ----
+        sync_status: () => clone(state.sync),
+        sync_test_connection: ({ baseUrl, username, password }) => {
+          if (!baseUrl || !username || !password) throw new Error('请填写 WebDAV 地址、账号与应用密码');
+          return null;
+        },
+        sync_configure: (args) => {
+          if (!args.masterPassword) throw new Error('请输入主密码（与保险库相同）');
+          Object.assign(state.sync, {
+            configured: true, unlocked: true, preset: args.preset,
+            base_url: args.baseUrl, username: args.username,
+            history_enabled: !!args.historyEnabled,
+            last_sync_at: Date.now(), last_error: '', pending_events: 0,
+          });
+          return clone(state.sync);
+        },
+        sync_unlock: ({ masterPassword }) => {
+          if (!masterPassword) throw new Error('主密码不正确');
+          state.sync.unlocked = true;
+          state.sync.last_sync_at = Date.now();
+          return clone(state.sync);
+        },
+        sync_now: () => {
+          state.sync.last_sync_at = Date.now();
+          return clone(state.sync);
+        },
+        sync_lock: () => {
+          state.sync.unlocked = false;
+          return clone(state.sync);
+        },
+        sync_set_history: ({ enabled }) => {
+          state.sync.history_enabled = !!enabled;
+          return clone(state.sync);
+        },
         vault_status: () => clone(vaultStatus()),
         vault_setup: ({ password }) => {
           state.vault.initialized = true;
