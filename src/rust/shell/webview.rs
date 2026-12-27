@@ -760,6 +760,7 @@ pub fn build_shell_webview(
         size: LogicalSize::new(info.width, info.height).into(),
     };
     let ipc_shell = shell.clone();
+    #[allow(unused_mut)] // only Windows mutates the builder below
     let mut builder = WebViewBuilder::new_with_web_context(context)
         .with_url(shell_url())
         .with_custom_protocol(SHELL_SCHEME.into(), assets::handle)
@@ -1069,7 +1070,7 @@ pub fn build_tab_webview(
         // navigation adjuster does not attach them twice. If compilation
         // had not finished, retrofit attaches and records instead.
         if !MAC_RULE_LISTS.lock().unwrap().is_empty() {
-            MAC_ATTACHED.lock().unwrap().insert(label.clone());
+            mac_attached_mark(&label);
         }
     }
     // macOS: wrap the tab webview in a content-area container so WKInspector's
@@ -1389,8 +1390,23 @@ static MAC_RULE_COMPILE_STARTED: std::sync::atomic::AtomicBool =
 static MAC_COMPILED_HASH: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// Labels whose webview currently has the rule lists attached.
 #[cfg(target_os = "macos")]
-static MAC_ATTACHED: std::sync::Mutex<std::collections::HashSet<String>> =
-    std::sync::Mutex::new(std::collections::HashSet::new());
+static MAC_ATTACHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Record `label` as having the native rule lists attached (dedup, const-free
+/// because `HashSet::new` is not usable in a static initializer).
+#[cfg(target_os = "macos")]
+fn mac_attached_mark(label: &str) {
+    let mut attached = MAC_ATTACHED.lock().unwrap();
+    if !attached.iter().any(|l| l == label) {
+        attached.push(label.to_string());
+    }
+}
+
+/// Forget `label` after its native rule lists were removed.
+#[cfg(target_os = "macos")]
+fn mac_attached_clear(label: &str) {
+    MAC_ATTACHED.lock().unwrap().retain(|l| l != label);
+}
 
 #[cfg(target_os = "macos")]
 fn mac_rule_lists(shell: &Shell) -> Vec<*mut objc2::runtime::AnyObject> {
@@ -1592,12 +1608,12 @@ fn retrofit_mac_rule_lists(shell: &Shell) {
                 .collect()
         };
         for label in targets {
-            if MAC_ATTACHED.lock().unwrap().contains(&label) {
+            if MAC_ATTACHED.lock().unwrap().iter().any(|l| l == &label) {
                 continue;
             }
             if let Some(wv) = ms.webviews.get(&label) {
                 attach_rule_lists_to_webview(wv, &lists);
-                MAC_ATTACHED.lock().unwrap().insert(label);
+                mac_attached_mark(&label);
             }
         }
     });
@@ -1657,7 +1673,7 @@ fn adjust_mac_adblock_for_navigation(shell: &Shell, label: &str, url: &str) {
     let sh = shell.clone();
     shell.run_on_main(move |ms| {
         let want = crate::adblock::applies_live(&url);
-        let attached = MAC_ATTACHED.lock().unwrap().contains(&label);
+        let attached = MAC_ATTACHED.lock().unwrap().iter().any(|l| l == &label);
         if want == attached {
             // Still kick compilation if lists updated in the background.
             if want {
@@ -1675,7 +1691,7 @@ fn adjust_mac_adblock_for_navigation(shell: &Shell, label: &str, url: &str) {
                 return;
             }
             attach_rule_lists_to_webview(wv, &lists);
-            MAC_ATTACHED.lock().unwrap().insert(label);
+            mac_attached_mark(&label);
         } else {
             use wry::WebViewExtMacOS;
             unsafe {
@@ -1694,7 +1710,7 @@ fn adjust_mac_adblock_for_navigation(shell: &Shell, label: &str, url: &str) {
                     let _: () = objc2::msg_send![controller, removeAllContentRuleLists];
                 }
             }
-            MAC_ATTACHED.lock().unwrap().remove(&label);
+            mac_attached_clear(&label);
         }
     });
 }

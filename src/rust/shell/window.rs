@@ -4,7 +4,9 @@
 use super::{Shell, UserEvent};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event_loop::EventLoopWindowTarget;
-use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
+use tao::window::{Fullscreen, Window, WindowBuilder};
+#[cfg(not(target_os = "macos"))]
+use tao::window::Icon;
 
 pub const TITLE: &str = "松针 Pinea";
 
