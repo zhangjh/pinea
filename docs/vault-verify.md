@@ -10,12 +10,12 @@
 | 层 | 实现 | 验证点 | 失效表现 |
 |---|---|---|---|
 | 加密与存储 | `src/rust/vault/crypto.rs`、`src/rust/vault.rs`（`vault.db`） | 三锁包裹 DEK、条目级 XChaCha20-Poly1305、恢复码、TOTP、Argon2id | 解锁报错、条目解密失败、库文件含明文 |
-| 平台密钥 | `src/rust/vault/platform.rs` | macOS 钥匙串 + `USER_PRESENCE`；Windows DPAPI + Windows Hello；空闲/锁屏检测 | 免密解锁按钮报错/不可用，降级主密码 |
+| 平台密钥 | `src/rust/vault/platform.rs` | macOS 登录钥匙串条目 + LocalAuthentication 用户在场（Touch ID / 系统密码）；Windows DPAPI + Windows Hello；空闲/锁屏检测 | 免密解锁按钮报错/不可用，降级主密码 |
 | 自动填充 | `src/rust/vault/autofill.rs` + `autofill.js`（`VAULT_JS`、bridge、保存提示） | 下拉、填充、右上角保存/更新提示、手动填充、凭据交接 | 不弹下拉/不弹提示/填错框 |
 | 外壳 UI | `src/ui/app.js`、`app.css`（`S.vault`、`renderVault`、设置卡片） | 设置卡片、首次设置/恢复码、解锁、列表/表单/生成器/安全/导入导出、锁定保存的外壳解锁面板与解锁后自动保存 | 卡片不显示、按钮无响应、事件不同步 |
 | 页面注入 | `src/rust/shell/webview.rs`（非无痕标签 document-start 注入 `VAULT_JS`，仅主框架） | `typeof window.__qzVault === 'object'`；无痕页面不存在 | 注入缺失或出现在无痕页 |
 
-数据位置：`<应用数据目录>/vault.db`（macOS `~/Library/Application Support/cn.zhangjh.pinea/`，Windows `%APPDATA%\cn.zhangjh.pinea\`），Unix 权限 `0600`；系统钥匙串条目 macOS service `cn.zhangjh.pinea.vault` / account `local-wrap-key-v1`。
+数据位置：`<应用数据目录>/vault.db`（macOS `~/Library/Application Support/cn.zhangjh.pinea/`，Windows `%APPDATA%\cn.zhangjh.pinea\`），Unix 权限 `0600`；系统钥匙串条目 macOS service `cn.zhangjh.pinea.vault` / account `local-wrap-key-v1`（调试构建用 `cn.zhangjh.pinea.vault.debug`，避免 ad-hoc 签名与发布版自签名证书的 ACL 身份冲突）。
 
 ## 2. 自动填充识别启发式（`VAULT_JS`）
 
@@ -95,13 +95,13 @@ cargo build --manifest-path src/Cargo.toml
 python3 scripts/verify-vault.py
 ```
 
-脚本行为：在 `/tmp` 建隔离 HOME 启动 `src/target/debug/pinea`（不读写真实数据目录），本地起 HTTP 服务在 `127.0.0.1:8766` 提供 `/login.html` 与 `/welcome.html`，通过 `PINEA_E2E` 驱动真实外壳 UI 与页面；脚本会关闭系统免密解锁（`vault_os_disable`）走纯主密码/恢复码链路，并设置 `PINEA_E2E_NO_AUTOLOCK=1`（隔离会话可能处于锁屏状态，跳过自动锁定以免设置/解锁后立即被锁回；仅调试构建生效）。调试构建下主线程生成广告内容拦截规则可能超过 10 秒，`PINEA_E2E` 下主线程同步调度超时放宽到 45 秒（仅调试构建生效）。
+脚本行为：在 `/tmp` 建隔离 HOME 启动 `src/target/debug/pinea`（不读写真实数据目录），本地起 HTTP 服务在 `127.0.0.1:8766` 提供 `/login.html` 与 `/welcome.html`，通过 `PINEA_E2E` 驱动真实外壳 UI 与页面；脚本会关闭系统免密解锁（`vault_os_disable`）走纯主密码/恢复码链路；调试构建下设置 `PINEA_E2E` 时系统钥匙串读写直接跳过（隔离 HOME 下登录钥匙串不可用，`SecItemAdd` 会挂起等待系统解锁对话框），并设置 `PINEA_E2E_NO_AUTOLOCK=1`（隔离会话可能处于锁屏状态，跳过自动锁定以免设置/解锁后立即被锁回；仅调试构建生效）。调试构建下主线程生成广告内容拦截规则可能超过 10 秒，`PINEA_E2E` 下主线程同步调度超时放宽到 45 秒（仅调试构建生效）。
 
 26 项断言：初始状态（可用/未创建/锁定）、设置页卡片「尚未创建」、首次设置界面、过短主密码拦截、「恢复码 8 组 4 位」、确认恢复码进入列表、新增条目入列表、锁定切解锁界面、错误主密码提示「主密码不正确」、主密码解锁载入条目、小写恢复码解锁、登录页注入 `__qzVault`、手动填充命中、「表单填入 alice/pinea-secret-9」；提交后右上角非阻断提示（标题/站点/用户名，页面无遮罩且仍可交互、位置 `top 12 right 12`）、点保存进入「已保存密码」并约 1.7 秒自动收起、新凭据落库两条；锁定后改密登录显示「解锁并保存」与锁提示、点解锁打开外壳解锁面板、输入主密码后自动保存并关闭面板（页面提示同步收起、条目原地更新为 `bob=newpass-88` 不新增）；再次登录显示「更新已保存的密码？」、点「不保存」收起提示且不写入 `newpass-99`；`vault.db` 权限 `0600`、`vault.db` 不含主密码/明文密码/备注。
 
 ### 4.4 真机待验清单（本轮未覆盖）
 
-- macOS 真机：绑定系统免密解锁 → 锁定 → 点「使用 Touch ID / 系统密码 解锁」走真实钥匙串 `USER_PRESENCE` 弹窗并还原 DEK；钥匙串拒绝/取消时的错误提示与降级主密码。
+- macOS 真机：绑定系统免密解锁 → 锁定 → 点「使用 Touch ID / 系统密码 解锁」经 LocalAuthentication 弹 Touch ID（可回退系统密码）并读登录钥匙串条目还原 DEK；取消/验证失败时的错误提示与降级主密码。（此路径需要真人验证，自动化脚本不覆盖；隔离 HOME 下登录钥匙串不可用，调试构建在 `PINEA_E2E` 下跳过钥匙串读写。）
 - macOS 真机：空闲超时（把超时调到 5 分钟或临时缩短）、锁屏（Ctrl+Cmd+Q）、合盖休眠恢复后的自动锁定。
 - 真实网站的下拉与右上角保存提示交互（真实用户点击/焦点触发）：登录页下拉外观、键盘/点击选择、锁定态「解锁保险库并填充密码」、OTP 联动；右上角卡片在不同页面配色/滚动/窄视口下的观感与操作。
 - 误填回归清单中标注「手动」的条目（注册/改密/SPA/多步登录/跨域 iframe/无痕/非 http(s)）。

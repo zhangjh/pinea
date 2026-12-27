@@ -3,7 +3,7 @@
 //! 存储分成两层：
 //! - `vault.db`（独立于 `pinea.db`）：`meta` 存 KDF 参数与三种包裹后的 DEK，
 //!   `entries` 存条目密文（XChaCha20-Poly1305，条目级 nonce + AAD 绑定 id/域名）。
-//! - 系统密钥层：macOS 登录钥匙串（Touch ID / 登录密码访问控制）或 Windows
+//! - 系统密钥层：macOS 登录钥匙串条目 + LocalAuthentication 用户在场验证，或 Windows
 //!   DPAPI（+ Windows Hello）。系统层只保管「本地解锁密钥」LK，DEK 由 LK 加密后
 //!   落在 `vault.db`，任何情况下 DEK 都不以明文落盘。
 //!

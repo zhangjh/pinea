@@ -23,7 +23,7 @@
 **设计目标（能防）**
 
 - `vault.db` 或整盘备份被拷走：没有主密码 / 恢复码 / 本机系统账号，无法解出条目；密码学保护不依赖文件权限。
-- 离线暴力破解主密码：Argon2id 内存硬 + 每条目独立密钥 + 高熵恢复码；且系统钥匙串那条路把 DEK 绑到 Secure Enclave / TPM 与本机系统账号（`kSecAccessControlUserPresence` / DPAPI CurrentUser），拷走数据库后无此硬件路径可走。
+- 离线暴力破解主密码：Argon2id 内存硬 + 每条目独立密钥 + 高熵恢复码；系统免密那条路的 `os_wrap` 依赖本机系统凭据（macOS 登录钥匙串条目 + LocalAuthentication 用户在场验证；Windows DPAPI CurrentUser + Windows Hello），只拷走数据库无法解出 LK。
 - 页面脚本伪造来源：保存提示的展示与填充候选均由 Rust 侧按标签实际 `current_url` 判定域名，不信任页面自报的 origin；页面只能拿到「同域名候选列表」，以及自己这个标签待确认保存的 token 与站点/用户名（无密码）。
 - 无痕工作区泄漏：无痕标签不注入页面脚本、不读写保险库、不弹保存提示。
 - 离开电脑未锁屏：闲置超时（默认 15 分钟，可调 5/15/30/60/不自动锁）+ 系统锁屏 / 休眠触发锁定。
@@ -120,12 +120,12 @@ AAD 里的版本前缀（`:v1`）为后续升级算法或格式留出空间。
 |---|---|---|---|
 | 主密码 | 始终可用；首次设置要求 ≥8 字符；连续错 5 次起每次追加 30 秒冷却，封顶 5 分钟 | 同左 | —— 跨平台恢复根 |
 | 恢复码 | 首次设置生成一次性展示（需点「我已妥善保存」才能关闭，Esc/遮罩不可关）；`XXXX-XXXX-…` 共 8 组 32 字符（20 字节随机 → base32 无填充 → 每 4 位分组） | 同左 | —— |
-| 系统免密解锁 | 本地解锁密钥 LK（随机 32B）写入登录钥匙串通用密码条目（service `cn.zhangjh.pinea.vault`，account `local-wrap-key-v1`），访问控制 `kSecAccessControlUserPresence`（读取时由系统要求 Touch ID 或登录密码）；`meta.os_wrap = seal(LK, AAD_OS, DEK)` | LK 经 DPAPI `CryptProtectData`（CurrentUser）加密后 base64 存 `meta.os_token`（无额外钥匙串条目）；解锁前调用 `UserConsentVerifierInterop::RequestVerificationForWindowAsync` 触发 Windows Hello，验证失败/取消报错，未配置 Windows Hello 时直接走 DPAPI 解密 | 设置时尝试绑定失败仅提示、不影响主密码；解锁时 `load_local_key` 失败返回错误由界面提示改用主密码；其他平台 `os_backend = ""`，设置页隐藏该行并显示「本平台仅支持主密码解锁」 |
+| 系统免密解锁 | 本地解锁密钥 LK（随机 32B）写入登录钥匙串普通通用密码条目（service `cn.zhangjh.pinea.vault`，调试构建加 `.debug` 后缀；account `local-wrap-key-v1`；ACL 默认只信任创建它的应用签名）；读取前先调用 LocalAuthentication `evaluatePolicy(LAPolicyDeviceOwnerAuthentication)` 要求 Touch ID（失败可回退系统登录密码）在场，通过后才读条目；`meta.os_wrap = seal(LK, AAD_OS, DEK)` | LK 经 DPAPI `CryptProtectData`（CurrentUser）加密后 base64 存 `meta.os_token`（无额外钥匙串条目）；解锁前调用 `UserConsentVerifierInterop::RequestVerificationForWindowAsync` 触发 Windows Hello，验证失败/取消报错，未配置 Windows Hello 时直接走 DPAPI 解密 | 设置时尝试绑定失败仅提示、不影响主密码；解锁时 `load_local_key` 失败返回错误由界面提示改用主密码；其他平台 `os_backend = ""`，设置页隐藏该行并显示「本平台仅支持主密码解锁」 |
 
-- 绑定系统解锁时先删除旧钥匙串条目再写入（带访问控制的条目不能原地更新），旧 `os_wrap` 被覆盖，旧 LK 立即作废。
+- 绑定系统解锁时先删除旧钥匙串条目再写入（重建条目与 ACL，确保只信任当前签名），旧 `os_wrap` 被覆盖，旧 LK 立即作废。
 - 关闭系统免密解锁会删除钥匙串条目 / 清空 `os_token`、`os_wrap`、`os_backend`（只解绑，不影响条目与主密码）。
 - `vault_unlock_os` 命令流程：锁外读取 LK 材料 → 平台验证并取出 LK → 锁内 `open(LK, AAD_OS, wrap)` 还原 DEK。
-- 平台说明：macOS 仅在签名后的完整 App 包里钥匙串访问控制与 Touch ID 才由系统正常接管；Windows 的 Hello 弹窗需要主窗口 HWND（`shell/window.rs` 启动时调用 `vault::platform::set_main_hwnd`）。
+- 平台说明（macOS 为什么不用 `kSecAttrAccessControl`）：带访问控制的条目只存在于数据保护钥匙串，而它要求应用带 Apple 签发的 `application-identifier` 权限；松针用本机自签名证书分发（无团队 ID / 描述文件），写入必报 `errSecMissingEntitlement(-34018)`。因此 macOS 实现是「登录钥匙串普通条目（ACL 默认只信任本应用签名）+ 应用读取前用 LocalAuthentication 强制用户在场」：Touch ID / 系统密码由系统弹窗完成，但该强制发生在应用侧；若有其它本机进程读取该条目，系统弹出的是登录钥匙串密码框（同样需要本机系统账号密码），属于同级的本机账号守卫。Windows 的 Hello 弹窗需要主窗口 HWND（`shell/window.rs` 启动时调用 `vault::platform::set_main_hwnd`）。
 
 ## 7. 解锁会话与自动锁定
 
