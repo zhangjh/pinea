@@ -311,6 +311,9 @@ pub struct Core {
     /// tab/session closed, so a late finish event cannot update a normal
     /// download record or surface a filename toast.
     pub closed_incognito_downloads: VecDeque<(String, String)>,
+    /// 内置密码保险库（design.md §7.4）。默认无落盘路径，`shell::run` 挂载
+    /// 应用数据目录下的 `vault.db`。
+    pub vault: crate::vault::Vault,
 }
 
 pub struct AppState(pub Mutex<Core>);
@@ -368,6 +371,7 @@ impl Core {
             prev_workspace: None,
             closed_incognito_tabs: VecDeque::new(),
             closed_incognito_downloads: VecDeque::new(),
+            vault: crate::vault::Vault::new(None),
         }
     }
 
@@ -943,6 +947,7 @@ pub(crate) fn handle_bridge(shell: &Shell, id: &str, u: &url::Url) {
         Some("ctx") => handle_ctx_bridge(shell, id, u),
         Some("perm") => perm::handle_bridge(shell, id, u),
         Some("geo") => perm::handle_geo_bridge(shell, id, u),
+        Some("vault") => crate::vault::autofill::handle_bridge(shell, id, u),
         _ => {}
     }
 }
@@ -1191,6 +1196,7 @@ pub(crate) fn on_load_finished(shell: &Shell, id: &str) {
     // still the active one, replacing the shell's skeleton.
     reveal_tab(shell, id);
     emit_state(shell);
+    crate::vault::autofill::on_tab_loaded(shell, id);
 }
 
 pub(crate) fn on_title(shell: &Shell, id: &str, title: &str) {
@@ -2145,6 +2151,8 @@ pub fn close_tab_internal(shell: &Shell, id: &str, permanent: bool) -> Result<()
             let _ = core.db.execute("DELETE FROM nodes WHERE id = ?1", params![id]);
         }
         core.tabs.remove(id);
+        core.vault.candidates.remove(id);
+        core.vault.pending_saves.retain(|_, p| p.tab_id != id);
         if let Some(l) = &label {
             core.label_map.remove(l);
         }
@@ -3275,7 +3283,7 @@ fn delete_workspace_internal(shell: &Shell, id: &str) -> Result<(), String> {
 // Downloads
 // ---------------------------------------------------------------------------
 
-fn downloads_dir(_shell: &Shell) -> PathBuf {
+pub(crate) fn downloads_dir(_shell: &Shell) -> PathBuf {
     default_download_dir().join("Pinea")
 }
 

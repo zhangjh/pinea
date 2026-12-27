@@ -284,6 +284,94 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
             super::window::window_ctl(shell, &action);
             json(())
         }
+        // ---- 内置密码保险库（P1-6） ----
+        "vault_status" => json(crate::vault::status(shell)),
+        "vault_setup" => {
+            let password: String = arg(a, "password")?;
+            let recovery = crate::vault::cmd_setup(shell, &password)?;
+            json(serde_json::json!({
+                "recoveryCode": recovery,
+                "status": crate::vault::status(shell)
+            }))
+        }
+        "vault_unlock" => {
+            let password: String = arg(a, "password")?;
+            json(crate::vault::cmd_unlock(shell, &password)?)
+        }
+        "vault_unlock_recovery" => {
+            let code: String = arg(a, "code")?;
+            json(crate::vault::cmd_unlock_recovery(shell, &code)?)
+        }
+        "vault_unlock_os" => json(crate::vault::cmd_unlock_os(shell)?),
+        "vault_lock" => json(crate::vault::cmd_lock(shell)),
+        "vault_list" => json(crate::vault::cmd_list(shell)?),
+        "vault_save_entry" => {
+            let entry: crate::vault::EntryDraft = arg(a, "entry")?;
+            json(crate::vault::cmd_save_entry(shell, entry)?)
+        }
+        "vault_delete_entry" => {
+            let id: String = arg(a, "id")?;
+            crate::vault::cmd_delete_entry(shell, &id)?;
+            json(())
+        }
+        "vault_totp_code" => {
+            let id: String = arg(a, "id")?;
+            json(crate::vault::cmd_totp(shell, &id)?)
+        }
+        "vault_generate_password" => {
+            let length: Option<usize> = opt_arg(a, &["length"])?;
+            let upper: Option<bool> = opt_arg(a, &["upper"])?;
+            let lower: Option<bool> = opt_arg(a, &["lower"])?;
+            let digits: Option<bool> = opt_arg(a, &["digits"])?;
+            let symbols: Option<bool> = opt_arg(a, &["symbols"])?;
+            json(crate::vault::cmd_generate_password(
+                length.unwrap_or(20),
+                upper.unwrap_or(true),
+                lower.unwrap_or(true),
+                digits.unwrap_or(true),
+                symbols.unwrap_or(true),
+            )?)
+        }
+        "vault_set_auto_lock" => {
+            let minutes: u32 = arg(a, "minutes")?;
+            json(crate::vault::cmd_set_auto_lock(shell, minutes))
+        }
+        "vault_change_password" => {
+            let old: String = arg(a, "old")?;
+            let new: String = arg(a, "new")?;
+            json(crate::vault::cmd_change_password(shell, &old, &new)?)
+        }
+        "vault_regenerate_recovery" => json(serde_json::json!({
+            "recoveryCode": crate::vault::cmd_regenerate_recovery(shell)?
+        })),
+        "vault_os_enable" => json(crate::vault::cmd_os_enable(shell)?),
+        "vault_os_disable" => json(crate::vault::cmd_os_disable(shell)?),
+        "vault_export" => {
+            let passphrase: String = arg(a, "passphrase")?;
+            json(serde_json::json!({
+                "path": crate::vault::cmd_export(shell, &passphrase)?
+            }))
+        }
+        "vault_import" => {
+            let content: String = arg(a, "content")?;
+            let passphrase: Option<String> = opt_arg(a, &["passphrase"])?;
+            json(crate::vault::cmd_import(shell, &content, passphrase.as_deref())?)
+        }
+        "vault_fill_active" => json(serde_json::json!({
+            "count": crate::vault::autofill::cmd_fill_active(shell)?
+        })),
+        "vault_save_prompt_answer" => {
+            let token: String = arg(a, "token")?;
+            let action: String = arg(a, "action")?;
+            let password: Option<String> = opt_arg(a, &["password"])?;
+            crate::vault::autofill::cmd_save_prompt_answer(
+                shell,
+                &token,
+                &action,
+                password.as_deref(),
+            )?;
+            json(())
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }

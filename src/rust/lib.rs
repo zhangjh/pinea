@@ -13,6 +13,7 @@ mod perm;
 mod shell;
 mod shortcuts;
 mod update;
+mod vault;
 
 use browser::{
     activate_tab_internal, close_tab_internal, go_back_internal, go_forward_internal,

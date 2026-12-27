@@ -495,7 +495,8 @@ pub fn run() {
             return;
         }
     };
-    let core = Core::new(conn);
+    let mut core = Core::new(conn);
+    core.vault = crate::vault::Vault::new(Some(data_dir.join("vault.db")));
     // Session restore: persisted live/warm tabs become cold on launch.
     let _ = core.db.execute(
         "UPDATE nodes SET state = 'cold' WHERE state IN ('live', 'warm')",

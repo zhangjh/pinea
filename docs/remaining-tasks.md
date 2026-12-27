@@ -12,7 +12,7 @@
 - **M1 浏览外壳**：垂直侧栏 + 顶栏地址栏；多子 WebView 标签（打开/切换/关闭、hide 温存、冷存销毁恢复）；前进/后退/刷新/页内查找/缩放/全屏/标准快捷键；下载固定目录 + 完成通知 + 风险分级提示；权限默认策略（通知拒绝、摄像头/麦克风/定位按 origin 询问、第三方 Cookie 沿用各平台引擎默认跟踪防护，不全局拦截）；会话恢复；无痕工作区（PR #19 已合并）。
 - **M2 主体**：两级树（工作区 → 标签组 → 节点；收藏组内可带可折叠书签目录节点）、内置默认分组/收藏/已归档组；Ctrl+D 收藏与 Chrome 导入书签统一落「收藏」，关闭收藏标签仍回收藏；活跃/温存/冷存/归档状态流转、已保留节点关闭即归档、普通标签进历史表；去重键（工作区 + profile + 规范化 URL）与强制新建入口；SQLite 持久化；组的标签总数/活跃数统计。
 - **M3 主体**：隐藏 3 分钟温存 / 15 分钟冷存 / 已加载标签硬上限（默认 7，可调 2–24）；GC Roots（当前/固定/音视频/未提交输入/下载中/白名单）；预算面板（应用自身与标签页进程拆分、按状态计数）；冷存超 7 天自动归档；滚动位置尽力保存。
-- **测试基线**：Rust 单测 62 项、Node 单测 19 项、Playwright UI 127 项；CI 在 ubuntu/windows/macos 三平台跑 Rust 单测，ubuntu 跑前端测试（macOS 本机跑整套 UI 用例时，18 项按 `Ctrl` 修饰键编写的快捷键用例因平台修饰键映射不同不通过，属既有环境差异）。
+- **测试基线**：Rust 单测 96 项、Node 单测 19 项、Playwright UI 140 项；CI 在 ubuntu/windows/macos 三平台跑 Rust 单测，ubuntu 跑前端测试（macOS 本机跑整套 UI 用例时，18 项按 `Ctrl` 修饰键编写的快捷键用例因平台修饰键映射不同不通过，属既有环境差异）。
 
 ---
 
@@ -169,21 +169,21 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 - [ ] 团队版后置：共享工作区、统一配置、管理员策略。
 
 ### P1-6 内置密码保险库（2026-12-26 定版，design.md §7.4）
-- [ ] 本地加密保险库：随机 DEK + XChaCha20-Poly1305 条目级加密，
+- [x] 本地加密保险库：随机 DEK + XChaCha20-Poly1305 条目级加密，
   条目密文存独立数据库 `vault.db`（不存系统钥匙串、不混 `pinea.db`；
   不丢靠同步+导出导入，钥匙串只管免密解锁与防数据库拷走离线破解，
   DEK 禁止明文落盘）；DEK 三重包裹——
   macOS Keychain/Touch ID、Windows DPAPI/Windows Hello、主密码
-  Argon2id 派生；恢复码生成与明示。
-- [ ] 保存提示、自动填充、强密码生成、TOTP、按域名手动填充兜底；
-  表单识别启发式（多步登录、SPA、跨域 iframe）与误填回归清单。
-- [ ] 导入 Chrome/Bitwarden/1Password 导出文件；加密导出；
-  Bitwarden 可选桥接保留（存量用户不强制迁移）。
+  Argon2id 派生；恢复码生成与明示。（2026-12-27 完成：`src/rust/vault.rs` + `vault/crypto.rs` + `vault/platform.rs`，`vault.db` 独立库 0600、条目级 XChaCha20-Poly1305（AAD 绑定 id+域名）、Argon2id m=65536/t=3/p=1、三锁包裹 DEK、恢复码 20 字节 base32 8 组、启动即锁 + 失败退避；macOS 实机通过 `scripts/verify-vault.py` 19 项断言；Windows 分支（DPAPI + `UserConsentVerifierInterop` + `GetLastInputInfo`）仅在独立最小 crate 做类型检查，实机回归待补；macOS 真机 Touch ID 读取与锁屏/休眠自动锁定时序待补。加密方案公开设计文档见 `docs/vault-crypto.md`）
+- [x] 保存提示、自动填充、强密码生成、TOTP、按域名手动填充兜底；
+  表单识别启发式（多步登录、SPA、跨域 iframe）与误填回归清单。（2026-12-27 完成：`src/rust/vault/autofill.rs` 注入脚本 + `pinea-bridge://vault` 桥；Rust 只信标签实际 `current_url`，域名精确/后缀匹配；页内 closed Shadow DOM 下拉、锁定态「解锁保险库并填充密码」经系统免密或外壳解锁后自动填；保存/更新提示走外壳模态且不向页面暴露明文；提交同任务导航会顶掉 bridge，故加同源同标签 30 秒 `sessionStorage` 凭据交接（`landed`）修复保存提示丢失；手动填充 `vault_fill_active` 兜底；已知不识别跨域 iframe / closed Shadow DOM / contenteditable。启发式与误填回归清单见 `docs/vault-verify.md`；Playwright `tests/ui/vault.spec.js` 22 项通过，实机保存提示链路已通）
+- [x] 导入 Chrome/Bitwarden/1Password 导出文件；加密导出。（2026-12-27 完成：`src/rust/vault/import.rs` 自动识别 Chrome/Bitwarden/1Password CSV 与 Bitwarden JSON、拒绝加密 Bitwarden JSON；导出为独立口令加密的 `pinea-vault-export` JSON，写下载目录；界面导入/导出面板 + 回显报告与路径）
+- [ ] Bitwarden 可选桥接保留（存量用户不强制迁移）。（本轮未做：存量用户先走导出导入迁移；导出不设限，用户随时可带数据走）
 - [ ] E2E 同步接入（随 P1-5）：密文条目 + 主密码包裹 DEK 同步，
-  新设备登录 + 主密码恢复；未开同步时卸载前提示导出备份。
+  新设备登录 + 主密码恢复；未开同步时卸载前提示导出备份。（未做，依赖 P1-5 同步）
 - [ ] Passkey 走系统 WebAuthn；信用卡/地址填充、弱密码检查后置；
-  移动端、家庭共享、泄露监测不做或远期（不要求用户全平台用松针）。
-- [ ] 同步上线前外部安全审计；加密方案公开设计文档。
+  移动端、家庭共享、泄露监测不做或远期（不要求用户全平台用松针）。（未做，按定版后置）
+- [ ] 同步上线前外部安全审计；加密方案公开设计文档。（加密方案公开设计文档已完成：`docs/vault-crypto.md`（2026-12-27）；外部安全审计未做，同步上线前进行）
 
 ---
 

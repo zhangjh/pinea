@@ -847,6 +847,10 @@ fn gc_tick(shell: &Shell) {
     // minute) and clear the HTTP cache once it passes `cache_quota_mb`.
     crate::cache::tick(shell);
 
+    // 1.6) 密码保险库自动锁定：闲置超时 / 锁屏 / 休眠唤醒。
+    crate::vault::tick(shell);
+    crate::vault::autofill::prune_stale(shell);
+
     // 2) probe hidden tabs for media / dirty input / scroll position
     let probes: Vec<(String, String, i64)> = {
         let st = shell.state();

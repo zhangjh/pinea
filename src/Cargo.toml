@@ -39,19 +39,29 @@ ureq = { version = "=3.1.4", default-features = false, features = ["rustls", "gz
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "content-blocking", "resource-assembler", "css-validation"] }
 # 修正旧版 uBO 脚本资源（set-constant）在注入上下文中的兼容性
 base64 = "0.23"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = "1"
+rand = "0.8"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+data-encoding = "2"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+core-foundation = "0.10"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSPasteboard", "block2", "NSApplication", "NSImage"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSBundle", "NSGeometry"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebsiteDataRecord", "block2"] }
+security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Accessibility"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Accessibility"] }
 # Same versions wry 0.58 pulls in: WebView2 CDP calls (Client Hints override)
 # and the HSTRING/PCWSTR types those bindings use.
 webview2-com = "0.39"
@@ -62,4 +72,6 @@ webview2-com-sys = "0.39"
 windows-core = "0.62"
 # 同版本 windows crate（webview2-com-sys 传递依赖），用于传递无响应体的
 # IStream 空参数给 CreateWebResourceResponse。
-windows = { version = "0.62", features = ["Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Security_Credentials_UI", "Foundation"] }
+# IAsyncOperation::join()：同步等待 Windows Hello 的验证结果。
+windows-future = "0.3"
