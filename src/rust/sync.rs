@@ -12,14 +12,18 @@
 //!   `batch-{device}-{seq}.enc`（事件批次）、
 //!   `snapshot-{device}-{seq}.enc`（全量快照 + 字段戳，带 schema 版本）。
 //!   批次过多时写快照并清理已被快照覆盖的旧批次。
-//! - 节奏：启动拉取、变更防抖（后台循环每分钟检查差分）、15 分钟轮询。
-//!   主密码解锁前不做任何同步（派生密钥只驻内存）。
+//! - 节奏：启动自动解锁后拉取、变更防抖（后台循环每分钟检查差分）、
+//!   15 分钟轮询。同步密钥由系统钥匙串托管（macOS Keychain / Windows
+//!   DPAPI，与保险库 DEK 同级），首次设置/加入时输一次主密码，此后
+//!   启动无感知自动同步；主密码仍是跨设备恢复根。用户主动暂停同步
+//!   会清除本机钥匙串包裹，下次需主密码重新开启。
 
 pub mod webdav;
 
 use crate::db::{now_ms, set_setting};
 use crate::shell::Shell;
 use crate::vault::crypto::{self, KdfParams, KEY_LEN, SALT_LEN};
+use crate::vault::platform;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -75,6 +79,8 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 pub struct SyncStatus {
     pub configured: bool,
     pub unlocked: bool,
+    /// 本机钥匙串包裹是否在（启动自动解锁、无感知同步）。
+    pub auto_unlock: bool,
     pub preset: String,
     pub base_url: String,
     pub username: String,
@@ -1085,6 +1091,7 @@ pub fn status(shell: &Shell) -> SyncStatus {
     SyncStatus {
         configured: setting_get(&core.db, "sync_base_url").is_some(),
         unlocked: SESSION.lock().unwrap().is_some(),
+        auto_unlock: meta_get(&core.db, "sync_key_os_backend").is_some(),
         preset: setting_get(&core.db, "sync_preset").unwrap_or_default(),
         base_url: setting_get(&core.db, "sync_base_url").unwrap_or_default(),
         username: setting_get(&core.db, "sync_username").unwrap_or_default(),
@@ -1099,6 +1106,90 @@ pub fn status(shell: &Shell) -> SyncStatus {
             .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0),
     }
+}
+
+/// 把同步密钥交给系统钥匙串托管，token（Windows DPAPI 密文，macOS
+/// 为空）存本地 meta。失败不阻塞同步本身，只是下次启动仍需主密码。
+fn persist_os_wrap(shell: &Shell, key: &[u8]) {
+    match platform::store_sync_key(key) {
+        Ok(token) => {
+            let st = shell.state();
+            let core = st.0.lock().unwrap();
+            let _ = ensure_tables(&core.db);
+            meta_set(&core.db, "sync_key_os_backend", platform::os_backend());
+            meta_set(&core.db, "sync_key_os_token", &b64(&token));
+        }
+        Err(e) => eprintln!("pinea: sync keychain wrap failed: {e}"),
+    }
+}
+
+fn clear_os_wrap(shell: &Shell) {
+    platform::delete_sync_key();
+    let st = shell.state();
+    let core = st.0.lock().unwrap();
+    let _ = ensure_tables(&core.db);
+    let _ = core.db.execute(
+        "DELETE FROM sync_meta WHERE key IN ('sync_key_os_backend','sync_key_os_token')",
+        [],
+    );
+}
+
+/// 启动自动解锁：钥匙串包裹在则无感知恢复会话。包裹失效（条目被删/
+/// 换系统账号）时清掉标记，回到设置页输主密码的回退路径。
+fn try_auto_unlock(shell: &Shell) -> bool {
+    if SESSION.lock().unwrap().is_some() {
+        return true;
+    }
+    let (base_url, username, token) = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        let _ = ensure_tables(&core.db);
+        let Some(backend) = meta_get(&core.db, "sync_key_os_backend") else {
+            return false;
+        };
+        if backend != platform::os_backend() || backend.is_empty() {
+            return false;
+        }
+        (
+            setting_get(&core.db, "sync_base_url"),
+            setting_get(&core.db, "sync_username").unwrap_or_default(),
+            meta_get(&core.db, "sync_key_os_token").unwrap_or_default(),
+        )
+    };
+    let Some(base_url) = base_url else { return false };
+    let Ok(token) = b64d(&token) else {
+        clear_os_wrap(shell);
+        return false;
+    };
+    let Ok(key) = platform::load_sync_key(&token) else {
+        clear_os_wrap(shell);
+        return false;
+    };
+    let dav_password = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        let Some(sealed) = meta_get(&core.db, "dav_password_sealed") else {
+            return false;
+        };
+        let Ok(plain) = b64d(&sealed).and_then(|b| crypto::open(key.as_ref(), AAD_CRED, &b))
+        else {
+            clear_os_wrap(shell);
+            return false;
+        };
+        match String::from_utf8(plain) {
+            Ok(v) => v,
+            Err(_) => return false,
+        }
+    };
+    *SESSION.lock().unwrap() = Some(Session {
+        key,
+        dav: DavConfig {
+            base_url,
+            username,
+            password: dav_password,
+        },
+    });
+    true
 }
 
 pub fn cmd_test_connection(base_url: String, username: String, password: String) -> Result<(), String> {
@@ -1246,6 +1337,7 @@ pub fn cmd_configure_and_unlock(
         );
         device_id(&core.db);
     }
+    persist_os_wrap(shell, key.as_ref());
     *SESSION.lock().unwrap() = Some(Session { key, dav });
     sync_now(shell)
 }
@@ -1300,13 +1392,17 @@ pub fn cmd_unlock(shell: &Shell, master_password: String) -> Result<SyncStatus, 
         username,
         password: dav_password,
     };
+    persist_os_wrap(shell, key.as_ref());
     *SESSION.lock().unwrap() = Some(Session { key, dav });
     let _ = history_enabled;
     sync_now(shell)
 }
 
+/// 暂停同步并清除本机免密：清会话密钥 + 删钥匙串包裹，下次开启需
+/// 重新输主密码。已同步数据与 WebDAV 配置保留。
 pub fn cmd_lock(shell: &Shell) -> SyncStatus {
     *SESSION.lock().unwrap() = None;
+    clear_os_wrap(shell);
     status(shell)
 }
 
@@ -1319,17 +1415,25 @@ pub fn cmd_set_history(shell: &Shell, enabled: bool) -> SyncStatus {
     status(shell)
 }
 
-/// 后台循环：解锁后每分钟检查本地差分（防抖推送），每 15 分钟轮询拉取。
-/// 未解锁时只睡不做事。启动时若已配置但未解锁，等用户在设置页解锁
-/// （主密码不落盘，符合 §8 密钥驻内存要求）。
+/// 后台循环：启动先尝试钥匙串自动解锁（无感知），此后每分钟检查
+/// 本地差分（防抖推送）+ 拉取。未配置/已暂停时只睡不做事。
 pub fn start_background(shell: Shell) {
     std::thread::spawn(move || {
+        if try_auto_unlock(&shell) {
+            if let Err(e) = sync_now(&shell) {
+                eprintln!("pinea: sync startup cycle failed: {e}");
+            }
+        }
         let mut tick = 0u64;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
             tick += 1;
             if SESSION.lock().unwrap().is_none() {
-                continue;
+                // 钥匙串包裹可能在运行期被重新开启（设置页解锁会直接
+                // 建会话）；这里只做一次自动解锁重试兜底。
+                if !try_auto_unlock(&shell) {
+                    continue;
+                }
             }
             // 每分钟都跑完整周期：无变更时只有一次 PROPFIND + 差分，
             // 成本低；拉取轮询实际为 1 分钟（严于 15 分钟要求，
@@ -1442,6 +1546,25 @@ mod tests {
             .query_row("SELECT event FROM sync_outbox ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert!(serde_json::from_str::<SyncEvent>(&last).unwrap().deleted);
+    }
+
+    #[test]
+    fn os_wrap_meta_roundtrip_and_clear() {
+        // 钥匙串包裹的本地标记：写入后可读回 token，清除后标记消失，
+        // 自动解锁据此回退主密码路径（平台钥匙串本身靠真机验）。
+        let conn = mem_conn();
+        ensure_tables(&conn).unwrap();
+        meta_set(&conn, "sync_key_os_backend", "keychain");
+        meta_set(&conn, "sync_key_os_token", &b64(&[1u8, 2, 3]));
+        assert_eq!(meta_get(&conn, "sync_key_os_backend").as_deref(), Some("keychain"));
+        assert_eq!(b64d(&meta_get(&conn, "sync_key_os_token").unwrap()).unwrap(), vec![1, 2, 3]);
+        conn.execute(
+            "DELETE FROM sync_meta WHERE key IN ('sync_key_os_backend','sync_key_os_token')",
+            [],
+        )
+        .unwrap();
+        assert!(meta_get(&conn, "sync_key_os_backend").is_none());
+        assert!(meta_get(&conn, "sync_key_os_token").is_none());
     }
 
     #[test]
