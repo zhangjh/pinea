@@ -366,6 +366,32 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
             crate::vault::autofill::cmd_save_prompt_answer(shell, &token, &action)?;
             json(())
         }
+        // ---- WebDAV 同步（design.md §8） ----
+        "sync_status" => json(crate::sync::status(shell)),
+        "sync_test_connection" => {
+            crate::sync::cmd_test_connection(
+                arg(a, "baseUrl")?,
+                arg(a, "username")?,
+                arg(a, "password")?,
+            )?;
+            json(())
+        }
+        "sync_configure" => json(crate::sync::cmd_configure_and_unlock(
+            shell,
+            arg(a, "preset")?,
+            arg(a, "baseUrl")?,
+            arg(a, "username")?,
+            arg(a, "davPassword")?,
+            arg(a, "masterPassword")?,
+            opt_arg(a, &["recoveryCode"])?,
+            opt_arg(a, &["historyEnabled"])?.unwrap_or(false),
+        )?),
+        "sync_unlock" => json(crate::sync::cmd_unlock(shell, arg(a, "masterPassword")?)?),
+        "sync_now" => json(crate::sync::sync_now(shell)?),
+        "sync_lock" => json(crate::sync::cmd_lock(shell)),
+        "sync_set_history" => {
+            json(crate::sync::cmd_set_history(shell, arg(a, "enabled")?))
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }
