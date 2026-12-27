@@ -4069,6 +4069,9 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
         // toggle/allowlist change applies to already-open tabs.
         let now = load_settings(&core.db);
         crate::adblock::set_live_settings(now.adblock_enabled, now.adblock_allowlist);
+        // macOS native rule lists are snapshots; sync already-open tabs.
+        #[cfg(target_os = "macos")]
+        crate::shell::webview::sync_mac_adblock_tabs(shell);
         // Apply retention immediately so shrinking the window is observable.
         prune_history(&core.db, history_days);
     }
