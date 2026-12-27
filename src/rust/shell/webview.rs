@@ -760,6 +760,7 @@ pub fn build_shell_webview(
         size: LogicalSize::new(info.width, info.height).into(),
     };
     let ipc_shell = shell.clone();
+    #[allow(unused_mut)] // only Windows mutates the builder below
     let mut builder = WebViewBuilder::new_with_web_context(context)
         .with_url(shell_url())
         .with_custom_protocol(SHELL_SCHEME.into(), assets::handle)
@@ -839,7 +840,6 @@ pub fn build_tab_webview(
         // fallback path where no custom configuration could be built.
         .with_incognito(incognito)
         .with_devtools(true);
-    let adblock_on = adblock_js.is_some();
     if let Some(js) = adblock_js {
         builder = builder.with_initialization_script(js);
     }
@@ -882,8 +882,14 @@ pub fn build_tab_webview(
     let win_page_url = std::sync::Arc::new(std::sync::Mutex::new(url.to_string()));
     #[cfg(target_os = "windows")]
     let pl_url = win_page_url.clone();
+    #[cfg(target_os = "macos")]
+    let nav_label_mac = label.clone();
+    #[cfg(target_os = "macos")]
+    let nav_shell_mac = shell.clone();
     builder = builder.with_on_page_load_handler(move |event, url| match event {
         PageLoadEvent::Started => {
+            #[cfg(target_os = "macos")]
+            adjust_mac_adblock_for_navigation(&nav_shell_mac, &nav_label_mac, &url);
             #[cfg(target_os = "windows")]
             if let Ok(mut cur) = pl_url.lock() {
                 *cur = url.clone();
@@ -1041,9 +1047,16 @@ pub fn build_tab_webview(
     });
 
     #[cfg(target_os = "macos")]
+    let mut mac_initial_hash: Option<String> = None;
+    #[cfg(target_os = "macos")]
     {
         use wry::WebViewBuilderExtMacos;
-        if let Some(cfg) = make_mac_config(incognito, adblock_on, shell) {
+        // Only attach when blocking actually applies to the initial URL;
+        // allowlisted/disabled tabs must not start with rules that would
+        // block first-load subresources before the navigation adjuster runs.
+        let adblock_on = crate::adblock::applies_live(parsed.as_str());
+        if let Some((cfg, attached_hash)) = make_mac_config(incognito, adblock_on, shell) {
+            mac_initial_hash = attached_hash;
             builder = builder.with_webview_configuration(cfg);
         }
     }
@@ -1057,15 +1070,25 @@ pub fn build_tab_webview(
     }
 
     let wv = builder.build_as_child(window).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        // Rule lists were attached via the configuration; record the hash so
+        // sync/adjust know what this webview already carries. If compilation
+        // had not finished, the completion sync attaches and records instead.
+        if let Some(hash) = mac_initial_hash {
+            mac_attached_mark(&label, &hash);
+        }
+    }
     // macOS: wrap the tab webview in a content-area container so WKInspector's
     // dock cannot resize it over Pinea's sidebar (see `wrap_in_page_container`).
     #[cfg(target_os = "macos")]
     let wv = wrap_in_page_container(wv);
     #[cfg(target_os = "windows")]
     {
-        if adblock_on {
-            install_windows_adblock(&wv, win_page_url);
-        }
+        // Always install: the handler gates on live settings per request,
+        // so allowlist/toggle changes and cross-site navigation in this
+        // tab behave correctly.
+        install_windows_adblock(&wv, win_page_url);
         navigate_with_hints_override(&wv, parsed.as_str())?;
     }
     let _ = wv.zoom(effective_zoom);
@@ -1227,7 +1250,10 @@ fn make_mac_config(
     incognito: bool,
     adblock_on: bool,
     shell: &Shell,
-) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+) -> Option<(
+    objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>,
+    Option<String>,
+)> {
     use objc2::runtime::Bool;
     use objc2::MainThreadMarker;
     use objc2_web_kit::WKWebViewConfiguration;
@@ -1242,10 +1268,12 @@ fn make_mac_config(
         // session's retained reference in `INCOGNITO_STORE`.
         unsafe { cfg.setWebsiteDataStore(&incognito_store(mtm)) };
     }
-    if adblock_on {
-        attach_mac_adblock(&cfg, shell);
-    }
-    Some(cfg)
+    let attached_hash = if adblock_on {
+        attach_mac_adblock(&cfg, shell)
+    } else {
+        None
+    };
+    Some((cfg, attached_hash))
 }
 
 /// Release the shared incognito store. Called when the session closes, after
@@ -1330,7 +1358,9 @@ fn install_windows_adblock(
                 return Ok(());
             };
             let page = page_url.lock().map(|u| u.clone()).unwrap_or_default();
-            if crate::adblock::should_block(&url, &page, req_type) {
+            if crate::adblock::applies_live(&page)
+                && crate::adblock::should_block(&url, &page, req_type)
+            {
                 let no_body: Option<&windows::Win32::System::Com::IStream> = None;
                 if let Ok(resp) = environment.CreateWebResourceResponse(
                     no_body,
@@ -1357,28 +1387,96 @@ fn install_windows_adblock(
 /// macOS native ad blocking: adblock-rust's content-blocking export split
 /// into WKContentRuleList chunks (WebKit caps a list at 150k rules), keyed by
 /// the rule-list hash in WKContentRuleListStore so unchanged lists are reused
-/// across launches. Compilation is async; tabs created before it finishes
-/// (startup restore or the first tab) are retrofitted with all chunks once
-/// ready, so every open tab gets native blocking.
+/// across launches. Compilation is async and staged: chunks are collected in
+/// `MAC_BUILDING_LISTS` until every chunk succeeds, then swapped in atomically
+/// so tabs keep the previous complete set meanwhile; once committed, every
+/// open tab is synced (new lists attached, allowlisted tabs cleared).
 #[cfg(target_os = "macos")]
 static MAC_RULE_LISTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 #[cfg(target_os = "macos")]
 static MAC_RULE_COMPILE_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
+/// Hash of the complete list set in `MAC_RULE_LISTS`. Only updated when a
+/// full compile succeeds, so failures keep the previous set active and allow
+/// a retry on the next sync/navigation.
 #[cfg(target_os = "macos")]
-fn mac_rule_lists(shell: &Shell) -> Vec<*mut objc2::runtime::AnyObject> {
-    let lists: Vec<*mut objc2::runtime::AnyObject> = MAC_RULE_LISTS
+static MAC_COMPILED_HASH: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// In-flight compile target hash and chunks (owned retains; swapped/dropped
+/// on the main thread only).
+#[cfg(target_os = "macos")]
+static MAC_BUILDING_HASH: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+#[cfg(target_os = "macos")]
+static MAC_BUILDING_LISTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Labels whose webview currently has our rule lists, with the list hash
+/// that was attached (a newer hash triggers remove-then-attach).
+#[cfg(target_os = "macos")]
+static MAC_ATTACHED: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// List hash currently attached for `label`, if tracked.
+#[cfg(target_os = "macos")]
+fn mac_attached_hash(label: &str) -> Option<String> {
+    MAC_ATTACHED
         .lock()
         .unwrap()
         .iter()
-        .map(|p| *p as *mut objc2::runtime::AnyObject)
-        .collect();
-    if !lists.is_empty() {
-        return lists;
+        .find(|(l, _)| l == label)
+        .map(|(_, h)| h.clone())
+}
+
+/// Record `label` as carrying the rule lists for `hash`.
+#[cfg(target_os = "macos")]
+fn mac_attached_mark(label: &str, hash: &str) {
+    let mut attached = MAC_ATTACHED.lock().unwrap();
+    if let Some(entry) = attached.iter_mut().find(|(l, _)| l == label) {
+        entry.1 = hash.to_string();
+    } else {
+        attached.push((label.to_string(), hash.to_string()));
     }
-    start_mac_rule_compile(shell);
-    Vec::new()
+}
+
+/// Forget `label` after its native rule lists were removed.
+#[cfg(target_os = "macos")]
+fn mac_attached_clear(label: &str) {
+    MAC_ATTACHED.lock().unwrap().retain(|(l, _)| l != label);
+}
+
+/// Drop our retain on a compiled/attached WKContentRuleList pointer. WebKit's
+/// user content controller keeps its own retain, so releasing ours here is
+/// safe even while a webview still has the list attached.
+#[cfg(target_os = "macos")]
+fn release_rule_list(addr: usize) {
+    if addr == 0 {
+        return;
+    }
+    unsafe {
+        drop(objc2::rc::Retained::from_raw(
+            addr as *mut objc2::runtime::AnyObject,
+        ));
+    }
+}
+
+/// Complete compiled list set to attach: `(hash, list pointers)`. Triggers a
+/// (re)compile when the engine hash changed, but keeps serving the previous
+/// complete set until the new compile is committed. `None` when nothing has
+/// been compiled yet (first launch before lists are ready).
+#[cfg(target_os = "macos")]
+fn mac_lists_for_attach(shell: &Shell) -> Option<(String, Vec<usize>)> {
+    let current = crate::adblock::rules().hash.clone();
+    let compiled = MAC_COMPILED_HASH.lock().unwrap().clone();
+    if compiled != current {
+        // First use, or lists were updated in the background: (re)compile.
+        start_mac_rule_compile(shell);
+    }
+    let hash = MAC_COMPILED_HASH.lock().unwrap().clone();
+    if hash.is_empty() {
+        return None;
+    }
+    let lists: Vec<usize> = MAC_RULE_LISTS.lock().unwrap().clone();
+    if lists.is_empty() {
+        return None;
+    }
+    Some((hash, lists))
 }
 
 /// Kick off lookup/compile of every rule-list chunk. Main thread only.
@@ -1390,10 +1488,32 @@ fn start_mac_rule_compile(shell: &Shell) {
     }
     let (hash, count) = crate::adblock::content_blocking_plan();
     if count == 0 {
-        eprintln!("pinea: adblock content blocker has no rules");
+        // No cached lists yet (first launch): allow a retry once the
+        // background download lands and a new tab/navigation asks again.
+        MAC_RULE_COMPILE_STARTED.store(false, Ordering::SeqCst);
+        eprintln!("pinea: adblock content blocker has no rules yet");
         return;
     }
+    let stale = std::mem::take(&mut *MAC_BUILDING_LISTS.lock().unwrap());
+    for addr in stale {
+        release_rule_list(addr);
+    }
+    *MAC_BUILDING_HASH.lock().unwrap() = hash.clone();
     mac_rule_step(shell.clone(), hash, count, 0);
+}
+
+/// Abort the in-flight compile: release any chunks built so far, reset the
+/// started flag (so a later sync/navigation retries), and keep the previous
+/// complete list set active.
+#[cfg(target_os = "macos")]
+fn abort_mac_rule_compile(reason: &str) {
+    use std::sync::atomic::Ordering;
+    let built = std::mem::take(&mut *MAC_BUILDING_LISTS.lock().unwrap());
+    for addr in built {
+        release_rule_list(addr);
+    }
+    MAC_RULE_COMPILE_STARTED.store(false, Ordering::SeqCst);
+    eprintln!("pinea: adblock content blocker compile aborted: {reason}");
 }
 
 #[cfg(target_os = "macos")]
@@ -1421,16 +1541,45 @@ fn mac_ns_error(err: *mut objc2::runtime::AnyObject) -> String {
 #[cfg(target_os = "macos")]
 fn mac_rule_step(shell: Shell, hash: String, count: usize, idx: usize) {
     if idx >= count {
-        let ready = MAC_RULE_LISTS.lock().unwrap().len();
-        eprintln!("pinea: adblock content rule lists ready ({ready}/{count})");
-        retrofit_mac_rule_lists(&shell);
+        let build_hash = MAC_BUILDING_HASH.lock().unwrap().clone();
+        let built = std::mem::take(&mut *MAC_BUILDING_LISTS.lock().unwrap());
+        MAC_RULE_COMPILE_STARTED
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if built.len() != count {
+            let got = built.len();
+            for addr in built {
+                release_rule_list(addr);
+            }
+            eprintln!(
+                "pinea: adblock content blocker incomplete ({got}/{count} chunk(s)); keeping previous lists"
+            );
+        } else {
+            let old = {
+                let mut lists = MAC_RULE_LISTS.lock().unwrap();
+                std::mem::replace(&mut *lists, built)
+            };
+            *MAC_COMPILED_HASH.lock().unwrap() = build_hash.clone();
+            for addr in old {
+                release_rule_list(addr);
+            }
+            eprintln!("pinea: adblock content rule lists ready ({count}/{count})");
+        }
+        // Re-evaluate all open tabs: attach the committed set where blocking
+        // applies (replacing stale lists), clear tabs that no longer should
+        // have rules. Then catch up if the rules changed during this compile.
+        mac_sync_open_tabs(&shell);
+        let current = crate::adblock::rules().hash.clone();
+        let compiled = MAC_COMPILED_HASH.lock().unwrap().clone();
+        if compiled != current {
+            start_mac_rule_compile(&shell);
+        }
         return;
     }
     unsafe {
         let store_cls = objc2::class!(WKContentRuleListStore);
         let store: *mut objc2::runtime::AnyObject = objc2::msg_send![store_cls, defaultStore];
         if store.is_null() {
-            eprintln!("pinea: adblock WKContentRuleListStore unavailable");
+            abort_mac_rule_compile("WKContentRuleListStore unavailable");
             return;
         }
         let ident = objc2_foundation::NSString::from_str(&format!("pinea-adblock-v3-{hash}-{idx}"));
@@ -1453,7 +1602,7 @@ fn mac_rule_step(shell: Shell, hash: String, count: usize, idx: usize) {
                     if list_addr == 0 {
                         mac_compile_step(sh_main, hash_next, count, idx);
                     } else {
-                        MAC_RULE_LISTS.lock().unwrap().push(list_addr);
+                        MAC_BUILDING_LISTS.lock().unwrap().push(list_addr);
                         eprintln!("pinea: adblock content rule list {hash_next}-{idx} reused");
                         mac_rule_step(sh_main, hash_next, count, idx + 1);
                     }
@@ -1473,8 +1622,7 @@ fn mac_rule_step(shell: Shell, hash: String, count: usize, idx: usize) {
 #[cfg(target_os = "macos")]
 fn mac_compile_step(shell: Shell, hash: String, count: usize, idx: usize) {
     let Some(json) = crate::adblock::content_blocking_chunk(&hash, idx) else {
-        eprintln!("pinea: adblock content blocker chunk missing ({hash}-{idx})");
-        mac_rule_step(shell, hash, count, idx + 1);
+        abort_mac_rule_compile(&format!("chunk missing ({hash}-{idx})"));
         return;
     };
     let json_len = json.len();
@@ -1484,7 +1632,7 @@ fn mac_compile_step(shell: Shell, hash: String, count: usize, idx: usize) {
         let store_cls = objc2::class!(WKContentRuleListStore);
         let store: *mut objc2::runtime::AnyObject = objc2::msg_send![store_cls, defaultStore];
         if store.is_null() {
-            eprintln!("pinea: adblock WKContentRuleListStore unavailable");
+            abort_mac_rule_compile("WKContentRuleListStore unavailable");
             return;
         }
         let ident = objc2_foundation::NSString::from_str(&format!("pinea-adblock-v3-{hash}-{idx}"));
@@ -1506,18 +1654,20 @@ fn mac_compile_step(shell: Shell, hash: String, count: usize, idx: usize) {
                 let hash_next = hash_cb.clone();
                 sh.run_on_main(move |_ms| {
                     if list_addr != 0 {
-                        MAC_RULE_LISTS.lock().unwrap().push(list_addr);
+                        MAC_BUILDING_LISTS.lock().unwrap().push(list_addr);
                         eprintln!(
                             "pinea: adblock content rule list {hash_next}-{idx} compiled ({json_len} bytes)"
                         );
+                        mac_rule_step(sh_main, hash_next, count, idx + 1);
                     } else {
-                        // 编译失败时整块规则不生效，必须把原因打出来便于定位。
+                        // 编译失败时整块规则不生效，必须把原因打出来便于定位；
+                        // 中止整批（保留旧完整列表），下次导航/同步会重试。
+                        let reason = err_msg.unwrap_or_else(|| "unknown error".to_string());
                         eprintln!(
-                            "pinea: adblock content rule list {hash_next}-{idx} compile failed: {}",
-                            err_msg.unwrap_or_else(|| "unknown error".to_string())
+                            "pinea: adblock content rule list {hash_next}-{idx} compile failed: {reason}"
                         );
+                        abort_mac_rule_compile(&format!("compile failed ({hash_next}-{idx})"));
                     }
-                    mac_rule_step(sh_main, hash_next, count, idx + 1);
                 });
             },
         );
@@ -1531,61 +1681,85 @@ fn mac_compile_step(shell: Shell, hash: String, count: usize, idx: usize) {
     }
 }
 
-/// Attach all compiled rule lists to tabs that opened before compilation
-/// finished (startup restore, the first tab). Main thread only.
+/// Bring `wv` in line with whether blocking should apply to its current page:
+/// remove stale/undesired rule lists, and attach the current complete set
+/// (after `removeAllContentRuleLists`, so a rules update never stacks old and
+/// new chunks). Main thread only.
 #[cfg(target_os = "macos")]
-fn retrofit_mac_rule_lists(shell: &Shell) {
+fn mac_sync_tab(shell: &Shell, wv: &WebView, label: &str, want: bool) {
+    let attached = mac_attached_hash(label);
+    if !want {
+        if attached.is_some() {
+            remove_rule_lists_from_webview(wv);
+            mac_attached_clear(label);
+        }
+        return;
+    }
+    let Some((hash, lists)) = mac_lists_for_attach(shell) else {
+        return;
+    };
+    if attached.as_deref() == Some(hash.as_str()) {
+        return;
+    }
+    remove_rule_lists_from_webview(wv);
+    attach_rule_lists_to_webview(wv, &lists);
+    mac_attached_mark(label, &hash);
+}
+
+/// Re-evaluate native rule lists for every open tab. Queued onto the main
+/// thread so callers (settings updates, compile completion) need not be on it.
+#[cfg(target_os = "macos")]
+fn mac_sync_open_tabs(shell: &Shell) {
     let sh = shell.clone();
     shell.run_on_main(move |ms| {
-        let lists: Vec<usize> = MAC_RULE_LISTS.lock().unwrap().clone();
-        if lists.is_empty() {
-            return;
-        }
-        let targets: Vec<String> = {
+        let targets: Vec<(String, String)> = {
             let st = sh.state();
             let core = st.0.lock().unwrap();
-            let settings = crate::db::load_settings(&core.db);
-            if !settings.adblock_enabled {
-                Vec::new()
-            } else {
-                core.label_map
-                    .iter()
-                    .filter_map(|(label, id)| {
-                        let rt = core.tabs.get(id)?;
-                        crate::adblock::applies(
-                            true,
-                            &rt.current_url,
-                            &settings.adblock_allowlist,
-                        )
-                        .then(|| label.clone())
-                    })
-                    .collect()
-            }
+            core.label_map
+                .iter()
+                .filter_map(|(label, id)| {
+                    let rt = core.tabs.get(id)?;
+                    Some((label.clone(), rt.current_url.clone()))
+                })
+                .collect()
         };
-        for label in targets {
+        for (label, url) in targets {
             if let Some(wv) = ms.webviews.get(&label) {
-                attach_rule_lists_to_webview(wv, &lists);
+                mac_sync_tab(&sh, wv, &label, crate::adblock::applies_live(&url));
             }
         }
     });
 }
 
-/// Attach compiled rule lists (when ready) to a tab configuration.
+/// Public hook for settings changes (toggle / allowlist): macOS native rule
+/// lists are snapshots, so already-open tabs must be synced explicitly.
 #[cfg(target_os = "macos")]
-fn attach_mac_adblock(cfg: &objc2_web_kit::WKWebViewConfiguration, shell: &Shell) {
-    let lists = mac_rule_lists(shell);
-    if lists.is_empty() {
-        return;
-    }
+pub fn sync_mac_adblock_tabs(shell: &Shell) {
+    mac_sync_open_tabs(shell);
+}
+
+/// Attach compiled rule lists (when a complete set is ready) to a tab
+/// configuration; returns the attached list hash for tracking. Main thread
+/// only.
+#[cfg(target_os = "macos")]
+fn attach_mac_adblock(
+    cfg: &objc2_web_kit::WKWebViewConfiguration,
+    shell: &Shell,
+) -> Option<String> {
+    let (hash, lists) = mac_lists_for_attach(shell)?;
     unsafe {
         let controller: *mut objc2::runtime::AnyObject =
             objc2::msg_send![cfg, userContentController];
         if !controller.is_null() {
             for list in lists {
-                let _: () = objc2::msg_send![controller, addContentRuleList: list];
+                let _: () = objc2::msg_send![
+                    controller,
+                    addContentRuleList: list as *mut objc2::runtime::AnyObject
+                ];
             }
         }
     }
+    Some(hash)
 }
 
 /// Add compiled rule lists to an already-created tab webview. Main thread only.
@@ -1612,4 +1786,44 @@ fn attach_rule_lists_to_webview(wv: &WebView, lists: &[usize]) {
                 objc2::msg_send![controller, addContentRuleList: *list as *mut objc2::runtime::AnyObject];
         }
     }
+}
+
+/// Remove every content rule list from a tab webview's user content
+/// controller. Main thread only.
+#[cfg(target_os = "macos")]
+fn remove_rule_lists_from_webview(wv: &WebView) {
+    use wry::WebViewExtMacOS;
+    unsafe {
+        let view = wv.webview();
+        let obj = &*view as *const _ as *mut objc2::runtime::AnyObject;
+        if obj.is_null() {
+            return;
+        }
+        let cfg: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, configuration];
+        if cfg.is_null() {
+            return;
+        }
+        let controller: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![cfg, userContentController];
+        if !controller.is_null() {
+            let _: () = objc2::msg_send![controller, removeAllContentRuleLists];
+        }
+    }
+}
+
+/// macOS: keep native rule lists in sync with the tab's current site.
+/// Navigating to an allowlisted site (or toggling blocking off) removes
+/// them; navigating back re-attaches. Main thread queue.
+#[cfg(target_os = "macos")]
+fn adjust_mac_adblock_for_navigation(shell: &Shell, label: &str, url: &str) {
+    let label = label.to_string();
+    let url = url.to_string();
+    let sh = shell.clone();
+    shell.run_on_main(move |ms| {
+        let Some(wv) = ms.webviews.get(&label) else {
+            return;
+        };
+        let want = crate::adblock::applies_live(&url);
+        mac_sync_tab(&sh, wv, &label, want);
+    });
 }

@@ -96,6 +96,28 @@ pub fn host_allowlisted(host: &str, allowlist: &[String]) -> bool {
     })
 }
 
+/// Live copy of the adblock settings, kept in sync by the shell whenever
+/// settings load or change. Native interception consults this per request /
+/// per navigation, so toggling the switch or editing the allowlist applies
+/// to already-open tabs instead of only to tabs created afterwards.
+static LIVE_SETTINGS: std::sync::RwLock<(bool, Vec<String>)> =
+    std::sync::RwLock::new((true, Vec::new()));
+
+pub fn set_live_settings(enabled: bool, allowlist: Vec<String>) {
+    if let Ok(mut g) = LIVE_SETTINGS.write() {
+        *g = (enabled, allowlist);
+    }
+}
+
+/// Whether blocking applies to `page_url` under the live settings.
+pub fn applies_live(page_url: &str) -> bool {
+    let (enabled, allowlist) = LIVE_SETTINGS
+        .read()
+        .map(|g| (g.0, g.1.clone()))
+        .unwrap_or((true, Vec::new()));
+    applies(enabled, page_url, &allowlist)
+}
+
 /// Whether blocking applies to a page at all: globally enabled and the page
 /// host is not on the user's allowlist.
 pub fn applies(enabled: bool, page_url: &str, allowlist: &[String]) -> bool {
@@ -112,9 +134,18 @@ pub fn applies(enabled: bool, page_url: &str, allowlist: &[String]) -> bool {
 /// Build the document-start guard script for a page, or `None` when blocking
 /// is disabled globally or the page host is allowlisted.
 pub fn guard_script(enabled: bool, page_url: &str, allowlist: &[String]) -> Option<String> {
-    if !applies(enabled, page_url, allowlist) {
+    // Always inject: the script gates itself on the *current* page host at
+    // document start, so navigating between allowlisted and normal sites in
+    // the same tab behaves correctly. Site-specific cosmetic rules are bound
+    // to the initial host and only applied while the tab stays on it.
+    let initial_host = url::Url::parse(page_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if initial_host.is_empty() {
         return None;
     }
+    let allow_json = serde_json::to_string(allowlist).unwrap_or_else(|_| "[]".into());
     let hosts_json = serde_json::to_string(BLOCKED_HOSTS).unwrap_or_else(|_| "[]".into());
 
     let rs = rules();
@@ -126,22 +157,26 @@ pub fn guard_script(enabled: bool, page_url: &str, allowlist: &[String]) -> Opti
     if !cosmetic.generichide {
         selectors.extend(rs.generic_selectors.iter().cloned());
     }
-    selectors.extend(cosmetic.hide_selectors.iter().cloned());
-    selectors.retain(|sel| {
-        !sel.contains('`')
-            && !sel.contains("${")
-            && !sel.contains("</")
-            && !sel.contains('{')
-            && !sel.contains('}')
-            && !cosmetic.exceptions.contains(sel)
-    });
-    selectors.sort();
-    selectors.dedup();
-    let css = selectors
-        .chunks(200)
-        .map(|chunk| format!("{} {{ display: none !important; }}", chunk.join(",\n")))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let clean = |mut v: Vec<String>| -> String {
+        v.retain(|sel| {
+            !sel.contains('`')
+                && !sel.contains("${")
+                && !sel.contains("</")
+                && !sel.contains('{')
+                && !sel.contains('}')
+                && !cosmetic.exceptions.contains(sel)
+        });
+        v.sort();
+        v.dedup();
+        v.chunks(200)
+            .map(|chunk| format!("{} {{ display: none !important; }}", chunk.join(",\n")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let css = clean(selectors);
+    // Site-specific hide rules only apply while the tab stays on the
+    // initial host (the guard script checks at document start).
+    let site_css = clean(cosmetic.hide_selectors.iter().cloned().collect());
 
     // Procedural / action filters: the engine hands out JSON-encoded objects.
     let proc: Vec<serde_json::Value> = cosmetic
@@ -155,8 +190,12 @@ pub fn guard_script(enabled: bool, page_url: &str, allowlist: &[String]) -> Opti
     let proc_json = serde_json::to_string(&proc).unwrap_or_else(|_| "[]".into());
 
     let mut js = GUARD_JS
+        .replace("__PINEA_AD_ENABLED__", if enabled { "true" } else { "false" })
+        .replace("__PINEA_AD_ALLOWLIST__", &allow_json)
+        .replace("__PINEA_AD_INITIAL_HOST__", &initial_host)
         .replace("__PINEA_AD_HOSTS__", &hosts_json)
         .replace("__PINEA_AD_CSS__", &css)
+        .replace("__PINEA_AD_SITE_CSS__", &site_css)
         .replace("__PINEA_PROC_ACTIONS__", &proc_json);
     // Scriptlets last so their code cannot collide with our placeholders.
     js = js.replace("/*__PINEA_SCRIPTLETS__*/", &cosmetic.injected_script);
@@ -166,6 +205,16 @@ pub fn guard_script(enabled: bool, page_url: &str, allowlist: &[String]) -> Opti
 const GUARD_JS: &str = r##"
 (() => {
   if (window.__qzAdblock) return;
+  // Gate on the current host: allowlisted pages get no guard at all, even
+  // when the tab was created on a normal site (and vice versa).
+  const ALLOWLIST = __PINEA_AD_ALLOWLIST__;
+  const hostAllowed = ALLOWLIST.some((d) => {
+    d = String(d).toLowerCase().replace(/\.$/, '');
+    return d && (location.hostname === d || location.hostname.endsWith('.' + d));
+  });
+  if (!__PINEA_AD_ENABLED__ || hostAllowed) return;
+  const INITIAL_HOST = '__PINEA_AD_INITIAL_HOST__';
+  const onInitialHost = location.hostname === INITIAL_HOST || location.hostname.endsWith('.' + INITIAL_HOST);
   const HOSTS = __PINEA_AD_HOSTS__;
   const state = window.__qzAdblock = { blocked: 0, procedural: 0 };
   const blockedHost = (h) => {
@@ -223,13 +272,16 @@ const GUARD_JS: &str = r##"
     }
   } catch (e) {}
 
-  // --- uBO scriptlets (injected by the engine for this page) ---
-  try {
+  // --- uBO scriptlets (site-specific: only on the initial host) ---
+  if (onInitialHost) {
+    try {
 /*__PINEA_SCRIPTLETS__*/
-  } catch (e) {}
+    } catch (e) {}
+  }
 
   // --- cosmetic filtering + dynamic element guard ---
   const CSS = `__PINEA_AD_CSS__`;
+  const SITE_CSS = `__PINEA_AD_SITE_CSS__`;
   const injectCss = () => {
     try {
       if (document.getElementById('__qz_adblock_css')) return;
@@ -237,6 +289,12 @@ const GUARD_JS: &str = r##"
       s.id = '__qz_adblock_css';
       s.textContent = CSS;
       (document.head || document.documentElement).appendChild(s);
+      if (SITE_CSS && onInitialHost) {
+        const ss = document.createElement('style');
+        ss.id = '__qz_adblock_site_css';
+        ss.textContent = SITE_CSS;
+        (document.head || document.documentElement).appendChild(ss);
+      }
     } catch (e) {}
   };
   const scrub = (root) => {
@@ -253,7 +311,7 @@ const GUARD_JS: &str = r##"
   };
 
   // --- procedural / action cosmetic filters ---
-  const ACTIONS = __PINEA_PROC_ACTIONS__;
+  const ACTIONS = onInitialHost ? __PINEA_PROC_ACTIONS__ : [];
   const regexArg = (s) => {
     s = String(s).trim();
     const m = /^\/(.*)\/([a-z]*)$/.exec(s);
@@ -456,7 +514,7 @@ const GUARD_JS: &str = r##"
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 /// Filter lists fetched and cached under the app data dir.
 pub const RULE_LISTS: &[(&str, &str)] = &[
@@ -527,13 +585,32 @@ fn data_dir() -> PathBuf {
     crate::shell::app_data_dir().join("adblock")
 }
 
-static RULES: OnceLock<Rules> = OnceLock::new();
+static RULES: RwLock<Option<Arc<Rules>>> = RwLock::new(None);
 
-/// The process-wide rule set: parsed from the on-disk cache at first use.
+/// The process-wide rule set: parsed from the on-disk cache at first use and
+/// hot-swapped when a background download lands, so a first launch with no
+/// cache starts blocking as soon as the lists arrive — no restart needed.
 /// Before any list is cached this is an empty engine (the guard's seed list
 /// still applies).
-pub fn rules() -> &'static Rules {
-    RULES.get_or_init(|| {
+pub fn rules() -> Arc<Rules> {
+    if let Ok(g) = RULES.read() {
+        if let Some(r) = g.as_ref() {
+            return r.clone();
+        }
+    }
+    let built = Arc::new(build_rules());
+    if let Ok(mut g) = RULES.write() {
+        if g.is_none() {
+            *g = Some(built.clone());
+            return built;
+        }
+        return g.as_ref().unwrap().clone();
+    }
+    built
+}
+
+fn build_rules() -> Rules {
+    {
         let dir = data_dir();
         let mut set = adblock::FilterSet::new(false);
         let mut names = Vec::new();
@@ -581,7 +658,16 @@ pub fn rules() -> &'static Rules {
             list_names: names,
             generic_selectors,
         }
-    })
+    }
+}
+
+/// Rebuild the engine from the on-disk cache and swap it in. Called after a
+/// background download updates any list.
+pub fn reload_rules() {
+    let built = Arc::new(build_rules());
+    if let Ok(mut g) = RULES.write() {
+        *g = Some(built);
+    }
 }
 
 fn load_scriptlet_resources(path: &Path) -> Option<Vec<adblock::resources::Resource>> {
@@ -673,26 +759,33 @@ pub fn refresh_rules_in_background() {
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
+        let mut updated = false;
         for (name, url) in RULE_LISTS {
-            download_if_stale(&dir, name, url, |text| {
+            updated |= download_if_stale(&dir, name, url, |text| {
                 text.len() > 50_000 && text.contains("Adblock")
             });
         }
         let (name, url) = SCRIPTLET_RESOURCES;
-        download_if_stale(&dir, name, url, |text| {
+        updated |= download_if_stale(&dir, name, url, |text| {
             text.len() > 5_000 && text.contains("/// ")
         });
+        if updated {
+            // Hot-swap: first launch (or a list update) takes effect now,
+            // not at next restart. Native macOS lists recompile because
+            // their cache key is the list hash.
+            reload_rules();
+        }
     });
 }
 
-fn download_if_stale(dir: &Path, name: &str, url: &str, valid: impl Fn(&str) -> bool) {
+fn download_if_stale(dir: &Path, name: &str, url: &str, valid: impl Fn(&str) -> bool) -> bool {
     let path = dir.join(name);
     let fresh = std::fs::metadata(&path)
         .and_then(|m| m.modified())
         .map(|t| t.elapsed().map(|d| d.as_secs() < 7 * 24 * 3600).unwrap_or(false))
         .unwrap_or(false);
     if fresh {
-        return;
+        return false;
     }
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(60)))
@@ -703,8 +796,10 @@ fn download_if_stale(dir: &Path, name: &str, url: &str, valid: impl Fn(&str) -> 
             if let Ok(text) = resp.body_mut().read_to_string() {
                 if valid(&text) {
                     let tmp = dir.join(format!("{name}.tmp"));
-                    if std::fs::write(&tmp, &text).is_ok() {
-                        let _ = std::fs::rename(&tmp, &path);
+                    if std::fs::write(&tmp, &text).is_ok()
+                        && std::fs::rename(&tmp, &path).is_ok()
+                    {
+                        return true;
                     }
                 } else {
                     eprintln!("pinea: adblock rule download {name} rejected (unexpected content)");
@@ -713,6 +808,7 @@ fn download_if_stale(dir: &Path, name: &str, url: &str, valid: impl Fn(&str) -> 
         }
         Err(e) => eprintln!("pinea: adblock rule download {name} failed: {e}"),
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -743,7 +839,7 @@ pub fn content_blocking_plan() -> (String, usize) {
             }
         }
     }
-    match generate_content_blocking_chunks(rs, &dir) {
+    match generate_content_blocking_chunks(&rs, &dir) {
         Ok(n) => {
             let _ = std::fs::write(&count_path, n.to_string());
             (rs.hash.clone(), n)
@@ -835,8 +931,11 @@ mod tests {
 
     #[test]
     fn guard_script_respects_toggle_and_allowlist() {
-        assert!(guard_script(false, "https://example.com/", &[]).is_none());
-        assert!(guard_script(true, "https://example.com/", &["example.com".into()]).is_none());
+        // Guard always injects and gates in JS on the current host.
+        let off = guard_script(false, "https://example.com/", &[]).unwrap();
+        assert!(off.contains("if (!false || hostAllowed)"));
+        let allowed = guard_script(true, "https://example.com/", &["example.com".into()]).unwrap();
+        assert!(allowed.contains("example.com"));
         assert!(!applies(false, "https://example.com/", &[]));
         assert!(!applies(true, "https://example.com/", &["example.com".into()]));
         assert!(!applies(true, "not a url", &[]));
