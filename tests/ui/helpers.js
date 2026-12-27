@@ -56,7 +56,7 @@ function installMock(page, snapshot, opts = {}) {
         vaultImportReport: clone(opts.vaultImportReport || null),
         sync: Object.assign(
           {
-            configured: false, unlocked: false, preset: '', base_url: '',
+            configured: false, unlocked: false, auto_unlock: false, preset: '', base_url: '',
             username: '', device_id: 'dev-test', history_enabled: false,
             last_sync_at: 0, last_error: '', pending_events: 0,
           },
@@ -485,7 +485,7 @@ function installMock(page, snapshot, opts = {}) {
         sync_configure: (args) => {
           if (!args.masterPassword) throw new Error('请输入主密码（与保险库相同）');
           Object.assign(state.sync, {
-            configured: true, unlocked: true, preset: args.preset,
+            configured: true, unlocked: true, auto_unlock: true, preset: args.preset,
             base_url: args.baseUrl, username: args.username,
             history_enabled: !!args.historyEnabled,
             last_sync_at: Date.now(), last_error: '', pending_events: 0,
@@ -495,6 +495,7 @@ function installMock(page, snapshot, opts = {}) {
         sync_unlock: ({ masterPassword }) => {
           if (!masterPassword) throw new Error('主密码不正确');
           state.sync.unlocked = true;
+          state.sync.auto_unlock = true;
           state.sync.last_sync_at = Date.now();
           return clone(state.sync);
         },
@@ -504,6 +505,7 @@ function installMock(page, snapshot, opts = {}) {
         },
         sync_lock: () => {
           state.sync.unlocked = false;
+          state.sync.auto_unlock = false;
           return clone(state.sync);
         },
         sync_set_history: ({ enabled }) => {
