@@ -12,6 +12,7 @@ mod inject;
 mod perm;
 mod shell;
 mod shortcuts;
+mod sync;
 mod update;
 mod vault;
 
