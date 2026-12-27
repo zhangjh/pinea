@@ -320,6 +320,8 @@ impl Shell {
                     }
                 }
             }
+            #[cfg(target_os = "windows")]
+            crate::shell::webview::forget_windows_guard(&label);
             let _ = ms.webviews.remove(&label);
         });
     }

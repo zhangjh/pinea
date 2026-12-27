@@ -216,13 +216,14 @@ const GUARD_JS: &str = r##"
   const INITIAL_HOST = '__PINEA_AD_INITIAL_HOST__';
   const onInitialHost = location.hostname === INITIAL_HOST || location.hostname.endsWith('.' + INITIAL_HOST);
   const HOSTS = __PINEA_AD_HOSTS__;
-  const state = window.__qzAdblock = { blocked: 0, procedural: 0 };
+  const state = window.__qzAdblock = { blocked: 0, procedural: 0, enabled: true };
   const blockedHost = (h) => {
     if (!h) return false;
     h = String(h).toLowerCase().replace(/\.$/, '');
     return HOSTS.some((b) => h === b || h.endsWith('.' + b));
   };
   const blockedUrl = (u) => {
+    if (!state.enabled) return false;
     try {
       const url = new URL(String(u), location.href);
       if (!/^https?:$/.test(url.protocol)) return false;
@@ -231,6 +232,13 @@ const GUARD_JS: &str = r##"
       return blockedHost(url.hostname);
     } catch (e) { return false; }
   };
+  // Undo log for page-level changes: disable() replays it in reverse so
+  // allowlisting / turning blocking off restores the current page in place
+  // (without reloading, which would drop form input or an active call).
+  const undos = [];
+  let mo = null;
+  let sweepTimer = 0;
+  let stopTimer = 0;
 
   // --- network guard: fetch / XHR / beacon (seed domains) ---
   try {
@@ -249,12 +257,12 @@ const GUARD_JS: &str = r##"
   try {
     const origOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url) {
-      this.__qzBlocked = blockedUrl(url);
+      this.__qzBlocked = state.enabled && blockedUrl(url);
       return origOpen.apply(this, arguments);
     };
     const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function () {
-      if (this.__qzBlocked) {
+      if (this.__qzBlocked && state.enabled) {
         state.blocked += 1;
         try { this.abort(); } catch (e) {}
         return;
@@ -283,6 +291,7 @@ const GUARD_JS: &str = r##"
   const CSS = `__PINEA_AD_CSS__`;
   const SITE_CSS = `__PINEA_AD_SITE_CSS__`;
   const injectCss = () => {
+    if (!state.enabled) return;
     try {
       if (document.getElementById('__qz_adblock_css')) return;
       const s = document.createElement('style');
@@ -298,11 +307,21 @@ const GUARD_JS: &str = r##"
     } catch (e) {}
   };
   const scrub = (root) => {
+    if (!state.enabled) return;
     try {
       root.querySelectorAll('img[src], iframe[src], script[src]').forEach((el) => {
         const src = el.getAttribute('src') || '';
         if (src && blockedUrl(src)) {
           state.blocked += 1;
+          const oldDisplay = el.style.getPropertyValue('display');
+          const oldPriority = el.style.getPropertyPriority('display');
+          undos.push(() => {
+            try {
+              if (el.getAttribute('src') === null) el.setAttribute('src', src);
+              if (oldDisplay) el.style.setProperty('display', oldDisplay, oldPriority);
+              else el.style.removeProperty('display');
+            } catch (e) {}
+          });
           el.removeAttribute('src');
           el.style.display = 'none';
         }
@@ -416,26 +435,63 @@ const GUARD_JS: &str = r##"
     }
   };
   const runAction = (els, action) => {
+    if (!state.enabled) return;
     for (const el of els) {
       if (!el || el.nodeType !== 1) continue;
       try {
         if (!action) {
-          if (el.style.getPropertyValue('display') !== 'none') state.procedural += 1;
-          el.style.setProperty('display', 'none', 'important');
+          if (el.style.getPropertyValue('display') !== 'none') {
+            const oldDisplay = el.style.getPropertyValue('display');
+            const oldPriority = el.style.getPropertyPriority('display');
+            undos.push(() => {
+              try {
+                if (oldDisplay) el.style.setProperty('display', oldDisplay, oldPriority);
+                else el.style.removeProperty('display');
+              } catch (e) {}
+            });
+            state.procedural += 1;
+            el.style.setProperty('display', 'none', 'important');
+          }
         } else if (action.type === 'remove') {
-          el.remove(); state.procedural += 1;
+          const parent = el.parentNode;
+          const next = el.nextSibling;
+          el.remove();
+          undos.push(() => {
+            try { if (parent && !el.parentNode) parent.insertBefore(el, next); } catch (e) {}
+          });
+          state.procedural += 1;
         } else if (action.type === 'style') {
-          el.style.cssText += ';' + action.arg; state.procedural += 1;
+          const oldCss = el.style.cssText;
+          if (oldCss.indexOf(action.arg) === -1) {
+            el.style.cssText = oldCss + ';' + action.arg;
+            undos.push(() => { try { el.style.cssText = oldCss; } catch (e) {} });
+            state.procedural += 1;
+          }
         } else if (action.type === 'remove-attr') {
-          el.removeAttribute(action.arg); state.procedural += 1;
+          if (el.hasAttribute(action.arg)) {
+            const oldVal = el.getAttribute(action.arg);
+            el.removeAttribute(action.arg);
+            undos.push(() => { try { el.setAttribute(action.arg, oldVal); } catch (e) {} });
+            state.procedural += 1;
+          }
         } else if (action.type === 'remove-class') {
-          el.classList.remove(action.arg); state.procedural += 1;
+          if (el.classList.contains(action.arg)) {
+            const oldClass = el.getAttribute('class');
+            el.classList.remove(action.arg);
+            undos.push(() => {
+              try {
+                if (oldClass === null) el.removeAttribute('class');
+                else el.setAttribute('class', oldClass);
+              } catch (e) {}
+            });
+            state.procedural += 1;
+          }
         }
       } catch (e) {}
     }
   };
   const runProcedural = () => {
-    if (!ACTIONS || !ACTIONS.length) return;
+    if (!state.enabled || !ACTIONS || !ACTIONS.length) return;
     for (const f of ACTIONS) {
       try {
         let nodes = [document];
@@ -449,6 +505,7 @@ const GUARD_JS: &str = r##"
   const REJECT_TEXT = /^(reject all|reject|decline|refuse|only necessary|necessary only|拒绝|全部拒绝|仅必要|只接受必要)$/i;
   const BANNER_SEL = '[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [id*="gdpr" i], [class*="gdpr" i]';
   const handleBanners = () => {
+    if (!state.enabled) return;
     try {
       document.querySelectorAll(BANNER_SEL).forEach((el) => {
         if (el.__qzConsentDone) return;
@@ -463,7 +520,17 @@ const GUARD_JS: &str = r##"
           if (REJECT_TEXT.test(t)) { b.click(); clicked = true; }
         });
         el.__qzConsentDone = true;
-        if (!clicked) el.style.display = 'none';
+        if (!clicked) {
+          const oldDisplay = el.style.getPropertyValue('display');
+          const oldPriority = el.style.getPropertyPriority('display');
+          undos.push(() => {
+            try {
+              if (oldDisplay) el.style.setProperty('display', oldDisplay, oldPriority);
+              else el.style.removeProperty('display');
+            } catch (e) {}
+          });
+          el.style.display = 'none';
+        }
       });
     } catch (e) {}
   };
@@ -471,20 +538,23 @@ const GUARD_JS: &str = r##"
   let scheduled = false;
   const sweep = () => {
     scheduled = false;
+    if (!state.enabled) return;
     scrub(document);
     handleBanners();
     runProcedural();
   };
   const schedule = () => {
-    if (scheduled) return;
+    if (!state.enabled || scheduled) return;
     scheduled = true;
-    setTimeout(sweep, 120);
+    sweepTimer = setTimeout(sweep, 120);
   };
   const start = () => {
+    if (!state.enabled) return;
     injectCss();
     sweep();
     try {
-      const mo = new MutationObserver((muts) => {
+      mo = new MutationObserver((muts) => {
+        if (!state.enabled) return;
         for (const m of muts) {
           m.addedNodes.forEach((n) => {
             if (n.nodeType === 1) scrub(n.parentElement || document);
@@ -495,8 +565,28 @@ const GUARD_JS: &str = r##"
       mo.observe(document.documentElement, { childList: true, subtree: true });
       // Stop watching after a while so long-lived tabs do not keep paying
       // for DOM mutation callbacks; applied filters remain in effect.
-      setTimeout(() => mo.disconnect(), 120000);
+      stopTimer = setTimeout(() => { if (mo) mo.disconnect(); }, 120000);
     } catch (e) {}
+  };
+  // Live settings change (toggle off / allowlist add): stop blocking and undo
+  // page-level hiding in this document without a reload. Rust removes
+  // `window.__qzAdblock`, so a later settings change can re-run the guard.
+  state.disable = () => {
+    try {
+      state.enabled = false;
+      if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = 0; }
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = 0; }
+      if (mo) { try { mo.disconnect(); } catch (e) {} mo = null; }
+      for (let i = undos.length - 1; i >= 0; i--) {
+        try { undos[i](); } catch (e) {}
+      }
+      undos.length = 0;
+      ['__qz_adblock_css', '__qz_adblock_site_css'].forEach((id) => {
+        const s = document.getElementById(id);
+        if (s) s.remove();
+      });
+    } catch (e) {}
+    try { delete window.__qzAdblock; } catch (e) { window.__qzAdblock = undefined; }
   };
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start);
@@ -934,8 +1024,10 @@ mod tests {
         // Guard always injects and gates in JS on the current host.
         let off = guard_script(false, "https://example.com/", &[]).unwrap();
         assert!(off.contains("if (!false || hostAllowed)"));
+        assert!(off.contains("state.disable ="));
         let allowed = guard_script(true, "https://example.com/", &["example.com".into()]).unwrap();
         assert!(allowed.contains("example.com"));
+        assert!(allowed.contains("state.disable ="));
         assert!(!applies(false, "https://example.com/", &[]));
         assert!(!applies(true, "https://example.com/", &["example.com".into()]));
         assert!(!applies(true, "not a url", &[]));

@@ -2,7 +2,7 @@
 
 > 适用分支：`feat/adblock-stage1`。
 > 适用平台：macOS、Windows；自动化端到端脚本仅支持 macOS。
-> 最后验证：2026-12-26，macOS 实机全链路通过（23 项断言全 PASS）。
+> 最后验证：2026-12-27，macOS 实机全链路通过（39 项断言全 PASS，含设置变更即时生效与同标签导航回归）。
 > 定位：**通用拦截引擎**（对标 Chrome + uBO/uBOL 的规则体系），不含针对单一站点的专用模块。
 
 ## 1. 架构分层
@@ -61,9 +61,9 @@ python3 scripts/verify-adblock.py
 
 - 在 `/tmp` 建隔离 HOME 启动 `src/target/debug/pinea`，不读写真实数据目录；从真实目录复制 `adblock/` 缓存。
 - 只向隔离缓存追加测试规则：`easylist.txt` 加 `||127.0.0.2^`；`adguard-chinese.txt` 加 `127.0.0.1##.qz-site-ad`、`127.0.0.1##.qz-promo:has-text(Sponsored)`、`127.0.0.1##+js(abort-on-property-read, __qzAdRead)`、`127.0.0.1##+js(set-constant, __qzAdConst, 1)`。
-- 本地测试页含：`fetch('https://doubleclick.net/...')`、`.ad-banner`、Cookie 横幅 + Reject 按钮、`.qz-site-ad` 站点级广告位、`.qz-promo`（含 "Sponsored content" 文本）、读取 `window.__qzAdRead` / `window.__qzAdConst` 的探测脚本，以及 `127.0.0.1:8765/ok.css`（对照）与 `127.0.0.2:8765/ad.css`（测试）两个 `<link>`（`<link>` 不受脚本守卫处理，命中即证明原生规则生效）。
+- 本地测试页含：`fetch('https://doubleclick.net/...')`、`.ad-banner`、Cookie 横幅 + Reject 按钮、`.qz-site-ad` 站点级广告位、`.qz-promo`（含 "Sponsored content" 文本）、读取 `window.__qzAdRead` / `window.__qzAdConst` 的探测脚本，以及 `127.0.0.1:8765/ok.css`（对照）与 `127.0.0.2:8765/ad.css`（测试）两个 `<link>`（`ad.css` 带 `media="print"` 避免放行测试时阻塞内联脚本；`<link>` 不受脚本守卫处理，命中即证明原生规则生效）。
 - 通过 `PINEA_E2E` 开两个标签：第一个标签创建即触发规则异步编译，等待 12 秒后在同一个标签导航到测试页（验证编译完成后给**已有标签**补挂）；再新开第二个标签（验证编译后新建标签）。
-- 判定：编译/复用成功 1 项 + 每阶段 11 项 = 23 项。阶段 11 项：脚本守卫注入、fetch 被拒、通用 cosmetic 隐藏、CSS 注入、Cookie 横幅、站点级 cosmetic 隐藏、procedural `:has-text` 隐藏、scriptlet 注入执行、原生放行对照请求、原生拦截测试请求、被拦资源未进 resource 列表。
+- 判定：编译/复用成功 1 项 + 两阶段各 11 项 + 设置即时生效 5 项 + 取消放行后导航 11 项 = 39 项。阶段 11 项：脚本守卫注入、fetch 被拒、通用 cosmetic 隐藏、CSS 注入、Cookie 横幅、站点级 cosmetic 隐藏、procedural `:has-text` 隐藏、scriptlet 注入执行、原生放行对照请求、原生拦截测试请求、被拦资源未进 resource 列表。设置即时生效 5 项：关闭开关当前页恢复广告位、同标签重新开启当前页恢复隐藏、放行当前站当前页恢复、放行后同标签导航不再注入守卫且原生不拦、取消放行当前页重新隐藏；随后同标签导航再跑完整 11 项。
 
 期望关键日志：
 
@@ -83,6 +83,12 @@ pinea: adblock content rule lists ready (2/2)
 PASS  规则列表编译成功
 PASS  编译前已创建的首标签（补挂）：<11 项>
 PASS  编译后新建标签：<11 项>
+PASS  关闭开关后当前页即时停用并恢复广告位
+PASS  同一标签重新开启后当前页即时恢复隐藏
+PASS  放行当前站后当前页即时恢复广告位
+PASS  放行后同标签导航不再注入守卫且原生规则不同步拦截
+PASS  取消放行后当前页即时恢复隐藏
+PASS  取消放行后同标签导航恢复完整拦截：<11 项>
 ```
 
 说明：规则条数与字节数随列表更新变化；若日志 `lists=0` 或只有种子名单，说明缓存缺失/校验失败。退出码 0 即全部通过。
@@ -92,9 +98,9 @@ PASS  编译后新建标签：<11 项>
 ### 3.1 开关与放行站点
 
 1. 打开 设置 → 广告与追踪拦截，确认默认「开启」。
-2. 关闭开关 → **新开标签**访问任意页面，Console 里 `window.__qzAdblock` 应为 `undefined`；重新开启后新标签恢复。
-3. 放行站点填写当前域名（每行一个，如 `example.com`）→ **新开标签**访问该站：`window.__qzAdblock` 应为 `undefined`，广告位不再被隐藏；其他站点不受影响。
-4. 设置改动只对**之后新开的标签**生效；无痕工作区同样启用拦截。
+2. 关闭开关：已打开标签的当前页面立即停用（Console 里 `window.__qzAdblock` 变为 `undefined`，被隐藏的广告位/弹窗恢复，网络请求不再被拦），**无需刷新或新开标签**；重新开启后同一标签立即恢复隐藏与拦截。
+3. 放行站点填写当前域名（每行一个，如 `example.com`）：当前标签立即恢复显示；之后该标签及其他已开标签导航到该站也不再注入守卫；其他站点不受影响。从放行名单移除后，当前页立即重新隐藏，后续导航恢复拦截。
+4. 设置变更会更新所有已开标签的守卫脚本快照（供后续导航使用）并同步调整当前文档；无痕工作区同样启用拦截。已执行过的 scriptlet（如 `abort-on-property-read`）不会在停用后撤销其副作用，刷新页面即可恢复。
 
 ### 3.2 脚本守卫与 cosmetic / manual
 
@@ -146,7 +152,7 @@ Windows 实机验证待做：
 ## 4. 判定标准
 
 - `cargo test ... adblock` 6 项全部通过；
-- `python3 scripts/verify-adblock.py` 退出码 0（23 项全 PASS）；
+- `python3 scripts/verify-adblock.py` 退出码 0（39 项全 PASS）；
 - 启动日志出现 `lists=3`、`engine ready`、`compiled`/`reused` 且无 `compile failed`；
 - 手动项：开关、放行站点、脚本守卫、cosmetic、procedural、scriptlet、Cookie 横幅、原生拦截（对应平台）符合预期；
 - 误杀回归清单无阻断登录/支付/视频的问题。
@@ -155,7 +161,7 @@ Windows 实机验证待做：
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
-| 页面无 `window.__qzAdblock` | 开关关闭 / 当前站点在放行名单 / 标签是改设置前开的 | 确认设置，新开标签再测 |
+| 页面无 `window.__qzAdblock` | 开关关闭 / 当前站点在放行名单 | 确认设置；设置变更对已开标签即时生效 |
 | 日志 `lists=0` 或只有种子拦截 | 缓存目录不存在、文件过小或校验失败（新下载未完成 / 网络失败） | 看 `adblock rule download ... failed/rejected`；联网重启后再看 |
 | 有守卫但无 `compiled` 日志 | 未从终端启动看不到 stderr；或还没创建任何标签 | 终端启动并开一个标签；搜 `compile failed` |
 | `content blocker conversion failed` | 列表含 adblock-rust 转 WebKit 不支持的规则形态 | 看错误信息定位规则；可临时清空 `cb/` 重生成 |
@@ -164,7 +170,7 @@ Windows 实机验证待做：
 | 本地测试页通用 CSS 广告位未隐藏 | EasyList 含 `@@://127.0.0.1$generichide`，本地地址被豁免通用 cosmetic，只注入站点级/种子规则 | 正常现象；用真实站点或站点级规则验证 |
 | procedural 规则不生效 | 规则含未支持的算子，或参数带引号 | 见 §6 支持范围；日志无 `procedural` 计数增长时查 `GUARD_JS` |
 | 规则更新不生效 | 列表刷新为下次启动生效；编译缓存按 hash 失效 | 重启松针 |
-| Windows 拦截请求无 403 | 放行/关闭开关；WebView2 运行时过旧；请求为同站或顶层 | 新开标签复测；查设置与 `should_block` |
+| Windows 拦截请求无 403 | 放行/关闭开关；WebView2 运行时过旧；请求为同站或顶层 | 确认设置（已开标签即时生效）；仍无则查 `should_block` 逻辑 |
 | 登录 / 支付页面异常 | 规则误杀第三方登录、风控或支付脚本 | 先加放行站点恢复，记录被拦请求后修规则 |
 
 ## 6. 已知限制
@@ -176,5 +182,5 @@ Windows 实机验证待做：
 - **原生规则不含 cosmetic**：adblock-rust 把 `#@#` unhide 转成 `unless-domain` 的 `css-display-none`，若直接下发会隐藏其他站点的同名 `#banner` 等元素（已实测复现），故原生层只下发 `Block` / `IgnorePreviousRules`，cosmetic 全部走页面注入。每块分片都会复制全部例外规则，WebKit 单份上限 150k 条，按 120k-例外数 切块。
 - **通用 CSS 选择器表**：仅取无域名前缀的纯 CSS `##` 选择器（跳过 procedural/scriptlet/扩展语法），每页注入约 1.4 万条，按 200 条一组分 `<style>`；含 `generichide` 豁免的站点（如本地 `127.0.0.1`）不下发通用表。
 - **Cookie 横幅处理仍是启发式**：匹配 Reject/拒绝类按钮或整块隐藏，不保证覆盖所有站点。
-- **设置改动只对新标签生效**；无痕工作区启用拦截；有尺寸的 OAuth/支付弹窗不注入脚本守卫，Windows 不走原生拦截，macOS 随父 webview 继承规则列表。
-- **平台覆盖**：macOS 全链路已实测；Windows 代码路径（分类型引擎查询 + 页面 URL 跟踪）本机无法编译/实机验证，待 Windows 节点回归。
+- **设置改动对已开标签即时生效**：macOS 替换 `WKUserContentController` 用户脚本（removeAllUserScripts 后重加全部标签脚本），Windows 按 id 移除/重加 WebView2 文档脚本；同时对当前文档注入新守卫（开启方向）或调用 `disable()` 撤销页面内隐藏并恢复被移除节点/属性（关闭、放行方向），无需刷新。已执行的 scriptlet 副作用与已发出的请求不会回滚/重发；站点级规则仍绑定守卫生成时的页面 host，同标签跨站导航不套用旧站规则。无痕工作区启用拦截；有尺寸的 OAuth/支付弹窗不注入脚本守卫，Windows 不走原生拦截，macOS 随父 webview 继承规则列表。
+- **平台覆盖**：macOS 全链路已实测（含开关/放行实时切换与后续导航）；Windows 代码路径（分类型引擎查询 + 页面 URL 跟踪 + 守卫脚本按 id 重注册）已做等价交叉编译检查，待 Windows 实机回归。

@@ -1930,6 +1930,8 @@ pub fn preload_tab(shell: &Shell, id: &str) -> Result<bool, String> {
             let orphan = label.clone();
             drop(core);
             shell.run_on_main(move |ms| {
+                #[cfg(target_os = "windows")]
+                webview::forget_windows_guard(&orphan);
                 ms.webviews.remove(&orphan);
             });
             return Ok(false);
@@ -4068,7 +4070,17 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
         // Native interception consults the live cache per request, so a
         // toggle/allowlist change applies to already-open tabs.
         let now = load_settings(&core.db);
-        crate::adblock::set_live_settings(now.adblock_enabled, now.adblock_allowlist);
+        crate::adblock::set_live_settings(now.adblock_enabled, now.adblock_allowlist.clone());
+        // Page-level guard scripts bake the settings snapshot per tab; update
+        // open tabs' injected scripts and adjust the current document live.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        crate::shell::webview::refresh_adblock_tabs(
+            shell,
+            cur.adblock_enabled,
+            &cur.adblock_allowlist,
+            now.adblock_enabled,
+            &now.adblock_allowlist,
+        );
         // macOS native rule lists are snapshots; sync already-open tabs.
         #[cfg(target_os = "macos")]
         crate::shell::webview::sync_mac_adblock_tabs(shell);

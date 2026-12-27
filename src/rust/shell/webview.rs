@@ -825,14 +825,16 @@ pub fn build_tab_webview(
     let parsed: url::Url = url.parse().map_err(|e| format!("无效地址: {e}"))?;
     let (bx, by, bw, bh) = bounds;
 
+    // macOS installs all tab user scripts directly on the configuration's
+    // userContentController (`mac_scripts_for`) so a live settings change can
+    // swap the adblock guard script without recreating the webview. Windows
+    // registers the guard separately via WebView2's document-created script
+    // API so it can be removed by id; the static shims stay on the builder.
     let mut builder = WebViewBuilder::new_with_web_context(context)
         .with_bounds(Rect {
             position: LogicalPosition::new(bx, by).into(),
             size: LogicalSize::new(bw, bh).into(),
         })
-        .with_initialization_script(PROBE_JS)
-        .with_initialization_script(PERM_JS)
-        .with_initialization_script(BRIDGE_JS)
         .with_hotkeys_zoom(false)
         // Windows: WebView2 InPrivate mode. macOS: wry ignores this when a
         // custom configuration is supplied, so `make_mac_config` sets the
@@ -840,8 +842,16 @@ pub fn build_tab_webview(
         // fallback path where no custom configuration could be built.
         .with_incognito(incognito)
         .with_devtools(true);
-    if let Some(js) = adblock_js {
-        builder = builder.with_initialization_script(js);
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder
+            .with_initialization_script(PROBE_JS)
+            .with_initialization_script(PERM_JS)
+            .with_initialization_script(BRIDGE_JS);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if let Some(js) = &adblock_js {
+        builder = builder.with_initialization_script(js.clone());
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -863,6 +873,7 @@ pub fn build_tab_webview(
         // (KEYS_JS -> bridge) instead of letting WebView2 consume them.
         builder = builder.with_browser_accelerator_keys(false);
     }
+    #[cfg(not(target_os = "macos"))]
     if script_opened {
         // Only popup tabs (window.open / target=_blank) get the window.close
         // shim; ordinary tabs keep the native window.close.
@@ -1049,15 +1060,23 @@ pub fn build_tab_webview(
     #[cfg(target_os = "macos")]
     let mut mac_initial_hash: Option<String> = None;
     #[cfg(target_os = "macos")]
+    let mac_scripts = mac_scripts_for(&close_token, script_opened, adblock_js.as_deref());
+    #[cfg(target_os = "macos")]
     {
         use wry::WebViewBuilderExtMacos;
         // Only attach when blocking actually applies to the initial URL;
         // allowlisted/disabled tabs must not start with rules that would
         // block first-load subresources before the navigation adjuster runs.
         let adblock_on = crate::adblock::applies_live(parsed.as_str());
-        if let Some((cfg, attached_hash)) = make_mac_config(incognito, adblock_on, shell) {
+        if let Some((cfg, attached_hash)) =
+            make_mac_config(incognito, adblock_on, shell, &mac_scripts)
+        {
             mac_initial_hash = attached_hash;
             builder = builder.with_webview_configuration(cfg);
+        } else {
+            for js in &mac_scripts {
+                builder = builder.with_initialization_script(js.clone());
+            }
         }
     }
 
@@ -1085,6 +1104,13 @@ pub fn build_tab_webview(
     let wv = wrap_in_page_container(wv);
     #[cfg(target_os = "windows")]
     {
+        // Register the guard before the first navigation so it runs at
+        // document start; it keeps an id so settings changes can replace it.
+        if let Some(js) = &adblock_js {
+            if let Err(e) = register_windows_guard(&wv, &label, js) {
+                eprintln!("pinea: adblock guard script install failed for {label}: {e}");
+            }
+        }
         // Always install: the handler gates on live settings per request,
         // so allowlist/toggle changes and cross-site navigation in this
         // tab behave correctly.
@@ -1250,6 +1276,7 @@ fn make_mac_config(
     incognito: bool,
     adblock_on: bool,
     shell: &Shell,
+    scripts: &[String],
 ) -> Option<(
     objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>,
     Option<String>,
@@ -1263,6 +1290,7 @@ fn make_mac_config(
     unsafe {
         let _: () = objc2::msg_send![&*cfg, _setMediaCaptureEnabled: Bool::YES];
     }
+    mac_install_user_scripts(&cfg, scripts);
     if incognito {
         // SAFETY: main-thread only; the store outlives the config via the
         // session's retained reference in `INCOGNITO_STORE`.
@@ -1274,6 +1302,101 @@ fn make_mac_config(
         None
     };
     Some((cfg, attached_hash))
+}
+
+/// User scripts installed for a tab on macOS. They are all managed here (the
+/// builder adds none on macOS) so a live adblock settings change can replace
+/// the guard script with `removeAllUserScripts` + re-add without recreating
+/// the webview.
+#[cfg(target_os = "macos")]
+fn mac_scripts_for(
+    close_token: &str,
+    script_opened: bool,
+    guard: Option<&str>,
+) -> Vec<String> {
+    let mut scripts = vec![
+        PROBE_JS.to_string(),
+        PERM_JS.to_string(),
+        BRIDGE_JS.to_string(),
+    ];
+    if let Some(js) = guard {
+        scripts.push(js.to_string());
+    }
+    if script_opened {
+        scripts.push(CLOSE_SHIM_JS.replace("__PINEA_CLOSE_TOKEN__", close_token));
+    }
+    scripts
+}
+
+/// Replace every user script on a WKUserContentController. WKUserContentController
+/// has no single-script removal API, so we own the full tab script list.
+#[cfg(target_os = "macos")]
+fn mac_set_user_scripts(
+    controller: *mut objc2::runtime::AnyObject,
+    scripts: &[String],
+) {
+    if controller.is_null() {
+        return;
+    }
+    unsafe {
+        let _: () = objc2::msg_send![controller, removeAllUserScripts];
+        let cls = objc2::class!(WKUserScript);
+        for js in scripts {
+            if js.is_empty() {
+                continue;
+            }
+            let src = objc2_foundation::NSString::from_str(js);
+            let alloc: *mut objc2::runtime::AnyObject = objc2::msg_send![cls, alloc];
+            if alloc.is_null() {
+                continue;
+            }
+            let script: *mut objc2::runtime::AnyObject = objc2::msg_send![
+                alloc,
+                initWithSource: &*src,
+                injectionTime: 0isize,
+                forMainFrameOnly: objc2::runtime::Bool::YES
+            ];
+            if script.is_null() {
+                continue;
+            }
+            let _: () = objc2::msg_send![controller, addUserScript: script];
+            let _: () = objc2::msg_send![script, release];
+        }
+    }
+}
+
+/// Install the initial tab user scripts on the configuration controller before
+/// the WKWebView is built (so they run on the very first document).
+#[cfg(target_os = "macos")]
+fn mac_install_user_scripts(
+    cfg: &objc2_web_kit::WKWebViewConfiguration,
+    scripts: &[String],
+) {
+    unsafe {
+        let controller: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![cfg, userContentController];
+        mac_set_user_scripts(controller, scripts);
+    }
+}
+
+/// Swap the user scripts of an existing tab webview; the new scripts apply to
+/// subsequent documents in this webview.
+#[cfg(target_os = "macos")]
+fn mac_refresh_user_scripts(wv: &WebView, scripts: &[String]) {
+    use wry::WebViewExtMacOS;
+    unsafe {
+        let obj = &*wv.webview() as *const _ as *mut objc2::runtime::AnyObject;
+        if obj.is_null() {
+            return;
+        }
+        let cfg: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, configuration];
+        if cfg.is_null() {
+            return;
+        }
+        let controller: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![cfg, userContentController];
+        mac_set_user_scripts(controller, scripts);
+    }
 }
 
 /// Release the shared incognito store. Called when the session closes, after
@@ -1826,4 +1949,185 @@ fn adjust_mac_adblock_for_navigation(shell: &Shell, label: &str, url: &str) {
         let want = crate::adblock::applies_live(&url);
         mac_sync_tab(&sh, wv, &label, want);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Live adblock settings: update open tabs' guard scripts in place
+// ---------------------------------------------------------------------------
+
+/// Windows: WebView2 script id of each tab's adblock guard, keyed by label.
+/// The guard is registered/removed separately from the static builder shims
+/// so settings changes can swap it by id.
+#[cfg(target_os = "windows")]
+static WIN_GUARD_SCRIPTS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "windows")]
+fn remember_windows_guard(label: &str, id: &str) {
+    let mut g = WIN_GUARD_SCRIPTS.lock().unwrap();
+    if let Some(entry) = g.iter_mut().find(|(l, _)| l == label) {
+        entry.1 = id.to_string();
+    } else {
+        g.push((label.to_string(), id.to_string()));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn take_windows_guard(label: &str) -> Option<String> {
+    let mut g = WIN_GUARD_SCRIPTS.lock().unwrap();
+    let pos = g.iter().position(|(l, _)| l == label)?;
+    Some(g.remove(pos).1)
+}
+
+/// Drop the guard-script id record when a tab webview is destroyed.
+#[cfg(target_os = "windows")]
+pub(crate) fn forget_windows_guard(label: &str) {
+    WIN_GUARD_SCRIPTS.lock().unwrap().retain(|(l, _)| l != label);
+}
+
+/// Register the tab's guard as a WebView2 document-created script and wait
+/// for its id, so it is active before the first navigation and can be removed
+/// by id on a later settings change.
+#[cfg(target_os = "windows")]
+fn register_windows_guard(wv: &WebView, label: &str, js: &str) -> Result<(), String> {
+    use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler;
+    use windows_core::{HSTRING, PCWSTR};
+    use wry::WebViewExtWindows;
+    let webview = wv.webview();
+    let h = HSTRING::from(js);
+    let lbl = label.to_string();
+    let result = AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            webview
+                .AddScriptToExecuteOnDocumentCreated(PCWSTR(h.as_ptr()), &handler)
+                .map_err(Into::into)
+        }),
+        Box::new(
+            move |res: windows::core::Result<()>, id: String| {
+                res?;
+                if !id.is_empty() {
+                    remember_windows_guard(&lbl, &id);
+                }
+                Ok(())
+            },
+        ),
+    );
+    result.map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn remove_windows_guard(wv: &WebView, label: &str) {
+    let Some(id) = take_windows_guard(label) else {
+        return;
+    };
+    use windows_core::{HSTRING, PCWSTR};
+    use wry::WebViewExtWindows;
+    let webview = wv.webview();
+    let h = HSTRING::from(id);
+    unsafe {
+        if let Err(e) = webview.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(h.as_ptr())) {
+            eprintln!("pinea: adblock guard script remove failed for {label}: {e}");
+        }
+    }
+}
+
+/// Apply an adblock settings change to every open tab:
+/// 1. Re-inject the guard with the new settings snapshot for future documents
+///    (the allowlist/switch applies across navigations in existing tabs).
+/// 2. If blocking applicability changed for the tab's current page, update the
+///    loaded document in place: evaluate the fresh guard when it turned on, or
+///    call the guard's own `disable()` cleanup when it turned off (restores
+///    hidden elements/removed nodes and stops observers without a reload, so
+///    form input and active calls survive).
+pub fn refresh_adblock_tabs(
+    shell: &Shell,
+    prev_enabled: bool,
+    prev_allowlist: &[String],
+    enabled: bool,
+    allowlist: &[String],
+) {
+    if prev_enabled == enabled && prev_allowlist == allowlist {
+        return;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (
+            shell,
+            prev_enabled,
+            prev_allowlist,
+            enabled,
+            allowlist,
+        );
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let sh = shell.clone();
+        let prev_allow = prev_allowlist.to_vec();
+        let allow = allowlist.to_vec();
+        shell.run_on_main(move |ms| {
+            let entries: Vec<(String, String)> = {
+                let st = sh.state();
+                let core = st.0.lock().unwrap();
+                core.label_map
+                    .iter()
+                    .map(|(label, id)| (label.clone(), id.clone()))
+                    .collect()
+            };
+            for (label, tab_id) in entries {
+                let Some(wv) = ms.webviews.get(&label) else {
+                    continue;
+                };
+                let (url, script_opened, close_token) = {
+                    let st = sh.state();
+                    let core = st.0.lock().unwrap();
+                    match core.tabs.get(&tab_id) {
+                        Some(rt) => (
+                            rt.current_url.clone(),
+                            rt.script_opened,
+                            rt.close_token.clone(),
+                        ),
+                        None => continue,
+                    }
+                };
+                let prev_applies = crate::adblock::applies(prev_enabled, &url, &prev_allow);
+                let now_applies = crate::adblock::applies(enabled, &url, &allow);
+                let guard = crate::adblock::guard_script(enabled, &url, &allow);
+                #[cfg(target_os = "macos")]
+                {
+                    let scripts = mac_scripts_for(
+                        close_token.as_deref().unwrap_or(""),
+                        script_opened,
+                        guard.as_deref(),
+                    );
+                    mac_refresh_user_scripts(wv, &scripts);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    remove_windows_guard(wv, &label);
+                    if let Some(js) = &guard {
+                        if let Err(e) = register_windows_guard(wv, &label, js) {
+                            eprintln!(
+                                "pinea: adblock guard script refresh failed for {label}: {e}"
+                            );
+                        }
+                    }
+                }
+                if prev_applies != now_applies {
+                    if now_applies {
+                        if let Some(js) = guard {
+                            // Re-run the fresh guard in the current document:
+                            // the page previously had no active guard (or its
+                            // disable() removed window.__qzAdblock), so the
+                            // IIFE installs itself and filters in place.
+                            let _ = wv.evaluate_script(&js);
+                        }
+                    } else {
+                        let _ = wv.evaluate_script(
+                            "(function(){var q=window.__qzAdblock;if(q&&typeof q.disable==='function')q.disable();})();",
+                        );
+                    }
+                }
+            }
+        });
+    }
 }

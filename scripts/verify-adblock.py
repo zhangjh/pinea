@@ -28,7 +28,7 @@ PORT = 8765
 
 TEST_HTML = b"""<!doctype html><html><head><meta charset="utf-8">
 <link id="okcss" rel="stylesheet" href="http://127.0.0.1:8765/ok.css" onload="window.__okLoad=1">
-<link id="adcss" rel="stylesheet" href="http://127.0.0.2:8765/ad.css" onload="window.__adLoad=1" onerror="window.__adErr=1">
+<link id="adcss" rel="stylesheet" href="http://127.0.0.2:8765/ad.css" media="print" onload="window.__adLoad=1" onerror="window.__adErr=1">
 </head><body>
 <div id="adbox" class="ad-banner" style="height:20px">AD</div>
 <div id="sitead" class="qz-site-ad">site ad</div>
@@ -154,6 +154,27 @@ def main():
                     "open http://127.0.0.1:8765/test.html?second",
                     "wait 6000",
                     "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "wait 1200",
+                    # 以下验证设置变更对已开标签即时生效（不刷新当前文档）以及
+                    # 后续导航使用更新后的注入脚本（放行快照）。
+                    "js window.__PINEA__.invoke('update_settings', {patch:{adblockEnabled:false}})",
+                    "wait 1500",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "js window.__PINEA__.invoke('update_settings', {patch:{adblockEnabled:true}})",
+                    "wait 2000",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "js window.__PINEA__.invoke('update_settings', {patch:{adblockAllowlist:['127.0.0.1']}})",
+                    "wait 1500",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "pageeval window.location.href='http://127.0.0.1:8765/test.html?allow-nav'",
+                    "wait 5000",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "js window.__PINEA__.invoke('update_settings', {patch:{adblockAllowlist:[]}})",
+                    "wait 2000",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
+                    "pageeval window.location.href='http://127.0.0.1:8765/test.html?on-nav'",
+                    "wait 5000",
+                    "tabeval window.__collect ? window.__collect() : 'no-collect'",
                     "wait 1000",
                     "",
                 ]
@@ -172,7 +193,7 @@ def main():
         stdin=subprocess.DEVNULL,
         text=True,
     )
-    lines, deadline = [], time.time() + 90
+    lines, deadline = [], time.time() + 120
     try:
         for line in proc.stdout:
             line = line.rstrip()
@@ -222,19 +243,58 @@ def main():
             ),
         ]
 
+    def restored(payload):
+        """Guard inactive on the loaded page: ads visible, styles removed."""
+        return bool(
+            payload
+            and payload.get("guard") is False
+            and payload.get("adboxDisplay") == "block"
+            and payload.get("siteAdDisplay") == "block"
+            and payload.get("promoDisplay") == "block"
+            and not payload.get("cssInjected")
+        )
+
+    def rehidden(payload):
+        """Guard reactivated on the loaded page without a reload."""
+        return bool(
+            payload
+            and payload.get("guard")
+            and payload.get("adboxDisplay") == "none"
+            and payload.get("siteAdDisplay") == "none"
+            and payload.get("promoDisplay") == "none"
+            and payload.get("cssInjected")
+        )
+
     checks = [("规则列表编译成功", compiled and not failed_compile)]
     names = ["编译前已创建的首标签（补挂）", "编译后新建标签"]
     for i, name in enumerate(names):
         p = payloads[i] if i < len(payloads) else None
         for label, passed in phase_checks(p):
             checks.append((f"{name}：{label}", passed))
+
+    def at(i):
+        return payloads[i] if i < len(payloads) else None
+
+    checks.append(("关闭开关后当前页即时停用并恢复广告位", restored(at(2))))
+    checks.append(("同一标签重新开启后当前页即时恢复隐藏", rehidden(at(3))))
+    checks.append(("放行当前站后当前页即时恢复广告位", restored(at(4))))
+    checks.append(
+        (
+            "放行后同标签导航不再注入守卫且原生规则不同步拦截",
+            restored(at(5)) and at(5).get("adErr") == 0,
+        )
+    )
+    checks.append(("取消放行后当前页即时恢复隐藏", rehidden(at(6))))
+    for label, passed in phase_checks(at(7)):
+        checks.append((f"取消放行后同标签导航恢复完整拦截：{label}", passed))
+
     print("\n=== 判定 ===")
     ok = True
     for name, passed in checks:
         print(("PASS  " if passed else "FAIL  ") + name)
         ok = ok and passed
-    if len(payloads) < 2:
-        print(f"仅取到 {len(payloads)} 份 E2E_TABEVAL 结果，检查应用是否正常启动")
+    if len(payloads) < 8:
+        print(f"仅取到 {len(payloads)} 份 E2E_TABEVAL 结果（期望 8），检查应用是否正常启动")
         ok = False
     return 0 if ok else 1
 
