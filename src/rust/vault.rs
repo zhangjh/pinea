@@ -605,6 +605,128 @@ impl Vault {
         })
     }
 
+    /// 同步用：导出全部条目的密文行（不解密，blob 原样）。
+    /// 返回 (id, domain, url, title, username, has_totp, created_at, updated_at, blob_b64)。
+    pub fn export_raw_entries(
+        &mut self,
+    ) -> Result<Vec<(String, String, String, String, String, bool, i64, i64, String)>, String> {
+        self.ensure_conn()?;
+        let conn = self.conn.as_ref().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, domain, url, title, username, has_totp, created_at, updated_at, blob FROM entries")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Vec<u8>>(8)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, domain, url, title, username, has_totp, ca, ua, blob) =
+                row.map_err(|e| e.to_string())?;
+            out.push((id, domain, url, title, username, has_totp, ca, ua, b64(&blob)));
+        }
+        Ok(out)
+    }
+
+    /// 同步用：写入一条远端密文行（同 id 覆盖）。DEK 必须与本机一致
+    /// （同步 meta 保证），否则解密时报错而不是静默损坏。
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_raw_entry(
+        &mut self,
+        id: &str,
+        domain: &str,
+        url: &str,
+        title: &str,
+        username: &str,
+        has_totp: bool,
+        created_at: i64,
+        updated_at: i64,
+        blob_b64: &str,
+    ) -> Result<(), String> {
+        self.ensure_conn()?;
+        let blob = b64d(blob_b64)?;
+        let conn = self.conn.as_ref().unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, domain, url, title, username, has_totp, created_at, updated_at, last_used_at, blob)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9)
+             ON CONFLICT(id) DO UPDATE SET domain=excluded.domain, url=excluded.url,
+               title=excluded.title, username=excluded.username, has_totp=excluded.has_totp,
+               updated_at=excluded.updated_at, blob=excluded.blob",
+            params![id, domain, url, title, username, has_totp as i64, created_at, updated_at, blob],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_raw_entry(&mut self, id: &str) -> Result<(), String> {
+        self.ensure_conn()?;
+        let conn = self.conn.as_ref().unwrap();
+        conn.execute("DELETE FROM entries WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 同步用：主密码/恢复码包裹 DEK 的 meta（新设备恢复保险库所需，
+    /// 本身不含明文密钥）。未初始化返回 None。
+    pub fn export_wraps(&mut self) -> Option<serde_json::Value> {
+        if self.ensure_conn().is_err() {
+            return None;
+        }
+        let master_wrap = self.get_meta(META_MASTER_WRAP)?;
+        Some(serde_json::json!({
+            "master_salt": self.get_meta(META_MASTER_SALT).unwrap_or_default(),
+            "master_params": self.get_meta(META_MASTER_PARAMS).unwrap_or_default(),
+            "master_wrap": master_wrap,
+            "recovery_salt": self.get_meta(META_RECOVERY_SALT).unwrap_or_default(),
+            "recovery_wrap": self.get_meta(META_RECOVERY_WRAP).unwrap_or_default(),
+            "created_at": self.get_meta(META_CREATED_AT).unwrap_or_default(),
+        }))
+    }
+
+    /// 同步用：新设备从同步数据装入包裹 meta（仅当本机未初始化时）。
+    pub fn import_wraps(&mut self, v: &serde_json::Value) -> Result<bool, String> {
+        self.ensure_conn()?;
+        if self.get_meta(META_MASTER_WRAP).is_some() {
+            return Ok(false);
+        }
+        let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if get("master_wrap").is_empty() {
+            return Ok(false);
+        }
+        self.set_meta(META_MASTER_SALT, &get("master_salt"));
+        self.set_meta(META_MASTER_PARAMS, &get("master_params"));
+        self.set_meta(META_MASTER_WRAP, &get("master_wrap"));
+        self.set_meta(META_RECOVERY_SALT, &get("recovery_salt"));
+        self.set_meta(META_RECOVERY_WRAP, &get("recovery_wrap"));
+        self.set_meta(META_CREATED_AT, &get("created_at"));
+        self.set_meta(META_AUTO_LOCK, &DEFAULT_AUTO_LOCK_MIN.to_string());
+        Ok(true)
+    }
+
+    /// 校验主密码是否正确（不改变解锁状态之外的副作用：成功即解锁）。
+    pub fn verify_master_password(&mut self, password: &str) -> Result<bool, String> {
+        match self.unlock_with_password(password) {
+            Ok(()) => Ok(true),
+            Err(e) if e.contains("不正确") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn is_initialized(&mut self) -> bool {
+        self.ensure_conn().is_ok() && self.get_meta(META_MASTER_WRAP).is_some()
+    }
+
     pub fn list_entries(&mut self) -> Result<Vec<EntryView>, String> {
         self.ensure_conn()?;
         self.require_dek()?;

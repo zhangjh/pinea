@@ -96,6 +96,50 @@ mod imp {
         let _ = delete_generic_password(SERVICE, ACCOUNT);
     }
 
+    const SYNC_ACCOUNT: &str = "sync-wrap-key-v1";
+
+    /// 同步密钥的系统钥匙串托管：与保险库 DEK 同级保护，但读取不做
+    /// 用户在场验证——同步要无感知后台运行，每会话弹 Touch ID 等于
+    /// 没做。条目 ACL 默认只信任本应用，登录钥匙串随系统账号解锁。
+    pub fn store_sync_key(key: &[u8]) -> Result<Vec<u8>, String> {
+        if skip_for_e2e() {
+            return Err("E2E 隔离环境跳过系统钥匙串".into());
+        }
+        let _ = delete_generic_password(SERVICE, SYNC_ACCOUNT);
+        let mut opts = PasswordOptions::new_generic_password(SERVICE, SYNC_ACCOUNT);
+        opts.set_label("松针同步");
+        opts.set_description("松针 WebDAV 同步密钥（受登录钥匙串保护，免密自动同步）");
+        set_generic_password_options(key, opts)
+            .map_err(|e| format!("写入系统钥匙串失败: {e}"))?;
+        Ok(Vec::new())
+    }
+
+    pub fn load_sync_key(_token: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+        if skip_for_e2e() {
+            return Err("E2E 隔离环境跳过系统钥匙串".into());
+        }
+        let raw = get_generic_password(SERVICE, SYNC_ACCOUNT).map_err(|e| {
+            if e.code() == ERR_SEC_ITEM_NOT_FOUND {
+                "系统钥匙串中未找到同步密钥".to_string()
+            } else {
+                format!("读取系统钥匙串失败: {e}")
+            }
+        })?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        if raw.len() != 32 {
+            return Err("系统钥匙串中的同步密钥长度异常".into());
+        }
+        key.copy_from_slice(&raw);
+        Ok(key)
+    }
+
+    pub fn delete_sync_key() {
+        if skip_for_e2e() {
+            return;
+        }
+        let _ = delete_generic_password(SERVICE, SYNC_ACCOUNT);
+    }
+
     /// 调试端到端脚本在隔离 HOME 下运行：此时登录钥匙串不可用（SecItemAdd
     /// 会挂起等待系统解锁对话框），跳过系统钥匙串读写，避免测试进程卡死。
     fn skip_for_e2e() -> bool {
@@ -367,6 +411,25 @@ mod imp {
 
     pub fn delete_local_key() {}
 
+    /// 同步密钥 DPAPI 托管：不走 Windows Hello（同步须无感知后台运行），
+    /// 密文 token 由调用方存本地 meta。保护级别与保险库 DEK 的 DPAPI
+    /// 包裹同级，绑当前 Windows 用户。
+    pub fn store_sync_key(key: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi_protect(key)
+    }
+
+    pub fn load_sync_key(token: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+        let raw = dpapi_unprotect(token)?;
+        if raw.len() != 32 {
+            return Err("DPAPI 同步密钥长度异常".into());
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw);
+        Ok(key)
+    }
+
+    pub fn delete_sync_key() {}
+
     pub fn idle_seconds() -> u64 {
         use windows_sys::Win32::System::SystemInformation::GetTickCount;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -405,6 +468,13 @@ mod imp {
         Err("当前平台不支持系统钥匙串免密解锁".into())
     }
     pub fn delete_local_key() {}
+    pub fn store_sync_key(_key: &[u8]) -> Result<Vec<u8>, String> {
+        Err("当前平台不支持系统钥匙串免密同步".into())
+    }
+    pub fn load_sync_key(_token: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+        Err("当前平台不支持系统钥匙串免密同步".into())
+    }
+    pub fn delete_sync_key() {}
     pub fn idle_seconds() -> u64 {
         0
     }
@@ -414,5 +484,6 @@ mod imp {
 }
 
 pub use imp::{
-    delete_local_key, idle_seconds, load_local_key, os_backend, screen_locked, store_local_key,
+    delete_local_key, delete_sync_key, idle_seconds, load_local_key, load_sync_key, os_backend,
+    screen_locked, store_local_key, store_sync_key,
 };

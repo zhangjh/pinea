@@ -193,6 +193,7 @@ const S = {
   // 启动提示（侧栏底部卡片）是否正在显示。
   dbPrompt: false,
   // 内置密码保险库（P1-6）的界面状态；明文只短暂驻留在内存中，关闭面板即清空。
+  sync: { status: null, busy: false, msg: '' },
   vault: {
     status: null, // VaultStatus | null（尚未读取）
     entries: [],
@@ -1891,6 +1892,7 @@ function renderSettings() {
         <div class="b-card" id="s-search-card"></div>
         <div class="b-card" id="s-adblock-card"></div>
         <div class="b-card" id="s-vault-card"></div>
+        <div class="b-card" id="s-sync-card"></div>
         <div class="b-card" id="s-import-card"></div>
         <div class="b-card" id="s-default-card"></div>
         <div class="b-card" id="s-about-card"></div>
@@ -1900,11 +1902,13 @@ function renderSettings() {
   $('#s-search-card').innerHTML = searchCardHtml();
   $('#s-adblock-card').innerHTML = adblockCardHtml();
   $('#s-vault-card').innerHTML = vaultCardHtml();
+  $('#s-sync-card').innerHTML = syncCardHtml();
   S.chromeImport = null;
   $('#s-import-card').innerHTML = importCardHtml();
   $('#s-default-card').innerHTML = defaultCardHtml();
   $('#s-about-card').innerHTML = aboutCardHtml();
   refreshVaultStatus();
+  refreshSyncStatus();
   refreshDefaultBrowser();
   refreshChromeImport();
 }
@@ -2866,7 +2870,113 @@ function vaultCardHtml() {
           ? `<button class="btn" data-action="vault-os-enable">开启</button>`
           : ''}
     </div>
-    <div class="b-note">${ICONS.info}<span>密码只保存在本机，逐条使用 XChaCha20-Poly1305 加密；主密码、恢复码与条目明文都不会离开设备，也不会同步到云端。</span></div>`;
+    <div class="b-note">${ICONS.info}<span>密码只保存在本机，逐条使用 XChaCha20-Poly1305 加密；主密码、恢复码与条目明文都不会离开设备；开启同步后只同步条目密文。</span></div>`;
+}
+
+
+/* --- WebDAV 同步（design.md §8） --- */
+const SYNC_PRESETS = [
+  ['jianguoyun', '坚果云（国内）', 'https://dav.jianguoyun.com/dav/'],
+  ['nextcloud', 'Nextcloud / ownCloud', ''],
+  ['koofr', 'Koofr', 'https://app.koofr.net/dav/Koofr'],
+  ['custom', '自定义 WebDAV', ''],
+];
+
+function syncCardHtml() {
+  const title = `<div class="b-card-title">同步 <span class="extra">WebDAV · 端到端加密</span></div>`;
+  if (inIncognito()) {
+    return `${title}<div class="b-set-row"><div><div class="sl">无痕工作区不参与同步</div><div class="sd">无痕标签不会被同步；退出无痕工作区后在普通窗口管理同步。</div></div></div>`;
+  }
+  const st = S.sync.status;
+  if (!st) {
+    return `${title}<div class="b-set-row"><div><div class="sl">正在读取同步状态</div></div></div>`;
+  }
+  const last = st.last_sync_at ? new Date(st.last_sync_at).toLocaleString() : '尚未同步';
+  const stateText = !st.configured ? '未配置' : st.unlocked ? '自动同步中' : st.auto_unlock ? '已配置 · 启动自动同步' : '已暂停 · 需主密码重新开启';
+  const presetOpts = SYNC_PRESETS.map(
+    ([key, label]) => `<option value="${key}" ${st.preset === key ? 'selected' : ''}>${label}</option>`
+  ).join('');
+  const presetUrl = (SYNC_PRESETS.find(([k]) => k === (st.preset || 'jianguoyun')) || [])[2] || '';
+  return `${title}
+    <div class="b-set-row">
+      <div><div class="sl">同步 · ${stateText}</div>
+      <div class="sd">标签树、设置与密码保险库密文同步到你自己的 WebDAV 存储，上传前本地加密，云盘厂商看不见内容。同步免费，不需要松针账号。</div></div>
+    </div>
+    <div class="b-set-row stack">
+      <div><div class="sl">存储服务</div><div class="sd">坚果云需在网页端「账户信息 → 安全选项」生成第三方应用密码；Nextcloud 填你的服务器 DAV 地址</div></div>
+      <select class="sel" id="sync-preset">${presetOpts}</select>
+      <input class="sel" id="sync-base-url" placeholder="WebDAV 地址" value="${esc(st.base_url || presetUrl)}" spellcheck="false" />
+      <input class="sel" id="sync-username" placeholder="账号" value="${esc(st.username || '')}" spellcheck="false" autocomplete="off" />
+      <input class="sel" id="sync-dav-password" type="password" placeholder="应用密码" autocomplete="off" />
+      ${st.unlocked ? '' : `<input class="sel" id="sync-master-password" type="password" placeholder="主密码（与保险库相同，首次设置/加入时填一次）" autocomplete="off" />
+      <input class="sel" id="sync-recovery-code" placeholder="恢复码（可选，首次设置时填入可作第二恢复方式）" spellcheck="false" autocomplete="off" />`}
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">同步历史记录</div><div class="sd">默认关闭；开启后同步最近 90 天历史（同样加密）</div></div>
+      <select class="sel" id="sync-history">
+        <option value="0" ${!st.history_enabled ? 'selected' : ''}>关闭</option>
+        <option value="1" ${st.history_enabled ? 'selected' : ''}>开启</option>
+      </select>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">上次同步</div><div class="sd">${esc(last)}${st.pending_events ? ` · 待推送 ${st.pending_events} 条变更` : ''}${st.last_error ? ` · 上次失败：${esc(st.last_error)}` : ''}</div></div>
+      <div>
+        <button class="btn" data-action="sync-test" ${S.sync.busy ? 'disabled' : ''}>测试连接</button>
+        <button class="btn primary" data-action="sync-configure" ${S.sync.busy ? 'disabled' : ''}>${st.configured ? (st.unlocked ? '保存配置' : '保存并开启同步') : '开启同步'}</button>
+        ${st.configured && !st.unlocked ? `<button class="btn" data-action="sync-unlock" ${S.sync.busy ? 'disabled' : ''}>输主密码开启同步</button>` : ''}
+        ${st.unlocked ? `<button class="btn" data-action="sync-now" ${S.sync.busy ? 'disabled' : ''}>立即同步</button>
+        <button class="btn" data-action="sync-lock">暂停同步</button>` : ''}
+      </div>
+    </div>
+    ${S.sync.msg ? `<div class="b-note">${ICONS.info}<span>${esc(S.sync.msg)}</span></div>` : ''}
+    <div class="b-note">${ICONS.info}<span>首次开启输一次主密码，此后同步密钥由系统钥匙串托管、启动自动同步；暂停同步会清除本机免密。主密码与恢复码全丢则同步数据不可恢复。WebDAV 同步长期免费。</span></div>`;
+}
+
+async function refreshSyncStatus() {
+  try {
+    S.sync.status = await invoke('sync_status');
+  } catch (e) {
+    S.sync.status = null;
+  }
+  if (S.overlay === 'settings') {
+    const card = $('#s-sync-card');
+    if (card) card.innerHTML = syncCardHtml();
+  }
+  return S.sync.status;
+}
+
+function syncFormValues() {
+  const v = (id) => {
+    const el = document.getElementById(id);
+    return el ? el.value.trim() : '';
+  };
+  return {
+    preset: v('sync-preset') || 'custom',
+    baseUrl: v('sync-base-url'),
+    username: v('sync-username'),
+    davPassword: v('sync-dav-password'),
+    masterPassword: v('sync-master-password'),
+    recoveryCode: v('sync-recovery-code') || null,
+    historyEnabled: v('sync-history') === '1',
+  };
+}
+
+async function syncRun(fn, okMsg) {
+  if (S.sync.busy) return;
+  S.sync.busy = true;
+  S.sync.msg = '';
+  const card = $('#s-sync-card');
+  if (card) card.innerHTML = syncCardHtml();
+  try {
+    const st = await fn();
+    if (st) S.sync.status = st;
+    S.sync.msg = okMsg || '';
+  } catch (e) {
+    S.sync.msg = String(e && e.message ? e.message : e);
+  } finally {
+    S.sync.busy = false;
+    await refreshSyncStatus();
+  }
 }
 
 async function refreshVaultStatus() {
@@ -4552,6 +4662,33 @@ async function handleAction(action, el, e) {
       S.vault.confirmRegen = false;
       renderVault();
       break;
+    case 'sync-test': {
+      const f = syncFormValues();
+      await syncRun(
+        () => invoke('sync_test_connection', { baseUrl: f.baseUrl, username: f.username, password: f.davPassword }),
+        '连接成功，账号与应用密码可用'
+      );
+      break;
+    }
+    case 'sync-configure': {
+      const f = syncFormValues();
+      await syncRun(() => invoke('sync_configure', f), '同步已开启并完成首次同步');
+      break;
+    }
+    case 'sync-unlock': {
+      const f = syncFormValues();
+      await syncRun(
+        () => invoke('sync_unlock', { masterPassword: f.masterPassword }),
+        '同步已开启，此后自动同步'
+      );
+      break;
+    }
+    case 'sync-now':
+      await syncRun(() => invoke('sync_now'), '同步完成');
+      break;
+    case 'sync-lock':
+      await syncRun(() => invoke('sync_lock'), '同步已暂停，本机免密已清除');
+      break;
     case 'vault-os-enable':
       await vaultOsToggle(true);
       break;
@@ -4755,7 +4892,13 @@ document.addEventListener('change', (e) => {
   else if (t.id === 'set-cache') updateSettings({ cacheQuotaMb: +t.value });
   else if (t.id === 'set-engine') updateSettings({ searchEngine: t.value });
   else if (t.id === 'set-history-days') updateSettings({ historyDays: +t.value });
-  else if (t.id === 'set-adblock') updateSettings({ adblockEnabled: t.value === '1' });
+  else if (t.id === 'sync-preset') {
+    const preset = SYNC_PRESETS.find(([k]) => k === t.value);
+    const urlEl = document.getElementById('sync-base-url');
+    if (preset && preset[2] && urlEl) urlEl.value = preset[2];
+  } else if (t.id === 'sync-history') {
+    invoke('sync_set_history', { enabled: t.value === '1' }).then(() => refreshSyncStatus());
+  } else if (t.id === 'set-adblock') updateSettings({ adblockEnabled: t.value === '1' });
   else if (t.id === 'set-adblock-allow') {
     updateSettings({ adblockAllowlist: t.value.split(/\s+/).map((x) => x.trim()).filter(Boolean) });
   }
