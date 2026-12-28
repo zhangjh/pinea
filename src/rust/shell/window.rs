@@ -112,6 +112,9 @@ pub fn build_main_window(elwt: &EventLoopWindowTarget<UserEvent>) -> Result<Wind
     }
 
     let window = builder.build(elwt).map_err(|e| e.to_string())?;
+    // Windows Hello 的系统验证对话框需要挂靠在主窗口上（保险库系统解锁用）。
+    #[cfg(target_os = "windows")]
+    crate::vault::platform::set_main_hwnd(tao_hwnd(&window));
     apply_app_icon(&window);
     center_window(&window);
     // Start maximized; maximizing after centering keeps the restored

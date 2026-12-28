@@ -32,6 +32,28 @@ function installMock(page, snapshot, opts = {}) {
           }
         ),
         bookmarkReport: clone(opts.bookmarkReport || null),
+        vault: (() => {
+          const v = clone(opts.vault || {});
+          const entries = clone(v.entries || []);
+          return {
+            available: v.available !== false,
+            initialized: !!v.initialized,
+            unlocked: !!v.unlocked,
+            os_unlock: !!v.os_unlock,
+            os_backend: v.os_backend || '',
+            platform_os: v.platform_os !== undefined ? v.platform_os : 'keychain',
+            has_recovery: v.has_recovery !== undefined ? v.has_recovery : !!v.initialized,
+            auto_lock_minutes: v.auto_lock_minutes !== undefined ? v.auto_lock_minutes : 15,
+            password: v.password || 'master-pass-1',
+            recovery: v.recovery || 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH',
+            retry_after_secs: v.retry_after_secs || 0,
+            entries,
+            exportPath: v.exportPath || '/Users/test/Downloads/pinea-vault-export-20261226-120000.json',
+            fillCount: opts.vaultFillCount !== undefined ? opts.vaultFillCount : 2,
+            seq: entries.length,
+          };
+        })(),
+        vaultImportReport: clone(opts.vaultImportReport || null),
         seq: 0,
         normalSnapshot: null,
       };
@@ -446,6 +468,176 @@ function installMock(page, snapshot, opts = {}) {
         reload_hard: () => clone(state.snapshot),
         go_back: () => clone(state.snapshot),
         go_forward: () => clone(state.snapshot),
+        // ---- 密码保险库（P1-6） ----
+        vault_status: () => clone(vaultStatus()),
+        vault_setup: ({ password }) => {
+          state.vault.initialized = true;
+          state.vault.unlocked = true;
+          state.vault.has_recovery = true;
+          state.vault.password = password;
+          emitVault();
+          return { recoveryCode: state.vault.recovery, status: clone(vaultStatus()) };
+        },
+        vault_unlock: ({ password }) => {
+          if (password !== state.vault.password) throw new Error('主密码不正确');
+          state.vault.unlocked = true;
+          emitVault();
+          return clone(vaultStatus());
+        },
+        vault_unlock_recovery: ({ code }) => {
+          if (String(code || '').trim().toUpperCase() !== state.vault.recovery) throw new Error('恢复码无效');
+          state.vault.unlocked = true;
+          emitVault();
+          return clone(vaultStatus());
+        },
+        vault_unlock_os: () => {
+          state.vault.unlocked = true;
+          emitVault();
+          return clone(vaultStatus());
+        },
+        vault_lock: () => {
+          state.vault.unlocked = false;
+          emitVault();
+          for (const cb of state.listeners['vault-locked'] || []) cb({ payload: null });
+          return clone(vaultStatus());
+        },
+        vault_list: () => {
+          if (!state.vault.unlocked) throw new Error('保险库已锁定');
+          return clone(state.vault.entries);
+        },
+        vault_save_entry: ({ entry }) => {
+          if (!state.vault.unlocked) throw new Error('保险库已锁定');
+          const domain = String((entry && entry.domain) || '')
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\/\//, '')
+            .replace(/^www\./, '')
+            .replace(/\/.*$/, '');
+          if (!domain) throw new Error('请输入站点域名');
+          if (!entry.password && !entry.totp) throw new Error('密码不能为空');
+          const now = Date.now();
+          const username = entry.username || '';
+          let existing = entry.id
+            ? state.vault.entries.find((e) => e.id === entry.id)
+            : state.vault.entries.find((e) => e.domain === domain && (e.username || '') === username);
+          if (existing) {
+            Object.assign(existing, {
+              domain,
+              url: entry.url || '',
+              title: entry.title || '',
+              username,
+              password: entry.password || '',
+              totp: entry.totp || '',
+              notes: entry.notes || '',
+              has_totp: !!entry.totp,
+              updated_at: now,
+            });
+            emitVault();
+            return clone(existing);
+          }
+          const rec = {
+            id: entry.id || `ve-${++state.vault.seq}`,
+            domain,
+            url: entry.url || '',
+            title: entry.title || '',
+            username,
+            password: entry.password || '',
+            totp: entry.totp || '',
+            notes: entry.notes || '',
+            has_totp: !!entry.totp,
+            created_at: now,
+            updated_at: now,
+            last_used_at: 0,
+          };
+          state.vault.entries.push(rec);
+          emitVault();
+          return clone(rec);
+        },
+        vault_delete_entry: ({ id }) => {
+          state.vault.entries = state.vault.entries.filter((e) => e.id !== id);
+          emitVault();
+          return null;
+        },
+        vault_totp_code: ({ id }) => {
+          const e = state.vault.entries.find((x) => x.id === id);
+          if (!e || !e.totp) throw new Error('该条目未配置 TOTP');
+          return { code: '123456', remaining: 23, period: 30 };
+        },
+        vault_generate_password: ({ length = 20, upper, lower, digits, symbols } = {}) => {
+          let pool = '';
+          if (upper !== false) pool += 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+          if (lower !== false) pool += 'abcdefghijkmnpqrstuvwxyz';
+          if (digits !== false) pool += '23456789';
+          if (symbols !== false) pool += '!@#$%^&*';
+          if (!pool) throw new Error('至少选择一种字符类型');
+          const n = Math.max(8, Math.min(128, length | 0));
+          let out = '';
+          for (let i = 0; i < n; i++) out += pool[(i * 7 + 3) % pool.length];
+          return out;
+        },
+        vault_set_auto_lock: ({ minutes }) => {
+          state.vault.auto_lock_minutes = [0, 5, 15, 30, 60].includes(minutes) ? minutes : 15;
+          emitVault();
+          return clone(vaultStatus());
+        },
+        vault_change_password: ({ old, new: nw }) => {
+          if (old !== state.vault.password) throw new Error('当前主密码不正确');
+          if (String(nw || '').length < 8) throw new Error('新主密码至少 8 个字符');
+          state.vault.password = nw;
+          emitVault();
+          return clone(vaultStatus());
+        },
+        vault_regenerate_recovery: () => {
+          state.vault.recovery = '1111-2222-3333-4444-5555-6666-7777-8888';
+          emitVault();
+          return { recoveryCode: state.vault.recovery };
+        },
+        vault_os_enable: () => {
+          state.vault.os_unlock = true;
+          state.vault.os_backend = state.vault.platform_os;
+          emitVault();
+          return clone(vaultStatus());
+        },
+        vault_os_disable: () => {
+          state.vault.os_unlock = false;
+          state.vault.os_backend = '';
+          emitVault();
+          return clone(vaultStatus());
+        },
+        vault_export: ({ passphrase }) => {
+          if (!state.vault.unlocked) throw new Error('保险库已锁定');
+          if (String(passphrase || '').length < 8) throw new Error('导出密码至少 8 个字符');
+          return { path: state.vault.exportPath };
+        },
+        vault_import: ({ content, passphrase }) => {
+          if (!state.vault.unlocked) throw new Error('请先解锁保险库再导入');
+          state.lastVaultImport = { content, passphrase: passphrase || '' };
+          return clone(
+            state.vaultImportReport || { source: 'Chrome CSV', imported: 2, updated: 1, skipped: 0, warnings: [] }
+          );
+        },
+        vault_fill_active: () => ({ count: state.vault.fillCount }),
+        vault_save_prompt_answer: ({ token, action }) => {
+          state.lastSaveAnswer = { token, action };
+          if (action === 'save' && !state.vault.unlocked) throw new Error('保险库已锁定');
+          return null;
+        },
+      };
+
+      const vaultStatus = () => ({
+        available: state.vault.available,
+        initialized: state.vault.initialized,
+        unlocked: state.vault.unlocked,
+        os_unlock: state.vault.os_unlock,
+        os_backend: state.vault.os_backend,
+        has_recovery: state.vault.has_recovery,
+        auto_lock_minutes: state.vault.auto_lock_minutes,
+        entry_count: state.vault.entries.length,
+        platform_os: state.vault.platform_os,
+        retry_after_secs: state.vault.retry_after_secs,
+      });
+      const emitVault = () => {
+        for (const cb of state.listeners['vault-changed'] || []) cb({ payload: clone(vaultStatus()) });
       };
 
       window.__mock = {

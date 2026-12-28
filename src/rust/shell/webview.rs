@@ -9,6 +9,7 @@
 use super::runtime;
 use super::{assets, ipc, Shell};
 use crate::inject::{BRIDGE_JS, CLOSE_SHIM_JS, PERM_JS, PROBE_JS};
+use crate::vault::autofill::VAULT_JS;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::Request;
 use wry::{
@@ -848,6 +849,10 @@ pub fn build_tab_webview(
             .with_initialization_script(PROBE_JS)
             .with_initialization_script(PERM_JS)
             .with_initialization_script(BRIDGE_JS);
+        // 无痕工作区不注入密码保险库脚本（不查询、不保存、不填充）。
+        if !incognito {
+            builder = builder.with_initialization_script(VAULT_JS);
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if let Some(js) = &adblock_js {
@@ -1060,7 +1065,7 @@ pub fn build_tab_webview(
     #[cfg(target_os = "macos")]
     let mut mac_initial_hash: Option<String> = None;
     #[cfg(target_os = "macos")]
-    let mac_scripts = mac_scripts_for(&close_token, script_opened, adblock_js.as_deref());
+    let mac_scripts = mac_scripts_for(&close_token, script_opened, adblock_js.as_deref(), !incognito);
     #[cfg(target_os = "macos")]
     {
         use wry::WebViewBuilderExtMacos;
@@ -1313,12 +1318,16 @@ fn mac_scripts_for(
     close_token: &str,
     script_opened: bool,
     guard: Option<&str>,
+    vault_enabled: bool,
 ) -> Vec<String> {
     let mut scripts = vec![
         PROBE_JS.to_string(),
         PERM_JS.to_string(),
         BRIDGE_JS.to_string(),
     ];
+    if vault_enabled {
+        scripts.push(VAULT_JS.to_string());
+    }
     if let Some(js) = guard {
         scripts.push(js.to_string());
     }
@@ -2077,7 +2086,7 @@ pub fn refresh_adblock_tabs(
                 let Some(wv) = ms.webviews.get(&label) else {
                     continue;
                 };
-                let (url, script_opened, close_token) = {
+                let (url, script_opened, close_token, incognito) = {
                     let st = sh.state();
                     let core = st.0.lock().unwrap();
                     match core.tabs.get(&tab_id) {
@@ -2085,6 +2094,7 @@ pub fn refresh_adblock_tabs(
                             rt.current_url.clone(),
                             rt.script_opened,
                             rt.close_token.clone(),
+                            rt.incognito,
                         ),
                         None => continue,
                     }
@@ -2098,6 +2108,7 @@ pub fn refresh_adblock_tabs(
                         close_token.as_deref().unwrap_or(""),
                         script_opened,
                         guard.as_deref(),
+                        !incognito,
                     );
                     mac_refresh_user_scripts(wv, &scripts);
                 }

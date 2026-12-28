@@ -58,6 +58,9 @@ const ICONS = {
   mic: svg('<rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0013 0"/><path d="M12 18v2.5"/>'),
   location: svg('<path d="M12 21s6.5-5.4 6.5-11a6.5 6.5 0 10-13 0c0 5.6 6.5 11 6.5 11z"/><circle cx="12" cy="10" r="2.4"/>'),
   eyeOff: svg('<path d="M3 3l18 18"/><path d="M10.6 5.2A9.8 9.8 0 0112 5c5 0 8.5 4.5 9.7 7a12.6 12.6 0 01-2.9 3.4M6.6 6.9A12.4 12.4 0 002.3 12c1.2 2.5 4.7 7 9.7 7 1.5 0 2.9-.4 4.1-1"/><path d="M9.9 9.9a3 3 0 104.2 4.2"/>'),
+  eye: svg('<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>'),
+  key: svg('<circle cx="8" cy="15.5" r="3.5"/><path d="M10.5 13L19 4.5"/><path d="M15.5 8l3 3"/><path d="M12.5 11l2 2"/>'),
+  copy: svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M5.5 15.5h-.5a1.5 1.5 0 01-1.5-1.5V5.5A1.5 1.5 0 015 4h8.5A1.5 1.5 0 0115 5.5v.5"/>'),
 };
 
 /* ------------------------------------------------------------------ */
@@ -189,6 +192,34 @@ const S = {
   chromeImport: null,
   // 启动提示（侧栏底部卡片）是否正在显示。
   dbPrompt: false,
+  // 内置密码保险库（P1-6）的界面状态；明文只短暂驻留在内存中，关闭面板即清空。
+  vault: {
+    status: null, // VaultStatus | null（尚未读取）
+    entries: [],
+    view: 'list', // list | form | generator | security | transfer
+    query: '',
+    draft: null,
+    showPass: false,
+    confirmDelete: null,
+    gen: { length: 20, upper: true, lower: true, digits: true, symbols: true, value: '' },
+    genReturn: 'list', // generator 「返回」回到哪里：list | form
+    totp: {}, // entry id -> { code, remaining, period, at }
+    totpFetching: new Set(),
+    totpFail: {}, // entry id -> 上次取码失败的时间戳
+    authMode: 'password', // password | recovery
+    retryUntil: 0, // 连续失败退避截止时间戳
+    pendingFill: false, // 解锁成功后自动填充当前页面（页面下拉请求解锁）
+    unlockHost: '',
+    recoveryCode: '',
+    recoveryTitle: '',
+    confirmRegen: false,
+    importFile: null, // { name, content, encrypted }
+    importResult: null,
+    exportPath: '',
+    busy: false,
+    timer: null,
+    pendingSave: null, // 解锁后要保存的凭据 token（页面右上角保存提示触发）
+  },
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
   update: null,
   updateReadyToasted: false,
@@ -1245,9 +1276,11 @@ async function openOverlay(kind) {
 
 async function closeOverlay() {
   if (!S.overlay) return;
+  const was = S.overlay;
   const wasOmni = S.overlay === 'omnibox';
   S.overlay = null;
   S.confirmData = null;
+  if (was === 'vault') resetVaultUi();
   const ob = $('#omnibox');
   if (ob) ob.classList.remove('focus');
   overlayRoot.innerHTML = '';
@@ -1262,8 +1295,10 @@ async function closeOverlay() {
 /** Close the current overlay, run an action that may switch the active webview,
  *  then reveal whatever tab is active afterwards. Avoids flashing the old page. */
 async function closeOverlayThen(fn) {
+  const was = S.overlay;
   S.overlay = null;
   S.confirmData = null;
+  if (was === 'vault') resetVaultUi();
   const ob = $('#omnibox');
   if (ob) ob.classList.remove('focus');
   overlayRoot.innerHTML = '';
@@ -1295,6 +1330,7 @@ function renderOverlay() {
   else if (S.overlay === 'confirm') renderConfirm();
   else if (S.overlay === 'tabs') renderTabsPanel();
   else if (S.overlay === 'permission') renderPermission();
+  else if (S.overlay === 'vault') renderVault();
 }
 
 /* --- omnibox --- */
@@ -1854,6 +1890,7 @@ function renderSettings() {
         <div class="b-card" id="s-appearance-card"></div>
         <div class="b-card" id="s-search-card"></div>
         <div class="b-card" id="s-adblock-card"></div>
+        <div class="b-card" id="s-vault-card"></div>
         <div class="b-card" id="s-import-card"></div>
         <div class="b-card" id="s-default-card"></div>
         <div class="b-card" id="s-about-card"></div>
@@ -1862,10 +1899,12 @@ function renderSettings() {
   $('#s-appearance-card').innerHTML = appearanceCardHtml();
   $('#s-search-card').innerHTML = searchCardHtml();
   $('#s-adblock-card').innerHTML = adblockCardHtml();
+  $('#s-vault-card').innerHTML = vaultCardHtml();
   S.chromeImport = null;
   $('#s-import-card').innerHTML = importCardHtml();
   $('#s-default-card').innerHTML = defaultCardHtml();
   $('#s-about-card').innerHTML = aboutCardHtml();
+  refreshVaultStatus();
   refreshDefaultBrowser();
   refreshChromeImport();
 }
@@ -2715,6 +2754,1076 @@ function renderPermission() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Password vault (P1-6)                                               */
+/* ------------------------------------------------------------------ */
+const VAULT_AUTO_OPTIONS = [
+  [5, '5 分钟'],
+  [15, '15 分钟'],
+  [30, '30 分钟'],
+  [60, '60 分钟'],
+  [0, '不自动锁定'],
+];
+
+function osUnlockName(backend, long = false) {
+  if (backend === 'keychain') return long ? 'macOS 钥匙串（Touch ID / 系统密码）' : 'Touch ID / 系统密码';
+  if (backend === 'dpapi') return long ? 'Windows Hello（DPAPI）' : 'Windows Hello';
+  return '';
+}
+
+async function copyText(text) {
+  const value = String(text ?? '');
+  if (!value) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function vaultCopy(text, label) {
+  if (!text) return;
+  const ok = await copyText(text);
+  if (ok) toast('success', `已复制${label}`, '');
+  else toast('warn', '复制失败', '请手动选择并复制');
+}
+
+function setVaultMsg(sel, msg) {
+  const el = $(sel);
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('show', !!msg);
+}
+
+/* --- 设置页卡片 --- */
+function vaultCardHtml() {
+  const title = `<div class="b-card-title">密码与自动填充 <span class="extra">本机加密</span></div>`;
+  if (inIncognito()) {
+    return `${title}
+      <div class="b-set-row">
+        <div><div class="sl">无痕工作区不提供密码保险库</div><div class="sd">无痕标签页不会读取、保存或填充密码；退出无痕工作区后在普通窗口使用。</div></div>
+      </div>`;
+  }
+  const st = S.vault.status;
+  if (!st) {
+    return `${title}
+      <div class="b-set-row">
+        <div><div class="sl">正在读取保险库状态</div><div class="sd">检查本机密码保险库</div></div>
+      </div>`;
+  }
+  if (!st.available) {
+    return `${title}
+      <div class="b-set-row">
+        <div><div class="sl">保险库不可用</div><div class="sd">无法访问本机应用数据目录，密码保险库暂时不可用。</div></div>
+      </div>`;
+  }
+  const stateText = !st.initialized ? '尚未创建' : st.unlocked ? `已解锁 · ${st.entry_count} 条` : '已锁定';
+  const stateDesc = !st.initialized
+    ? '创建主密码后即可保存网站密码，并在登录表单旁一键填充'
+    : st.unlocked
+      ? '网站登录表单旁可一键填充；登录后会提示保存密码'
+      : '解锁后可在标签页自动填充和保存密码';
+  const osSupported = !!st.platform_os;
+  const osDesc = !osSupported
+    ? '当前平台不支持系统钥匙串免密解锁，仅使用主密码或恢复码'
+    : st.os_unlock
+      ? `已开启（${osUnlockName(st.platform_os, true)}）`
+      : st.os_backend
+        ? `未开启（${osUnlockName(st.platform_os, true)}）`
+        : st.initialized
+          ? '未开启：解锁后可绑定系统钥匙串 / Windows Hello'
+          : `创建保险库时自动尝试绑定 ${osUnlockName(st.platform_os, true)}`;
+  const canEnableOs = osSupported && !st.os_unlock && st.initialized && st.unlocked;
+  return `${title}
+    <div class="b-set-row">
+      <div><div class="sl">密码保险库 · ${stateText}</div><div class="sd">${stateDesc}</div></div>
+      <button class="btn primary" data-action="open-vault">${st.initialized && !st.unlocked ? '解锁' : '管理保险库'}</button>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">自动锁定</div><div class="sd">闲置超时或系统锁屏 / 休眠后自动锁定保险库</div></div>
+      <select class="sel" id="set-vault-autolock">${VAULT_AUTO_OPTIONS.map(([v, l]) => `<option value="${v}" ${st.auto_lock_minutes === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    </div>
+    <div class="b-set-row">
+      <div><div class="sl">系统免密解锁</div><div class="sd">${esc(osDesc)}</div></div>
+      ${st.os_unlock
+        ? `<button class="btn" data-action="vault-os-disable">关闭</button>`
+        : canEnableOs
+          ? `<button class="btn" data-action="vault-os-enable">开启</button>`
+          : ''}
+    </div>
+    <div class="b-note">${ICONS.info}<span>密码只保存在本机，逐条使用 XChaCha20-Poly1305 加密；主密码、恢复码与条目明文都不会离开设备，也不会同步到云端。</span></div>`;
+}
+
+async function refreshVaultStatus() {
+  let st = null;
+  try {
+    st = await invoke('vault_status');
+  } catch (e) {
+    st = null;
+  }
+  applyVaultStatus(st);
+  return st;
+}
+
+function applyVaultStatus(status) {
+  S.vault.status = status || null;
+  if (!status || !status.unlocked) {
+    S.vault.entries = [];
+    S.vault.totp = {};
+    S.vault.totpFetching.clear();
+    S.vault.totpFail = {};
+    S.vault.draft = null;
+    S.vault.showPass = false;
+    S.vault.confirmDelete = null;
+  }
+  if (S.overlay === 'settings') {
+    const card = $('#s-vault-card');
+    if (card) card.innerHTML = vaultCardHtml();
+  }
+  if (S.overlay === 'vault') {
+    if (!status || !status.unlocked || S.vault.view === 'list') renderVault();
+    else {
+      const sub = $('#vault-sub');
+      if (sub) sub.textContent = vaultSubLabel();
+    }
+  }
+}
+
+function vaultSubLabel() {
+  const st = S.vault.status;
+  if (!st) return '正在读取…';
+  if (!st.available) return '不可用';
+  if (!st.initialized) return '尚未创建';
+  if (!st.unlocked) return '已锁定';
+  return `已解锁 · ${S.vault.entries.length || st.entry_count || 0} 条`;
+}
+
+function resetVaultUi() {
+  stopVaultTimer();
+  const v = S.vault;
+  v.entries = [];
+  v.totp = {};
+  v.totpFetching.clear();
+  v.totpFail = {};
+  v.view = 'list';
+  v.query = '';
+  v.draft = null;
+  v.showPass = false;
+  v.confirmDelete = null;
+  v.gen.value = '';
+  v.genReturn = 'list';
+  v.authMode = 'password';
+  v.retryUntil = 0;
+  v.pendingFill = false;
+  v.unlockHost = '';
+  v.recoveryCode = '';
+  v.recoveryTitle = '';
+  v.confirmRegen = false;
+  v.importFile = null;
+  v.importResult = null;
+  v.exportPath = '';
+  v.busy = false;
+  v.pendingSave = null;
+}
+
+async function loadVaultEntries() {
+  let list = [];
+  try {
+    list = await invoke('vault_list');
+  } catch (e) {
+    list = [];
+  }
+  S.vault.entries = Array.isArray(list) ? list : [];
+  S.vault.totp = {};
+  S.vault.totpFetching.clear();
+  S.vault.totpFail = {};
+}
+
+async function openVaultOverlay() {
+  if (inIncognito()) {
+    toast('info', '无痕工作区不提供密码保险库', '退出无痕工作区后再使用密码保险库。');
+    return;
+  }
+  resetVaultUi();
+  const st = await refreshVaultStatus();
+  if (st && st.unlocked) await loadVaultEntries();
+  await openOverlay('vault');
+  setVaultRetry(st && st.retry_after_secs ? st.retry_after_secs : 0);
+}
+
+/* --- 渲染 --- */
+function renderVault() {
+  const v = S.vault;
+  const st = v.status;
+  const active = overlayRoot.contains(document.activeElement) ? document.activeElement : null;
+  const activeId = active && active.id ? active.id : '';
+  let body = '';
+  if (inIncognito()) body = vaultIncognitoHtml();
+  else if (!st) body = `<div class="vault-auth"><div class="vault-loading">正在读取保险库状态…</div></div>`;
+  else if (!st.available) body = vaultUnavailableHtml();
+  else if (v.recoveryCode) body = vaultRecoveryHtml();
+  else if (!st.initialized) body = vaultSetupHtml();
+  else if (!st.unlocked) body = vaultUnlockHtml();
+  else if (v.view === 'form') body = vaultFormHtml();
+  else if (v.view === 'generator') body = vaultGeneratorHtml();
+  else if (v.view === 'security') body = vaultSecurityHtml();
+  else if (v.view === 'transfer') body = vaultTransferHtml();
+  else body = vaultListHtml();
+
+  const closable = !v.recoveryCode;
+  overlayRoot.innerHTML = `<div class="overlay-backdrop" ${closable ? 'data-close-overlay' : ''}></div>
+    <aside class="sheet vault-sheet" id="vault-sheet">
+      <div class="sheet-head">
+        <h2>密码保险库</h2>
+        <span class="sub" id="vault-sub">${esc(vaultSubLabel())}</span>
+        ${st && st.unlocked && closable ? `<button class="icon-btn" data-action="vault-lock" title="立即锁定">${ICONS.lock}</button>` : ''}
+        ${closable ? `<button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>` : ''}
+      </div>
+      <div class="sheet-body vault-body" id="vault-body">${body}</div>
+    </aside>`;
+
+  ensureVaultTimer();
+  if (activeId) {
+    const el = document.getElementById(activeId);
+    if (el && !el.disabled) {
+      el.focus();
+      if (typeof el.value === 'string' && el.setSelectionRange && el.type !== 'range') {
+        try {
+          el.setSelectionRange(el.value.length, el.value.length);
+        } catch (e) {}
+      }
+    }
+  } else {
+    focusVaultPrimary();
+  }
+  if (st && st.unlocked && !v.recoveryCode && v.view === 'list') refreshVaultTotp();
+}
+
+function focusVaultPrimary() {
+  const v = S.vault;
+  const st = v.status;
+  if (!st) return;
+  let el = null;
+  if (v.recoveryCode) el = overlayRoot.querySelector('[data-action="vault-recovery-ack"]');
+  else if (!st.initialized) el = $('#vault-setup-pass');
+  else if (!st.unlocked) el = v.authMode === 'recovery' ? $('#vault-unlock-code') : $('#vault-unlock-pass');
+  else if (v.view === 'form') el = $('#vf-domain');
+  else if (v.view === 'list') el = $('#vault-search');
+  if (el && !el.disabled) el.focus();
+}
+
+function setVaultBusy(b) {
+  S.vault.busy = !!b;
+  if (b) {
+    for (const el of $$('#vault-body .btn, #vault-body input, #vault-body textarea, #vault-body select')) {
+      if (el.disabled) continue;
+      el.setAttribute('data-vault-busy', '1');
+      el.disabled = true;
+    }
+  } else {
+    for (const el of $$('#vault-body [data-vault-busy]')) {
+      el.disabled = false;
+      el.removeAttribute('data-vault-busy');
+    }
+  }
+}
+
+function vaultIncognitoHtml() {
+  return `<div class="vault-auth">
+    <div class="vault-auth-ico">${ICONS.lock}</div>
+    <h3>无痕工作区不提供密码保险库</h3>
+    <p class="vault-auth-sub">无痕标签页不会读取、保存或填充密码，也不会与保险库通信。请退出无痕工作区后在普通窗口使用。</p>
+  </div>`;
+}
+
+function vaultUnavailableHtml() {
+  return `<div class="vault-auth">
+    <div class="vault-auth-ico danger">${ICONS.alert}</div>
+    <h3>保险库不可用</h3>
+    <p class="vault-auth-sub">无法读取或写入本机应用数据目录，密码保险库暂时不可用。请检查磁盘权限或空间后重启松针。</p>
+  </div>`;
+}
+
+function vaultSetupHtml() {
+  return `<div class="vault-auth">
+    <div class="vault-auth-ico">${ICONS.key}</div>
+    <h3>创建密码保险库</h3>
+    <p class="vault-auth-sub">密码只保存在本机，逐条加密。忘记主密码时只能用一次性恢复码找回，请先设置一个足够强的主密码。</p>
+    <input class="sel vault-input" id="vault-setup-pass" type="password" placeholder="设置主密码（至少 8 个字符）" autocomplete="new-password" spellcheck="false">
+    <input class="sel vault-input" id="vault-setup-pass2" type="password" placeholder="再输入一次主密码" data-enter="vault-setup" autocomplete="new-password" spellcheck="false">
+    <button class="btn primary vault-submit" data-action="vault-setup">创建保险库</button>
+    <div class="vault-msg" id="vault-setup-msg"></div>
+    <div class="vault-note">创建后会展示一次性恢复码；无痕工作区不可使用保险库。</div>
+  </div>`;
+}
+
+function vaultUnlockHtml() {
+  const st = S.vault.status || {};
+  const v = S.vault;
+  const retryLeft = v.retryUntil > Date.now() ? Math.ceil((v.retryUntil - Date.now()) / 1000) : 0;
+  const blocked = retryLeft > 0;
+  const osName = osUnlockName(st.platform_os);
+  return `<div class="vault-auth">
+    <div class="vault-auth-ico">${ICONS.lock}</div>
+    <h3>解锁密码保险库</h3>
+    <p class="vault-auth-sub">保险库已锁定。解锁后可在登录表单旁自动填充，并在登录后保存密码。</p>
+    ${st.os_unlock && osName
+      ? `<button class="btn vault-os-btn" data-action="vault-unlock-os"><span class="vault-os-ico">${st.platform_os === 'dpapi' ? ICONS.key : ICONS.lock}</span>使用 ${esc(osName)} 解锁</button>
+         <div class="vault-or"><span>或使用保险库密码</span></div>`
+      : ''}
+    <div class="vault-tabs" role="tablist">
+      <button class="vault-tab ${v.authMode === 'password' ? 'on' : ''}" data-action="vault-auth-tab" data-mode="password" role="tab">主密码</button>
+      <button class="vault-tab ${v.authMode === 'recovery' ? 'on' : ''}" data-action="vault-auth-tab" data-mode="recovery" role="tab">恢复码</button>
+    </div>
+    ${v.authMode === 'recovery'
+      ? `<input class="sel vault-input" id="vault-unlock-code" type="text" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" data-enter="vault-unlock-recovery" spellcheck="false" autocomplete="off">
+         <button class="btn primary vault-submit" data-action="vault-unlock-recovery" ${blocked ? 'disabled' : ''}>用恢复码解锁</button>`
+      : `<input class="sel vault-input" id="vault-unlock-pass" type="password" placeholder="输入主密码" data-enter="vault-unlock" autocomplete="current-password" spellcheck="false">
+         <button class="btn primary vault-submit" data-action="vault-unlock" ${blocked ? 'disabled' : ''}>解锁</button>`}
+    <div class="vault-retry" id="vault-retry">${blocked ? `尝试次数过多，请 ${retryLeft} 秒后再试` : ''}</div>
+    <div class="vault-msg" id="vault-auth-msg"></div>
+  </div>`;
+}
+
+function vaultRecoveryHtml() {
+  const v = S.vault;
+  return `<div class="vault-auth vault-recovery">
+    <div class="vault-auth-ico">${ICONS.key}</div>
+    <h3>${esc(v.recoveryTitle || '请保存你的恢复码')}</h3>
+    <p class="vault-auth-sub">这是你唯一的一次性恢复码，忘记主密码时用它解锁保险库。请抄写或存入离线密码管理器，不要截图或保存在本机。</p>
+    <div class="vault-code" id="vault-recovery-code">${esc(v.recoveryCode)}</div>
+    <div class="vault-recovery-actions">
+      <button class="btn" data-action="vault-copy-recovery">${ICONS.copy}复制恢复码</button>
+      <button class="btn primary" data-action="vault-recovery-ack">我已妥善保存</button>
+    </div>
+  </div>`;
+}
+
+function vaultListHtml() {
+  const v = S.vault;
+  return `<div class="vault-toolbar">
+      <div class="vault-search">${ICONS.search}<input id="vault-search" type="text" placeholder="搜索站点、用户名或备注" value="${esc(v.query)}" spellcheck="false" autocomplete="off"></div>
+      <button class="btn primary" data-action="vault-new">${ICONS.plus}新增</button>
+    </div>
+    <div class="vault-links">
+      <button class="vault-link" data-action="vault-fill">${ICONS.pin}<span>填充当前页面</span></button>
+      <button class="vault-link" data-action="vault-view-generator">${ICONS.key}<span>生成密码</span></button>
+      <button class="vault-link" data-action="vault-view-transfer">${ICONS.download}<span>导入 / 导出</span></button>
+      <button class="vault-link" data-action="vault-view-security">${ICONS.lock}<span>安全设置</span></button>
+    </div>
+    <div class="vault-list" id="vault-list">${vaultListItemsHtml()}</div>`;
+}
+
+function vaultListItemsHtml() {
+  const v = S.vault;
+  if (!v.entries.length) {
+    return `<div class="vault-empty">${ICONS.key}<div>还没有保存的密码</div><span>登录网站后可在提示中保存，也可以点「新增」手动添加。</span></div>`;
+  }
+  const q = (v.query || '').trim().toLowerCase();
+  const items = v.entries.filter((e) => {
+    if (!q) return true;
+    return [e.title, e.domain, e.username, e.notes, e.url].some((x) => String(x || '').toLowerCase().includes(q));
+  });
+  if (!items.length) {
+    return `<div class="vault-empty"><div>没有匹配「${esc(v.query.trim())}」的条目</div></div>`;
+  }
+  return items.map(vaultRowHtml).join('');
+}
+
+function vaultRowHtml(e) {
+  const v = S.vault;
+  const confirming = v.confirmDelete === e.id;
+  const host = e.domain || hostOf(e.url) || '?';
+  const letter = (host.replace(/^www\./, '')[0] || '?').toUpperCase();
+  const hue = [...host].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
+  const hasTotp = !!e.has_totp;
+  return `<div class="vault-row ${confirming ? 'confirming' : ''}" data-vault-row="${esc(e.id)}">
+    <span class="vault-avatar" style="--h:${hue}">${esc(letter)}</span>
+    <div class="vault-row-main">
+      <div class="vault-row-title">${esc(e.title || e.domain)}</div>
+      <div class="vault-row-sub">${esc(e.domain)}${e.username ? ` · ${esc(e.username)}` : ''}</div>
+    </div>
+    ${hasTotp ? `<button class="vault-totp" data-action="vault-copy-totp" data-id="${esc(e.id)}" data-totp-id="${esc(e.id)}" title="复制两步验证码"><b>······</b><span></span></button>` : ''}
+    <div class="vault-row-actions">
+      ${confirming
+        ? `<button class="btn sm danger" data-action="vault-delete-confirm" data-id="${esc(e.id)}">删除</button><button class="btn sm" data-action="vault-delete-cancel">取消</button>`
+        : `<button class="icon-btn" data-action="vault-copy-user" data-id="${esc(e.id)}" title="复制用户名">${ICONS.doc}</button>
+           <button class="icon-btn" data-action="vault-copy-pass" data-id="${esc(e.id)}" title="复制密码">${ICONS.key}</button>
+           <button class="icon-btn" data-action="vault-edit" data-id="${esc(e.id)}" title="编辑">${ICONS.edit}</button>
+           <button class="icon-btn" data-action="vault-delete" data-id="${esc(e.id)}" title="删除">${ICONS.trash}</button>`}
+    </div>
+  </div>`;
+}
+
+function vaultFormHtml() {
+  const d = S.vault.draft || {};
+  const editing = !!d.id;
+  return `<div class="vault-subhead"><button class="vault-back" data-action="vault-back">${ICONS.back}返回</button><h3>${editing ? '编辑条目' : '新增条目'}</h3></div>
+  <div class="vault-card vault-form">
+    <label class="vault-field"><span>站点域名</span><input class="sel vault-input" id="vf-domain" data-vault-field="domain" value="${esc(d.domain)}" placeholder="example.com" spellcheck="false" autocomplete="off"></label>
+    <label class="vault-field"><span>登录地址（可选）</span><input class="sel vault-input" id="vf-url" data-vault-field="url" value="${esc(d.url)}" placeholder="https://example.com/login" spellcheck="false" autocomplete="off"></label>
+    <label class="vault-field"><span>名称（可选）</span><input class="sel vault-input" id="vf-title" data-vault-field="title" value="${esc(d.title)}" placeholder="默认使用域名" autocomplete="off"></label>
+    <label class="vault-field"><span>用户名</span><input class="sel vault-input" id="vf-user" data-vault-field="username" value="${esc(d.username)}" placeholder="邮箱或用户名" spellcheck="false" autocomplete="off"></label>
+    <div class="vault-field"><span>密码</span>
+      <div class="vault-pass-row">
+        <input class="sel vault-input" id="vf-pass" data-vault-field="password" type="${S.vault.showPass ? 'text' : 'password'}" value="${esc(d.password)}" autocomplete="off" spellcheck="false">
+        <button class="icon-btn" data-action="vault-toggle-pass" title="显示 / 隐藏密码">${S.vault.showPass ? ICONS.eyeOff : ICONS.eye}</button>
+        <button class="btn" data-action="vault-generate">生成</button>
+      </div>
+    </div>
+    <label class="vault-field"><span>两步验证（TOTP，可选）</span><input class="sel vault-input" id="vf-totp" data-vault-field="totp" value="${esc(d.totp)}" placeholder="otpauth://totp/... 或 Base32 密钥" spellcheck="false" autocomplete="off"></label>
+    <label class="vault-field"><span>备注（可选）</span><textarea class="sel vault-textarea" id="vf-notes" data-vault-field="notes" rows="2" spellcheck="false">${esc(d.notes)}</textarea></label>
+    <div class="vault-form-actions">
+      <button class="btn" data-action="vault-back">取消</button>
+      <button class="btn primary" data-action="vault-save">保存</button>
+    </div>
+    <div class="vault-form-hint">同站点、同用户名的条目会更新而不是重复保存。密码与 TOTP 密钥在磁盘上逐条加密。</div>
+  </div>`;
+}
+
+function vaultGeneratorHtml() {
+  const g = S.vault.gen;
+  const fromForm = S.vault.genReturn === 'form';
+  return `<div class="vault-subhead"><button class="vault-back" data-action="vault-back">${ICONS.back}返回</button><h3>生成强密码</h3></div>
+  <div class="vault-card vault-gen">
+    <div class="vault-gen-value-row">
+      <input class="sel vault-gen-value" id="vault-gen-value" type="text" readonly value="${esc(g.value)}" spellcheck="false">
+      <button class="icon-btn" data-action="vault-gen-copy" title="复制密码">${ICONS.copy}</button>
+    </div>
+    <div class="vault-gen-row">
+      <span class="vault-gen-label">长度</span>
+      <input type="range" id="vault-gen-length" min="8" max="64" step="1" value="${g.length}">
+      <span class="vault-gen-len" id="vault-gen-len">${g.length}</span>
+    </div>
+    <div class="vault-gen-opts">
+      ${[['upper', 'A-Z 大写'], ['lower', 'a-z 小写'], ['digits', '0-9 数字'], ['symbols', '!#$ 符号']].map(([k, label]) => `<label class="vault-check"><input type="checkbox" data-gen-opt="${k}" ${g[k] ? 'checked' : ''}><span>${label}</span></label>`).join('')}
+    </div>
+    <div class="vault-form-actions">
+      <button class="btn" data-action="vault-gen-regen">${ICONS.reload}重新生成</button>
+      ${fromForm ? `<button class="btn primary" data-action="vault-gen-use">使用此密码</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function vaultSecurityHtml() {
+  const st = S.vault.status || {};
+  const v = S.vault;
+  const osSupported = !!st.platform_os;
+  const osName = osUnlockName(st.platform_os, true);
+  return `<div class="vault-subhead"><button class="vault-back" data-action="vault-back">${ICONS.back}返回</button><h3>安全设置</h3></div>
+  <div class="vault-card">
+    <div class="vault-card-title">修改主密码</div>
+    <div class="vault-card-sub">只重新包裹保险库密钥，不改动已保存的条目；恢复码继续有效。</div>
+    <input class="sel vault-input" id="vs-old" type="password" placeholder="当前主密码" autocomplete="current-password">
+    <input class="sel vault-input" id="vs-new" type="password" placeholder="新主密码（至少 8 个字符）" autocomplete="new-password">
+    <input class="sel vault-input" id="vs-new2" type="password" placeholder="再输入一次新主密码" data-enter="vault-change-password" autocomplete="new-password">
+    <button class="btn primary" data-action="vault-change-password">修改主密码</button>
+    <div class="vault-msg" id="vs-msg"></div>
+  </div>
+  <div class="vault-card">
+    <div class="vault-card-title">恢复码</div>
+    <div class="vault-card-sub">${st.has_recovery ? '重新生成后旧恢复码立即失效；新恢复码只展示一次。' : '尚未生成恢复码。'}</div>
+    ${v.confirmRegen
+      ? `<div class="vault-confirm-row"><span>旧恢复码将立即失效，确定重新生成？</span><button class="btn" data-action="vault-regen-cancel">取消</button><button class="btn danger" data-action="vault-regen-recovery">确定重新生成</button></div>`
+      : `<button class="btn" data-action="vault-regen-recovery">重新生成恢复码</button>`}
+  </div>
+  <div class="vault-card">
+    <div class="vault-card-title">系统免密解锁</div>
+    <div class="vault-card-sub">${osSupported
+      ? st.os_unlock
+        ? `已开启：${esc(osName)}。解锁时只需通过系统验证，验证失败仍可输入主密码。`
+        : `未开启。开启后可用 ${esc(osName)} 解锁，无需每次输入主密码。`
+      : '当前平台不支持系统钥匙串免密解锁，仅能使用主密码或恢复码解锁。'}</div>
+    ${osSupported
+      ? st.os_unlock
+        ? `<button class="btn" data-action="vault-os-disable">关闭系统免密解锁</button>`
+        : `<button class="btn" data-action="vault-os-enable">开启系统免密解锁</button>`
+      : ''}
+  </div>`;
+}
+
+function vaultTransferHtml() {
+  const v = S.vault;
+  const imp = v.importFile;
+  const r = v.importResult;
+  return `<div class="vault-subhead"><button class="vault-back" data-action="vault-back">${ICONS.back}返回</button><h3>导入与导出</h3></div>
+  <div class="vault-card">
+    <div class="vault-card-title">导入密码</div>
+    <div class="vault-card-sub">支持 Chrome、Bitwarden、1Password 导出的 CSV，Bitwarden 未加密 JSON，以及松针加密备份。同站点、同用户名的条目会被更新。</div>
+    ${imp
+      ? `<div class="vault-file-row"><span class="vault-file-name">${esc(imp.name)}${imp.encrypted ? ' · 加密备份' : ''}</span><button class="btn" data-action="vault-import-clear">清除</button></div>
+         ${imp.encrypted ? `<input class="sel vault-input" id="vault-import-pass" type="password" placeholder="输入备份口令" data-enter="vault-import-start" autocomplete="off" spellcheck="false">` : ''}
+         <button class="btn primary" data-action="vault-import-start">开始导入</button>`
+      : `<label class="btn vault-file-btn" for="vault-import-file">${ICONS.doc}选择导出文件</label>
+         <input type="file" id="vault-import-file" accept=".csv,.json,text/csv,application/json" hidden>`}
+    <div class="vault-msg" id="vault-import-msg"></div>
+    ${r
+      ? `<div class="vault-import-result">来源：${esc(r.source || '未知')}；新增 ${r.imported || 0} 条，更新 ${r.updated || 0} 条${r.skipped ? `，跳过 ${r.skipped} 条` : ''}。${r.warnings && r.warnings.length ? `<div class="vault-warn-list">${r.warnings.slice(0, 3).map((x) => `<div>${esc(x)}</div>`).join('')}</div>` : ''}</div>`
+      : ''}
+  </div>
+  <div class="vault-card">
+    <div class="vault-card-title">导出加密备份</div>
+    <div class="vault-card-sub">导出为口令加密的 JSON 文件（Argon2id + XChaCha20-Poly1305），保存到系统下载目录；忘记口令将无法恢复。</div>
+    ${v.exportPath ? `<div class="vault-export-done"><span>已导出：<code>${esc(v.exportPath)}</code></span><button class="btn" data-action="vault-copy-export-path">复制路径</button></div>` : ''}
+    <input class="sel vault-input" id="vault-export-pass" type="password" placeholder="设置备份口令（至少 8 个字符）" autocomplete="new-password" spellcheck="false">
+    <input class="sel vault-input" id="vault-export-pass2" type="password" placeholder="再输入一次备份口令" data-enter="vault-export" autocomplete="new-password" spellcheck="false">
+    <button class="btn primary" data-action="vault-export">导出加密备份</button>
+    <div class="vault-msg" id="vault-export-msg"></div>
+  </div>`;
+}
+
+/* --- 解锁 / 首次设置 / 锁定 --- */
+function setVaultRetry(secs) {
+  const s = Number(secs) || 0;
+  S.vault.retryUntil = s > 0 ? Date.now() + s * 1000 : 0;
+  syncVaultRetryUi();
+  ensureVaultTimer();
+}
+
+function syncVaultRetryUi() {
+  const left = S.vault.retryUntil ? Math.max(0, Math.ceil((S.vault.retryUntil - Date.now()) / 1000)) : 0;
+  const el = $('#vault-retry');
+  if (el) el.textContent = left > 0 ? `尝试次数过多，请 ${left} 秒后再试` : '';
+  for (const btn of $$('#vault-body [data-action="vault-unlock"], #vault-body [data-action="vault-unlock-recovery"]')) {
+    btn.disabled = left > 0 || S.vault.busy;
+  }
+}
+
+async function vaultSetup() {
+  if (S.vault.busy) return;
+  const p1 = ($('#vault-setup-pass') || {}).value || '';
+  const p2 = ($('#vault-setup-pass2') || {}).value || '';
+  if (p1.length < 8) return setVaultMsg('#vault-setup-msg', '主密码至少 8 个字符');
+  if (p1 !== p2) return setVaultMsg('#vault-setup-msg', '两次输入的主密码不一致');
+  setVaultMsg('#vault-setup-msg', '');
+  setVaultBusy(true);
+  try {
+    const res = await invoke('vault_setup', { password: p1 });
+    S.vault.status = (res && res.status) || S.vault.status;
+    S.vault.recoveryCode = (res && res.recoveryCode) || '';
+    S.vault.recoveryTitle = '请保存你的恢复码';
+    S.vault.view = 'list';
+    renderVault();
+    toast('success', '密码保险库已创建', '请立即抄写或离线保存一次性恢复码');
+  } catch (e) {
+    setVaultMsg('#vault-setup-msg', String(e && e.message ? e.message : e));
+  } finally {
+    setVaultBusy(false);
+  }
+}
+
+async function vaultUnlock(mode) {
+  if (S.vault.busy) return;
+  if (S.vault.retryUntil > Date.now()) {
+    syncVaultRetryUi();
+    return;
+  }
+  const input = mode === 'recovery' ? $('#vault-unlock-code') : $('#vault-unlock-pass');
+  const value = input ? input.value : '';
+  if (mode === 'recovery' && !value.trim()) return setVaultMsg('#vault-auth-msg', '请输入恢复码');
+  if (mode === 'password' && !value) return setVaultMsg('#vault-auth-msg', '请输入主密码');
+  setVaultMsg('#vault-auth-msg', '');
+  S.vault.busy = true;
+  syncVaultRetryUi();
+  try {
+    const st = mode === 'recovery' ? await invoke('vault_unlock_recovery', { code: value }) : await invoke('vault_unlock', { password: value });
+    await finishVaultUnlock(st);
+  } catch (e) {
+    setVaultMsg('#vault-auth-msg', String(e && e.message ? e.message : e));
+    let st = null;
+    try {
+      st = await invoke('vault_status');
+    } catch (err) {}
+    if (st) {
+      S.vault.status = st;
+      setVaultRetry(st.retry_after_secs || 0);
+    }
+  } finally {
+    S.vault.busy = false;
+    syncVaultRetryUi();
+  }
+}
+
+async function vaultUnlockOs() {
+  if (S.vault.busy) return;
+  setVaultMsg('#vault-auth-msg', '');
+  setVaultBusy(true);
+  try {
+    const st = await invoke('vault_unlock_os');
+    await finishVaultUnlock(st);
+  } catch (e) {
+    setVaultMsg('#vault-auth-msg', String(e && e.message ? e.message : e));
+  } finally {
+    setVaultBusy(false);
+    syncVaultRetryUi();
+  }
+}
+
+async function finishVaultUnlock(st) {
+  S.vault.status = st || S.vault.status;
+  S.vault.retryUntil = 0;
+  S.vault.authMode = 'password';
+  await loadVaultEntries();
+  if (S.vault.pendingSave) {
+    const token = S.vault.pendingSave;
+    S.vault.pendingSave = null;
+    S.vault.pendingFill = false;
+    S.vault.unlockHost = '';
+    if (S.overlay) await closeOverlay();
+    try {
+      await invoke('vault_save_prompt_answer', { token, action: 'save' });
+    } catch (e) {
+      toast('error', '保存失败', String(e && e.message ? e.message : e));
+    }
+    return;
+  }
+  if (S.vault.pendingFill) {
+    S.vault.pendingFill = false;
+    S.vault.unlockHost = '';
+    await closeOverlay();
+    await vaultFillActive();
+    return;
+  }
+  if (S.overlay === 'vault') {
+    S.vault.view = 'list';
+    renderVault();
+  } else if (S.overlay === 'settings') {
+    const card = $('#s-vault-card');
+    if (card) card.innerHTML = vaultCardHtml();
+  } else if (S.vault.status && S.vault.status.unlocked) {
+    await openOverlay('vault');
+  }
+}
+
+async function vaultLock() {
+  try {
+    const st = await invoke('vault_lock');
+    S.vault.retryUntil = 0;
+    S.vault.pendingFill = false;
+    S.vault.pendingSave = null;
+    applyVaultStatus(st || { available: true, initialized: true, unlocked: false });
+    toast('info', '密码保险库已锁定', '解锁后才能自动填充和保存密码');
+  } catch (e) {
+    toast('error', '锁定失败', String(e && e.message ? e.message : e));
+  }
+}
+
+async function vaultFillActive() {
+  const res = await closeOverlayThen(() => invoke('vault_fill_active'));
+  if (!res) return;
+  if ((res.count || 0) > 0) toast('success', '已填充当前页面', `已填入 ${res.count} 个字段`);
+  else toast('info', '未找到可填充的表单', '当前页面没有识别到登录输入框，或没有匹配该站点的条目。');
+}
+
+/* --- 条目 CRUD --- */
+function syncDraftFromForm() {
+  const d = S.vault.draft;
+  if (!d) return;
+  for (const el of $$('#vault-body [data-vault-field]')) d[el.dataset.vaultField] = el.value;
+}
+
+function vaultNewEntry() {
+  S.vault.draft = { id: '', domain: '', url: '', title: '', username: '', password: '', totp: '', notes: '' };
+  S.vault.showPass = false;
+  S.vault.view = 'form';
+  renderVault();
+}
+
+function vaultEditEntry(id) {
+  const e = S.vault.entries.find((x) => x.id === id);
+  if (!e) return;
+  S.vault.draft = {
+    id: e.id,
+    domain: e.domain || '',
+    url: e.url || '',
+    title: e.title || '',
+    username: e.username || '',
+    password: e.password || '',
+    totp: e.totp || '',
+    notes: e.notes || '',
+  };
+  S.vault.showPass = false;
+  S.vault.view = 'form';
+  renderVault();
+}
+
+async function vaultSaveForm() {
+  const d = S.vault.draft;
+  if (!d || S.vault.busy) return;
+  syncDraftFromForm();
+  if (!(d.domain || '').trim()) {
+    toast('warn', '请填写站点域名', '例如 github.com');
+    const el = $('#vf-domain');
+    if (el) el.focus();
+    return;
+  }
+  if (!d.password && !(d.totp || '').trim()) {
+    toast('warn', '请填写密码', '密码与 TOTP 密钥至少填一项');
+    const el = $('#vf-pass');
+    if (el) el.focus();
+    return;
+  }
+  setVaultBusy(true);
+  try {
+    const payload = {
+      id: d.id || null,
+      domain: d.domain.trim(),
+      url: (d.url || '').trim(),
+      title: (d.title || '').trim(),
+      username: (d.username || '').trim(),
+      password: d.password || '',
+      totp: (d.totp || '').trim(),
+      notes: d.notes || '',
+    };
+    const editing = !!d.id;
+    await invoke('vault_save_entry', { entry: payload });
+    S.vault.draft = null;
+    S.vault.view = 'list';
+    await loadVaultEntries();
+    let st = null;
+    try {
+      st = await invoke('vault_status');
+    } catch (e) {}
+    if (st) S.vault.status = st;
+    if (S.overlay === 'vault') renderVault();
+    toast('success', editing ? '已更新条目' : '已保存条目', `${payload.domain}${payload.username ? ' · ' + payload.username : ''}`);
+  } catch (e) {
+    toast('error', '保存失败', String(e && e.message ? e.message : e));
+  } finally {
+    setVaultBusy(false);
+  }
+}
+
+async function vaultDeleteEntry(id) {
+  try {
+    await invoke('vault_delete_entry', { id });
+    S.vault.confirmDelete = null;
+    await loadVaultEntries();
+    let st = null;
+    try {
+      st = await invoke('vault_status');
+    } catch (e) {}
+    if (st) S.vault.status = st;
+    if (S.overlay === 'vault') renderVault();
+    toast('success', '已删除条目', '');
+  } catch (e) {
+    toast('error', '删除失败', String(e && e.message ? e.message : e));
+  }
+}
+
+function vaultBack() {
+  const v = S.vault;
+  if (v.view === 'generator') {
+    v.view = v.genReturn === 'form' && v.draft ? 'form' : 'list';
+    renderVault();
+    return;
+  }
+  if (v.view === 'form') v.draft = null;
+  if (v.view === 'security') v.confirmRegen = false;
+  v.view = 'list';
+  renderVault();
+}
+
+async function vaultGenerate() {
+  const g = S.vault.gen;
+  if (!g.upper && !g.lower && !g.digits && !g.symbols) {
+    toast('warn', '至少选择一种字符类型', '密码生成器需要至少一种字符集');
+    return;
+  }
+  try {
+    const val = await invoke('vault_generate_password', {
+      length: g.length,
+      upper: g.upper,
+      lower: g.lower,
+      digits: g.digits,
+      symbols: g.symbols,
+    });
+    if (typeof val !== 'string') return;
+    g.value = val;
+    const el = $('#vault-gen-value');
+    if (el) el.value = val;
+  } catch (e) {
+    toast('error', '生成密码失败', String(e && e.message ? e.message : e));
+  }
+}
+
+let vaultGenTimer = 0;
+function scheduleVaultGenerate() {
+  clearTimeout(vaultGenTimer);
+  vaultGenTimer = setTimeout(vaultGenerate, 120);
+}
+
+/* --- 安全设置 / 导入导出 / 自动锁定 --- */
+async function vaultChangePassword() {
+  if (S.vault.busy) return;
+  const oldV = ($('#vs-old') || {}).value || '';
+  const newV = ($('#vs-new') || {}).value || '';
+  const new2 = ($('#vs-new2') || {}).value || '';
+  if (!oldV) return setVaultMsg('#vs-msg', '请输入当前主密码');
+  if (newV.length < 8) return setVaultMsg('#vs-msg', '新主密码至少 8 个字符');
+  if (newV !== new2) return setVaultMsg('#vs-msg', '两次输入的新主密码不一致');
+  S.vault.busy = true;
+  try {
+    const st = await invoke('vault_change_password', { old: oldV, new: newV });
+    if (st) S.vault.status = st;
+    renderVault();
+    toast('success', '主密码已修改', '下次解锁请使用新主密码；恢复码继续有效');
+  } catch (e) {
+    setVaultMsg('#vs-msg', String(e && e.message ? e.message : e));
+  } finally {
+    S.vault.busy = false;
+  }
+}
+
+async function vaultRegenerateRecovery() {
+  if (S.vault.busy) return;
+  S.vault.busy = true;
+  try {
+    const res = await invoke('vault_regenerate_recovery');
+    S.vault.confirmRegen = false;
+    S.vault.recoveryCode = (res && res.recoveryCode) || '';
+    S.vault.recoveryTitle = '新的恢复码';
+    renderVault();
+  } catch (e) {
+    toast('error', '生成恢复码失败', String(e && e.message ? e.message : e));
+  } finally {
+    S.vault.busy = false;
+  }
+}
+
+async function vaultOsToggle(enable) {
+  try {
+    const st = enable ? await invoke('vault_os_enable') : await invoke('vault_os_disable');
+    if (st) S.vault.status = st;
+    if (S.overlay === 'vault') renderVault();
+    if (S.overlay === 'settings') {
+      const card = $('#s-vault-card');
+      if (card) card.innerHTML = vaultCardHtml();
+    }
+    toast('success', enable ? '已开启系统免密解锁' : '已关闭系统免密解锁', enable ? `解锁时可使用 ${osUnlockName(st && st.platform_os, true) || '系统钥匙串'}` : '解锁时需输入主密码或恢复码');
+  } catch (e) {
+    toast('error', enable ? '开启失败' : '关闭失败', String(e && e.message ? e.message : e));
+  }
+}
+
+async function vaultSetAutoLock(minutes) {
+  try {
+    const st = await invoke('vault_set_auto_lock', { minutes: Number(minutes) || 0 });
+    applyVaultStatus(st);
+  } catch (e) {
+    toast('error', '设置失败', String(e && e.message ? e.message : e));
+    if (S.overlay === 'settings') {
+      const card = $('#s-vault-card');
+      if (card) card.innerHTML = vaultCardHtml();
+    }
+  }
+}
+
+async function readVaultImportFile(file) {
+  let content = '';
+  try {
+    content = await file.text();
+  } catch (e) {
+    toast('error', '读取文件失败', String(e && e.message ? e.message : e));
+    return;
+  }
+  if (!content.trim()) {
+    toast('info', '文件为空', '没有可导入的内容');
+    return;
+  }
+  let encrypted = false;
+  try {
+    const o = JSON.parse(content);
+    encrypted = !!o && o.format === 'pinea-vault-export';
+  } catch (e) {}
+  S.vault.importFile = { name: file.name, content, encrypted };
+  S.vault.importResult = null;
+  if (S.overlay === 'vault' && S.vault.view === 'transfer') renderVault();
+}
+
+async function vaultImportStart() {
+  const imp = S.vault.importFile;
+  if (!imp || S.vault.busy) return;
+  const pass = ($('#vault-import-pass') || {}).value || '';
+  if (imp.encrypted && !pass) return setVaultMsg('#vault-import-msg', '请输入备份口令');
+  setVaultMsg('#vault-import-msg', '');
+  S.vault.busy = true;
+  try {
+    const args = { content: imp.content };
+    if (imp.encrypted) args.passphrase = pass;
+    const report = await invoke('vault_import', args);
+    S.vault.importResult = report || null;
+    S.vault.importFile = null;
+    let st = null;
+    try {
+      st = await invoke('vault_status');
+    } catch (e) {}
+    if (st) S.vault.status = st;
+    await loadVaultEntries();
+    if (S.overlay === 'vault') renderVault();
+    const n = (report && (report.imported || 0) + (report.updated || 0)) || 0;
+    if (n > 0) toast('success', '导入完成', `新增 ${report.imported || 0} 条，更新 ${report.updated || 0} 条`);
+    else toast('info', '没有导入新条目', '文件里没有可导入的密码，或条目都已存在');
+  } catch (e) {
+    setVaultMsg('#vault-import-msg', String(e && e.message ? e.message : e));
+  } finally {
+    S.vault.busy = false;
+  }
+}
+
+async function vaultExport() {
+  if (S.vault.busy) return;
+  const p1 = ($('#vault-export-pass') || {}).value || '';
+  const p2 = ($('#vault-export-pass2') || {}).value || '';
+  if (p1.length < 8) return setVaultMsg('#vault-export-msg', '备份口令至少 8 个字符');
+  if (p1 !== p2) return setVaultMsg('#vault-export-msg', '两次输入的备份口令不一致');
+  setVaultMsg('#vault-export-msg', '');
+  S.vault.busy = true;
+  try {
+    const res = await invoke('vault_export', { passphrase: p1 });
+    S.vault.exportPath = (res && res.path) || '';
+    if (S.overlay === 'vault') renderVault();
+    toast('success', '已导出加密备份', S.vault.exportPath || '');
+  } catch (e) {
+    setVaultMsg('#vault-export-msg', String(e && e.message ? e.message : e));
+  } finally {
+    S.vault.busy = false;
+  }
+}
+
+/* --- TOTP 实时码 --- */
+async function fetchVaultTotp(id) {
+  if (!S.vault.totpFetching || S.vault.totpFetching.has(id)) return;
+  const failAt = S.vault.totpFail[id] || 0;
+  if (Date.now() - failAt < 15000) return;
+  S.vault.totpFetching.add(id);
+  try {
+    if (!S.vault.status || !S.vault.status.unlocked) return;
+    const r = await invoke('vault_totp_code', { id });
+    if (r && r.code) {
+      S.vault.totp[id] = { code: r.code, remaining: r.remaining, period: r.period, at: Date.now() };
+      delete S.vault.totpFail[id];
+    }
+  } catch (e) {
+    S.vault.totpFail[id] = Date.now();
+  } finally {
+    S.vault.totpFetching.delete(id);
+  }
+}
+
+function refreshVaultTotp() {
+  if (!S.vault.status || !S.vault.status.unlocked) return;
+  const need = S.vault.entries.filter((e) => e.has_totp && !S.vault.totp[e.id]);
+  if (!need.length) {
+    updateVaultTotpDom();
+    return;
+  }
+  for (const e of need) fetchVaultTotp(e.id).then(updateVaultTotpDom);
+}
+
+function updateVaultTotpDom() {
+  let refetch = false;
+  for (const el of $$('[data-totp-id]')) {
+    const id = el.dataset.totpId;
+    const t = S.vault.totp[id];
+    const b = el.querySelector('b');
+    const s = el.querySelector('span');
+    if (!t) {
+      if (b) b.textContent = '······';
+      if (s) s.textContent = '';
+      continue;
+    }
+    const left = Math.max(0, (t.remaining || 0) - Math.floor((Date.now() - t.at) / 1000));
+    if (b) b.textContent = t.code;
+    if (s) s.textContent = `${left}s`;
+    el.classList.toggle('soon', left <= 5);
+    if (left <= 0 && !S.vault.totpFetching.has(id)) {
+      S.vault.totp[id] = null;
+      refetch = true;
+      fetchVaultTotp(id).then(updateVaultTotpDom);
+    }
+  }
+  if (refetch) {
+    for (const id of Object.keys(S.vault.totp)) if (!S.vault.totp[id]) delete S.vault.totp[id];
+  }
+}
+
+function ensureVaultTimer() {
+  if (S.vault.timer) return;
+  S.vault.timer = setInterval(vaultTick, 500);
+}
+
+function stopVaultTimer() {
+  if (S.vault.timer) {
+    clearInterval(S.vault.timer);
+    S.vault.timer = null;
+  }
+}
+
+function vaultTick() {
+  if (S.overlay !== 'vault') {
+    stopVaultTimer();
+    return;
+  }
+  if (S.vault.retryUntil) {
+    if (S.vault.retryUntil > Date.now()) syncVaultRetryUi();
+    else {
+      S.vault.retryUntil = 0;
+      syncVaultRetryUi();
+    }
+  }
+  if (S.vault.status && S.vault.status.unlocked && S.vault.view === 'list') updateVaultTotpDom();
+}
+
+async function onVaultUnlockRequest(p) {
+  if (inIncognito()) return;
+  const saveToken = p && p.saveToken ? String(p.saveToken) : '';
+  S.vault.pendingSave = saveToken || null;
+  S.vault.pendingFill = !saveToken;
+  S.vault.unlockHost = (p && p.host) || '';
+  S.vault.authMode = 'password';
+  S.vault.view = 'list';
+  S.vault.recoveryCode = '';
+  S.vault.draft = null;
+  const st = await refreshVaultStatus();
+  if (!st || !st.available) return;
+  if (st.unlocked) {
+    S.vault.pendingFill = false;
+    if (saveToken) {
+      S.vault.pendingSave = null;
+      S.vault.unlockHost = '';
+      if (S.overlay === 'vault') await closeOverlay();
+      try {
+        await invoke('vault_save_prompt_answer', { token: saveToken, action: 'save' });
+      } catch (e) {
+        toast('error', '保存失败', String(e && e.message ? e.message : e));
+      }
+      return;
+    }
+    if (S.overlay === 'vault') renderVault();
+    else await vaultFillActive();
+    return;
+  }
+  if (S.overlay !== 'vault') await openOverlay('vault');
+  else renderVault();
+}
+
+/* ------------------------------------------------------------------ */
 /* Find in page                                                        */
 /* ------------------------------------------------------------------ */
 function openFind() {
@@ -3311,6 +4420,164 @@ async function handleAction(action, el, e) {
     case 'perm-deny':
       answerPermission(false);
       break;
+    /* ---- 密码保险库 ---- */
+    case 'open-vault':
+      await openVaultOverlay();
+      break;
+    case 'vault-setup':
+      await vaultSetup();
+      break;
+    case 'vault-recovery-ack': {
+      S.vault.recoveryCode = '';
+      S.vault.recoveryTitle = '';
+      if (S.vault.status && S.vault.status.unlocked) await loadVaultEntries();
+      if (S.overlay === 'vault') renderVault();
+      break;
+    }
+    case 'vault-copy-recovery':
+      await vaultCopy(S.vault.recoveryCode, '恢复码');
+      break;
+    case 'vault-auth-tab':
+      S.vault.authMode = el.dataset.mode === 'recovery' ? 'recovery' : 'password';
+      setVaultMsg('#vault-auth-msg', '');
+      renderVault();
+      break;
+    case 'vault-unlock':
+      await vaultUnlock('password');
+      break;
+    case 'vault-unlock-recovery':
+      await vaultUnlock('recovery');
+      break;
+    case 'vault-unlock-os':
+      await vaultUnlockOs();
+      break;
+    case 'vault-lock':
+      await vaultLock();
+      break;
+    case 'vault-new':
+      vaultNewEntry();
+      break;
+    case 'vault-edit':
+      vaultEditEntry(id);
+      break;
+    case 'vault-delete':
+      S.vault.confirmDelete = id;
+      renderVault();
+      break;
+    case 'vault-delete-confirm':
+      await vaultDeleteEntry(id);
+      break;
+    case 'vault-delete-cancel':
+      S.vault.confirmDelete = null;
+      renderVault();
+      break;
+    case 'vault-back':
+      vaultBack();
+      break;
+    case 'vault-save':
+      await vaultSaveForm();
+      break;
+    case 'vault-toggle-pass': {
+      S.vault.showPass = !S.vault.showPass;
+      const passEl = $('#vf-pass');
+      if (passEl) {
+        passEl.type = S.vault.showPass ? 'text' : 'password';
+        el.innerHTML = S.vault.showPass ? ICONS.eyeOff : ICONS.eye;
+      }
+      break;
+    }
+    case 'vault-generate':
+      syncDraftFromForm();
+      S.vault.genReturn = 'form';
+      S.vault.view = 'generator';
+      renderVault();
+      vaultGenerate();
+      break;
+    case 'vault-view-generator':
+      S.vault.genReturn = 'list';
+      S.vault.view = 'generator';
+      renderVault();
+      vaultGenerate();
+      break;
+    case 'vault-gen-regen':
+      vaultGenerate();
+      break;
+    case 'vault-gen-copy':
+      await vaultCopy(S.vault.gen.value, '密码');
+      break;
+    case 'vault-gen-use':
+      if (S.vault.draft) {
+        S.vault.draft.password = S.vault.gen.value;
+        S.vault.showPass = true;
+        S.vault.view = 'form';
+        renderVault();
+      }
+      break;
+    case 'vault-copy-user': {
+      const e = S.vault.entries.find((x) => x.id === id);
+      if (e) await vaultCopy(e.username || '', '用户名');
+      break;
+    }
+    case 'vault-copy-pass': {
+      const e = S.vault.entries.find((x) => x.id === id);
+      if (e) await vaultCopy(e.password || '', '密码');
+      break;
+    }
+    case 'vault-copy-totp': {
+      const t = S.vault.totp[id];
+      if (t && t.code) await vaultCopy(t.code, '验证码');
+      else toast('info', '验证码尚未生成', '稍候片刻再试');
+      break;
+    }
+    case 'vault-fill':
+      await vaultFillActive();
+      break;
+    case 'vault-view-security':
+      S.vault.confirmRegen = false;
+      S.vault.view = 'security';
+      renderVault();
+      break;
+    case 'vault-change-password':
+      await vaultChangePassword();
+      break;
+    case 'vault-regen-recovery':
+      if (!S.vault.confirmRegen) {
+        S.vault.confirmRegen = true;
+        renderVault();
+      } else {
+        await vaultRegenerateRecovery();
+      }
+      break;
+    case 'vault-regen-cancel':
+      S.vault.confirmRegen = false;
+      renderVault();
+      break;
+    case 'vault-os-enable':
+      await vaultOsToggle(true);
+      break;
+    case 'vault-os-disable':
+      await vaultOsToggle(false);
+      break;
+    case 'vault-view-transfer':
+      S.vault.importResult = null;
+      S.vault.exportPath = '';
+      S.vault.view = 'transfer';
+      renderVault();
+      break;
+    case 'vault-import-clear':
+      S.vault.importFile = null;
+      S.vault.importResult = null;
+      renderVault();
+      break;
+    case 'vault-import-start':
+      await vaultImportStart();
+      break;
+    case 'vault-export':
+      await vaultExport();
+      break;
+    case 'vault-copy-export-path':
+      await vaultCopy(S.vault.exportPath, '导出路径');
+      break;
     default:
       break;
   }
@@ -3320,7 +4587,10 @@ document.addEventListener('click', (e) => {
   const closer = e.target.closest('[data-close-overlay]');
   if (closer) {
     if (S.overlay === 'permission') answerPermission(false);
-    else closeOverlay();
+    else if (S.overlay === 'vault' && S.vault.recoveryCode) {
+      // 恢复码只展示一次，必须确认保存后才能离开。
+      toast('warn', '请先保存恢复码', '点击「我已妥善保存」后即可继续');
+    } else closeOverlay();
     return;
   }
   if (e.target.closest('input, select, textarea')) return;
@@ -3414,10 +4684,29 @@ document.addEventListener('mouseout', (e) => {
 /* Chrome 书签 HTML 文件（设置页的「选择文件」） */
 document.addEventListener('change', (e) => {
   const t = e.target;
-  if (!t || t.id !== 'bm-file-input') return;
-  const file = t.files && t.files[0];
-  t.value = '';
-  if (file) importBookmarkFile(file);
+  if (!t) return;
+  if (t.id === 'bm-file-input') {
+    const file = t.files && t.files[0];
+    t.value = '';
+    if (file) importBookmarkFile(file);
+    return;
+  }
+  // 密码保险库：自动锁定、导入文件、生成器字符集
+  if (t.id === 'set-vault-autolock') {
+    vaultSetAutoLock(t.value);
+    return;
+  }
+  if (t.id === 'vault-import-file') {
+    const file = t.files && t.files[0];
+    t.value = '';
+    if (file) readVaultImportFile(file);
+    return;
+  }
+  if (t.dataset && t.dataset.genOpt) {
+    if (!S.vault.gen) return;
+    S.vault.gen[t.dataset.genOpt] = !!t.checked;
+    scheduleVaultGenerate();
+  }
 });
 
 /* inline inputs */
@@ -3435,14 +4724,27 @@ document.addEventListener('focusout', (e) => {
 });
 
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'wl-input') S.wlDraft = e.target.value;
-  else if (e.target.id === 'hist-input') {
-    const v = e.target.value;
+  const t = e.target;
+  if (!t) return;
+  if (t.id === 'wl-input') S.wlDraft = t.value;
+  else if (t.id === 'hist-input') {
+    const v = t.value;
     clearTimeout(histSearchTimer);
     histSearchTimer = setTimeout(() => {
       S.history.query = v;
       loadHistory(true);
     }, 160);
+  } else if (t.id === 'vault-search') {
+    S.vault.query = t.value;
+    const list = $('#vault-list');
+    if (list) list.innerHTML = vaultListItemsHtml();
+  } else if (t.dataset && t.dataset.vaultField) {
+    if (S.vault.draft) S.vault.draft[t.dataset.vaultField] = t.value;
+  } else if (t.id === 'vault-gen-length') {
+    S.vault.gen.length = Math.max(8, Math.min(64, Number(t.value) || 20));
+    const len = $('#vault-gen-len');
+    if (len) len.textContent = String(S.vault.gen.length);
+    scheduleVaultGenerate();
   }
 });
 
@@ -3462,6 +4764,11 @@ document.addEventListener('change', (e) => {
 document.addEventListener('keydown', (e) => {
   const t = e.target;
   if (t && t.matches) {
+    if (t.dataset && t.dataset.enter && e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      handleAction(t.dataset.enter, t, e);
+      return;
+    }
     if (t.matches('[data-rename-group]')) {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -3501,7 +4808,13 @@ document.addEventListener('keydown', (e) => {
     if (S.overlay) {
       e.preventDefault();
       if (S.overlay === 'permission') answerPermission(false);
-      else closeOverlay();
+      else if (S.overlay === 'vault') {
+        if (S.vault.recoveryCode) {
+          toast('warn', '请先保存恢复码', '点击「我已妥善保存」后即可继续');
+        } else if (S.vault.status && S.vault.status.unlocked && S.vault.view !== 'list') {
+          vaultBack();
+        } else closeOverlay();
+      } else closeOverlay();
       return;
     }
     if (ctxRoot.innerHTML) {
@@ -3778,6 +5091,14 @@ async function boot() {
       S.permCurrent = null;
       if (S.overlay === 'permission') showNextPermission();
     }
+  });
+  await listen('vault-changed', (e) => applyVaultStatus(e.payload));
+  await listen('vault-locked', () => {
+    stopVaultTimer();
+    if (!S.vault.status || S.vault.status.unlocked) refreshVaultStatus();
+  });
+  await listen('vault-unlock-request', (e) => {
+    onVaultUnlockRequest(e.payload).catch(() => {});
   });
 
   try {
