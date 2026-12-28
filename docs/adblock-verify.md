@@ -20,10 +20,12 @@
 
 | 缓存文件 | 来源 |
 |---|---|
-| `easylist.txt` | `https://easylist.to/easylist/easylist.txt` |
-| `easyprivacy.txt` | `https://easylist.to/easylist/easyprivacy.txt` |
+| `easylist.txt` | `https://easylist-downloads.adblockplus.org/easylist.txt`（首选）；`https://easylist.to/easylist/easylist.txt`（备用） |
+| `easyprivacy.txt` | `https://easylist-downloads.adblockplus.org/easyprivacy.txt`（首选）；`https://easylist.to/easylist/easyprivacy.txt`（备用） |
 | `adguard-chinese.txt` | `https://filters.adtidy.org/extension/ublock/filters/224.txt`（已含 EasyList China） |
 | `scriptlets.js` | uBlock Origin tag 1.46.0 `assets/resources/scriptlets.js`（37 个旧模板格式资源） |
+
+EasyList / EasyPrivacy 的两个官方源内容相同；`easylist.to` 在部分网络下会在响应体读取阶段中断（日志表现为 `io: unexpected end of file`），因此优先从 Adblock Plus 下载域获取，失败时按序回退到 `easylist.to`；日志 `adblock rule download <name> failed` 会列出所有候选源各自的失败原因。
 
 数据目录（启动时由 `refresh_rules_in_background` 后台下载，新规则**下次启动**生效）：
 
