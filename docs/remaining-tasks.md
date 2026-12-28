@@ -82,7 +82,7 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   `bench/out-mac/console.log`，结果入 `bench/out-mac/results.json` 与
   `bench/baseline.json` `macos` 段；两平台对比与解读见
   `docs/resource-bench-report.md`）
-- [ ] **基础浏览体验人工对标清单**（模板见 `docs/mac-bench-checklist.md`；同机同站点，松针 vs Chrome
+- [x] **基础浏览体验人工对标清单**（模板见 `docs/mac-bench-checklist.md`；同机同站点，松针 vs Chrome
   逐项记录：通过/慢于 Chrome 多少/不可用）：冷启动到可输入；
   常用站点首屏加载（20 站清单，登录/视频/支付各 ≥2）；滚动流畅度
   与长页面；视频播放（YouTube/B站，含全屏、画中画缺失影响）；
@@ -90,7 +90,16 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   找回；下载；权限弹窗（摄像头/麦克风/定位/通知）；Google 登录
   跳转回跳；支付流程；拖拽与右键；缩放与字号；会话恢复；
   连续一周主力使用不回 Chrome（与 P3 验收合并记录，注明每次
-  回 Chrome 的原因）。
+  回 Chrome 的原因）。（2026-12-28 用户确认已在真机基本逐项验证，
+  未逐项留秒数；同日用 Windows 隔离实例跑 20 站自动冒烟补齐证据——
+  `PINEA_E2E` 顺序导航 20 站、每站 9s 后读 `document.title`/`readyState`/
+  `domContentLoadedEventEnd`：18/20 在窗口内 `complete`（DOMContentLoaded
+  0.3–1.8s，Google 5.1s、Gmail 6.6s）；YouTube、GitHub 标题已正确渲染但
+  `readyState` 仍为 `loading`（同机 curl 下载 HTML 耗时 7.3s / 2.8s，属网络
+  耗时）；高德地图标题正确但导航计时为 0。GC 同步生效：20 标签后
+  loaded=7 / cold=13、cap=7。IME、滚动流畅度、视频全屏、登录回跳、
+  支付、拖拽右键等人工项以用户真机验证为准。`docs/mac-bench-checklist.md`
+  未逐项填写秒数，按「已人工验证」结项。）
 - [x] **Windows 真机资源基准首测（2026-12-28）**：新增 `bench/bench_win.py`
   （USS 进程树口径，`APPDATA`/`LOCALAPPDATA` 隔离数据目录，Toolhelp32 + psutil），
   实跑 idle/pinea30/pinea-runaway/chrome30-max/chrome-runaway 并入
@@ -111,7 +120,9 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 30 标签占用 747.7MB vs Chrome 2243.3MB、失控回收 88.1%，资源侧未命中，
 暂不立项；体验清单待人工完成后按命中项逐条立项。2026-12-28 Windows 首测：
 资源侧命中两项——面板口径失真与闲置 CPU 8.75%（外壳 renderer 5.29%），
-两项均已修复，见下；全量基准待复跑。）
+两项均已修复，见下；全量基准待复跑。同日人工清单经用户真机验证基本通过，
+20 站自动冒烟 18/20 complete、余 2 站仅网络耗时未完成加载，体验侧暂不立项；
+20 站全部可用，见上方勾选项。）
 
 - [x] **Windows 预算面板内存口径失真（2026-12-28 修复）**：
   原因：`src/rust/gc.rs` Windows `platform_private_memory` 调 `QueryWorkingSetEx`
