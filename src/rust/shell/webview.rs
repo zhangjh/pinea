@@ -440,6 +440,32 @@ mod popups {
         t: String,
     }
 
+    /// Route `pinea-bridge://popup-close` from the injected close shim: it
+    /// arrives as a denied `window.open` new-window request; the navigation
+    /// handler keeps the same route for WebKitGTK (Linux). Token-checked so
+    /// page script cannot close a popup it does not own.
+    fn route_popup_close(shell: &Shell, label: &str, token: &str, url_str: &str) {
+        let Ok(u) = url::Url::parse(url_str) else {
+            return;
+        };
+        if u.host_str() != Some("popup-close") {
+            return;
+        }
+        let raw = u
+            .query_pairs()
+            .find(|(k, _)| k == "d")
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default();
+        let msg: PopupCloseMsg = serde_json::from_str(&raw).unwrap_or_default();
+        if msg.t == token {
+            let s = shell.clone();
+            let lbl = label.to_string();
+            runtime::spawn_event(move || {
+                s.run_on_main(move |_ms| close_popup(&lbl));
+            });
+        }
+    }
+
     thread_local! {
         /// Event loop target, captured once at loop startup; only ever
         /// dereferenced on the main thread to build popup windows.
@@ -544,7 +570,13 @@ mod popups {
         // A popup may open further windows: sized ones become nested popups,
         // unsized ones join the tab strip like any page's window.open.
         let nw_shell = shell.clone();
+        let nw_label = label.clone();
+        let nw_token = token.clone();
         builder = builder.with_new_window_req_handler(move |url_str, features| {
+            if url_str.starts_with("pinea-bridge://") {
+                route_popup_close(&nw_shell, &nw_label, &nw_token, &url_str);
+                return NewWindowResponse::Deny;
+            }
             if features.size.is_some() {
                 return open(&nw_shell, &url_str, features, incognito);
             }
@@ -576,23 +608,7 @@ mod popups {
             if !url_str.starts_with("pinea-bridge://") {
                 return true;
             }
-            if let Ok(u) = url::Url::parse(&url_str) {
-                if u.host_str() == Some("popup-close") {
-                    let raw = u
-                        .query_pairs()
-                        .find(|(k, _)| k == "d")
-                        .map(|(_, v)| v.to_string())
-                        .unwrap_or_default();
-                    let msg: PopupCloseMsg = serde_json::from_str(&raw).unwrap_or_default();
-                    if msg.t == nav_token {
-                        let s = nav_shell.clone();
-                        let lbl = nav_label.clone();
-                        runtime::spawn_event(move || {
-                            s.run_on_main(move |_ms| close_popup(&lbl));
-                        });
-                    }
-                }
-            }
+            route_popup_close(&nav_shell, &nav_label, &nav_token, &url_str);
             false
         });
 
@@ -803,6 +819,47 @@ pub struct TabSpec {
     pub adblock_js: Option<String>,
 }
 
+/// Route one `pinea-bridge://` message from a tab webview to its Rust handler.
+///
+/// Injected scripts deliver these as a denied `window.open` new-window request
+/// (see `inject.rs`); the navigation handler keeps the same routing for
+/// WebKitGTK (Linux blocks programmatic `window.open`) and as a fallback.
+fn route_tab_bridge(
+    shell: &Shell,
+    id: &str,
+    label: &str,
+    script_opened: bool,
+    key_token: &str,
+    close_token: &str,
+    url_str: &str,
+) {
+    let Ok(u) = url::Url::parse(url_str) else {
+        return;
+    };
+    match u.host_str() {
+        Some("key") => {
+            let s = shell.clone();
+            let tok = key_token.to_string();
+            runtime::spawn_event(move || crate::browser::handle_key_bridge(&s, &tok, &u));
+        }
+        Some("close") => {
+            if script_opened {
+                let s = shell.clone();
+                let lbl = label.to_string();
+                let tok = close_token.to_string();
+                runtime::spawn_event(move || {
+                    crate::browser::handle_close_bridge(&s, &lbl, &tok, &u)
+                });
+            }
+        }
+        _ => {
+            let s = shell.clone();
+            let id = id.to_string();
+            runtime::spawn_event(move || crate::browser::handle_bridge(&s, &id, &u));
+        }
+    }
+}
+
 /// Tab webview: engine-clean remote page. No IPC handler (so no `window.ipc`),
 /// no `__PINEA__`; only Pinea's feature scripts are injected.
 pub fn build_tab_webview(
@@ -921,7 +978,8 @@ pub fn build_tab_webview(
         }
     });
 
-    // Navigation interception for Pinea's own bridge scheme.
+    // Navigation interception for Pinea's own bridge scheme (fallback for
+    // Linux, where programmatic window.open is blocked; see `route_tab_bridge`).
     let nav_shell = shell.clone();
     let nav_id = id.clone();
     let nav_label = label.clone();
@@ -931,30 +989,15 @@ pub fn build_tab_webview(
         if !url_str.starts_with("pinea-bridge://") {
             return true;
         }
-        if let Ok(u) = url::Url::parse(&url_str) {
-            match u.host_str() {
-                Some("key") => {
-                    let s = nav_shell.clone();
-                    let tok = nav_key_token.clone();
-                    runtime::spawn_event(move || crate::browser::handle_key_bridge(&s, &tok, &u));
-                }
-                Some("close") => {
-                    if script_opened {
-                        let s = nav_shell.clone();
-                        let lbl = nav_label.clone();
-                        let tok = nav_close_token.clone();
-                        runtime::spawn_event(move || {
-                            crate::browser::handle_close_bridge(&s, &lbl, &tok, &u)
-                        });
-                    }
-                }
-                _ => {
-                    let s = nav_shell.clone();
-                    let id = nav_id.clone();
-                    runtime::spawn_event(move || crate::browser::handle_bridge(&s, &id, &u));
-                }
-            }
-        }
+        route_tab_bridge(
+            &nav_shell,
+            &nav_id,
+            &nav_label,
+            script_opened,
+            &nav_key_token,
+            &nav_close_token,
+            &url_str,
+        );
         false
     });
 
@@ -968,7 +1011,27 @@ pub fn build_tab_webview(
 
     let nw_shell = shell.clone();
     let nw_src = id.clone();
+    let nw_label = label.clone();
+    let nw_key_token = key_token.clone();
+    let nw_close_token = close_token.clone();
     builder = builder.with_new_window_req_handler(move |url_str, features| {
+        // Bridge messages from injected scripts: `window.open('pinea-bridge://...')`
+        // is denied here and routed like a blocked navigation. This is the
+        // transport for every page -> shell signal on Windows/macOS because a
+        // cancelled top-level navigation still fires `beforeunload` and steals
+        // keyboard focus in WebView2 (typing into login forms lost characters).
+        if url_str.starts_with("pinea-bridge://") {
+            route_tab_bridge(
+                &nw_shell,
+                &nw_src,
+                &nw_label,
+                script_opened,
+                &nw_key_token,
+                &nw_close_token,
+                &url_str,
+            );
+            return NewWindowResponse::Deny;
+        }
         // Sized popups (`window.open(url, name, "width=...,height=...")`) are
         // OAuth / SSO flows (Google Identity Services, Apple, Microsoft,
         // payment dialogs) that depend on `window.opener` + `postMessage` and
