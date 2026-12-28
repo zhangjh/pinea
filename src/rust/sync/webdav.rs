@@ -125,13 +125,53 @@ impl DavClient {
         }
     }
 
-    /// Create a collection; 405/301 mean it already exists on most servers.
+    /// Create a collection. 405 means "already exists" on some servers, but
+    /// also "method not allowed here" (e.g. a NAS root that only exposes
+    /// mount points) on others — verify with PROPFIND before trusting it.
     pub fn mkcol(&self, path: &str) -> Result<(), String> {
         let (status, _) = self.request("MKCOL", path, None, &[])?;
         match status {
-            200..=299 | 301 | 405 => Ok(()),
-            401 | 403 => Err("WebDAV 认证失败，请检查账号与应用密码".into()),
+            200..=299 | 301 => Ok(()),
+            401 => Err("WebDAV 认证失败，请检查账号与应用密码".into()),
+            403 => Err(
+                "服务端拒绝创建同步目录（HTTP 403）：请确认 WebDAV 地址指向可写目录，\
+                 NAS 请填写挂载点路径（如 https://host/dav/挂载名/）而非根路径"
+                    .into(),
+            ),
+            404 | 409 => Err(
+                "创建同步目录失败：WebDAV 地址指向的目录不存在，\
+                 请检查地址是否完整（NAS 需填写到挂载点）"
+                    .into(),
+            ),
+            405 => {
+                if self.is_collection(path)? {
+                    Ok(())
+                } else {
+                    Err(
+                        "无法创建同步目录：WebDAV 地址指向的位置不可写或不允许建目录。\
+                         请填写已存在的可写目录（NAS 请填到挂载点，如 https://host/dav/挂载名/），\
+                         不要使用 WebDAV 根路径"
+                            .into(),
+                    )
+                }
+            }
             s => Err(format!("创建同步目录失败（HTTP {s}）")),
+        }
+    }
+
+    /// PROPFIND Depth: 0 — 判断集合是否存在（用于消解 405 的二义性）。
+    fn is_collection(&self, path: &str) -> Result<bool, String> {
+        let (status, _) = self.request(
+            "PROPFIND",
+            path,
+            Some(b"<?xml version=\"1.0\"?><propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>"),
+            &[("Depth", "0"), ("Content-Type", "application/xml")],
+        )?;
+        match status {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            401 | 403 => Err("WebDAV 认证失败，请检查账号与应用密码".into()),
+            s => Err(format!("检查同步目录失败（HTTP {s}）")),
         }
     }
 
@@ -172,6 +212,7 @@ impl DavClient {
         match status {
             200..=299 => Ok(()),
             401 | 403 => Err("WebDAV 认证失败，请检查账号与应用密码".into()),
+            404 => Err("上传同步文件失败（HTTP 404）：目标目录不存在，请检查 WebDAV 地址是否指向可写目录".into()),
             507 => Err("WebDAV 存储空间不足".into()),
             s => Err(format!("上传同步文件失败（HTTP {s}）")),
         }
@@ -677,6 +718,74 @@ mod tests {
         );
         let _ = s.write_all(resp.as_bytes());
         let _ = s.write_all(&resp_body);
+    }
+
+    fn status_server(
+        status_for: impl Fn(&str, &str) -> u16 + Send + Sync + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut header_end = None;
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            for line in head.lines() {
+                                if let Some(v) = line.strip_prefix("content-length:") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..he]).to_string();
+                let mut parts = head.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                let status = status_for(method, path);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/dav")
+    }
+
+    #[test]
+    fn mkcol_405_verifies_existing_collection() {
+        let missing = DavClient::new(DavConfig {
+            base_url: status_server(|m, _| if m == "PROPFIND" { 404 } else { 405 }),
+            username: "u".into(),
+            password: "p".into(),
+        });
+        let err = missing.mkcol("pinea-sync").unwrap_err();
+        assert!(err.contains("挂载点"), "{err}");
+
+        let exists = DavClient::new(DavConfig {
+            base_url: status_server(|m, _| if m == "PROPFIND" { 207 } else { 405 }),
+            username: "u".into(),
+            password: "p".into(),
+        });
+        exists.mkcol("pinea-sync").unwrap();
     }
 
     #[test]

@@ -12,8 +12,10 @@
 //!   `batch-{device}-{seq}.enc`（事件批次）、
 //!   `snapshot-{device}-{seq}.enc`（全量快照 + 字段戳，带 schema 版本）。
 //!   批次过多时写快照并清理已被快照覆盖的旧批次。
-//! - 节奏：启动自动解锁后拉取、变更防抖（后台循环每分钟检查差分）、
-//!   15 分钟轮询。同步密钥由系统钥匙串托管（macOS Keychain / Windows
+//! - 节奏：启动自动解锁后做一次完整同步（拉取 + 推送）；运行期本地
+//!   差分每 5 秒检查，有变更防抖 5 秒后只推送，不做定时远端轮询；远端
+//!   拉取仅在启动、配置/解锁首同步与用户手动「立即同步」时执行。失败
+//!   按 1 分钟起、最长 15 分钟退避。同步密钥由系统钥匙串托管（macOS Keychain / Windows
 //!   DPAPI，与保险库 DEK 同级），首次设置/加入时输一次主密码，此后
 //!   启动无感知自动同步；主密码仍是跨设备恢复根。用户主动暂停同步
 //!   会清除本机钥匙串包裹，下次需主密码重新开启。
@@ -28,6 +30,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use webdav::{DavClient, DavConfig};
 use zeroize::Zeroizing;
@@ -41,6 +44,14 @@ const AAD_KEY_RECOVERY: &[u8] = b"pinea-sync:key-recovery:v1";
 const AAD_CRED: &[u8] = b"pinea-sync:webdav-cred:v1";
 const SNAPSHOT_BATCH_THRESHOLD: usize = 20;
 const HISTORY_SYNC_DAYS: i64 = 90;
+
+/// 后台调度：每 5 秒只做本地差分；本地变更防抖 5 秒后推送。
+/// 远端拉取不做定时轮询，只在启动、配置/解锁首同步与用户手动同步时进行。
+/// 推送失败按 1 分钟起、最长 15 分钟退避。
+const BACKGROUND_TICK: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCAL_DEBOUNCE_MS: i64 = 5_000;
+const RETRY_BASE_MS: i64 = 60 * 1000;
+const RETRY_MAX_MS: i64 = 15 * 60 * 1000;
 
 /// 同步的设置键白名单（模块配置随设置走；设备本地项不同步）。
 const SYNC_SETTING_KEYS: &[&str] = &[
@@ -75,6 +86,44 @@ struct Session {
 }
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+/// 单飞锁：同一时刻只允许一个同步周期。后台循环、启动自动同步、
+/// 设置页「立即同步」和「开启同步」后的首同步共用，避免并发写批次。
+static SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 当前同步阶段（无同步时为空），供设置页轮询展示进度。
+static SYNC_PHASE: Mutex<String> = Mutex::new(String::new());
+
+fn set_sync_phase(phase: &str) {
+    if let Ok(mut p) = SYNC_PHASE.lock() {
+        p.clear();
+        p.push_str(phase);
+    }
+}
+
+fn current_sync_phase() -> String {
+    SYNC_PHASE.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+/// 释放顺序：先清阶段再释放运行标志，避免 UI 看到「未同步」却残留旧阶段。
+struct SyncRunGuard;
+impl SyncRunGuard {
+    fn acquire() -> Option<Self> {
+        if SYNC_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(SyncRunGuard)
+        } else {
+            None
+        }
+    }
+}
+impl Drop for SyncRunGuard {
+    fn drop(&mut self) {
+        set_sync_phase("");
+        SYNC_RUNNING.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct SyncStatus {
     pub configured: bool,
@@ -89,6 +138,10 @@ pub struct SyncStatus {
     pub last_sync_at: i64,
     pub last_error: String,
     pub pending_events: i64,
+    /// 是否正在同步（含后台循环/首同步），用于跨开关设置页展示状态与防重复触发。
+    pub syncing: bool,
+    /// 当前同步阶段（仅在 syncing 时非空）。
+    pub sync_phase: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -798,15 +851,64 @@ fn batch_seq(conn: &Connection) -> u64 {
     next
 }
 
-/// 一次完整同步。调用方保证 SESSION 已解锁。
+/// 扫描本地变更并写入 outbox；返回 (本次新入队事件数, outbox 待推送事件数)。
+/// 只操作本地数据库，不访问网络。
+fn scan_local_changes(shell: &Shell) -> Result<(usize, usize), String> {
+    let st = shell.state();
+    let mut core = st.0.lock().unwrap();
+    ensure_tables(&core.db)?;
+    let history_enabled = meta_get(&core.db, "history_enabled").as_deref() == Some("1");
+    let vault_entries = core.vault.export_raw_entries().unwrap_or_default();
+    let vault_wraps = core.vault.export_wraps();
+    let current = collect_entities(&core.db, vault_entries, vault_wraps, history_enabled)?;
+    let new_events = diff_and_enqueue(&core.db, &current)?;
+    let pending = core
+        .db
+        .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0);
+    Ok((new_events, pending.max(0) as usize))
+}
+
+/// 后台调度判定：到退避时间前不跑；有待推送变更且防抖结束后才推送。
+/// 无本地变更时不触发任何同步（远端拉取仅由启动/手动触发）。
+fn should_run_cycle(now: i64, pending: usize, last_change_at: i64, retry_at: i64) -> bool {
+    if now < retry_at || pending == 0 {
+        return false;
+    }
+    last_change_at == 0 || now - last_change_at >= LOCAL_DEBOUNCE_MS
+}
+
+/// 同步模式：Full 拉取远端并推送本地变更（启动、手动同步、配置首同步）；
+/// PushOnly 只推送本地变更，不拉取（后台被动同步，避免定时拉取）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    Full,
+    PushOnly,
+}
+
+/// 一次完整同步（拉取 + 推送）。调用方保证 SESSION 已解锁。
+/// 已有同步在跑时不重复触发，直接返回当前状态（syncing=true）。
 pub fn sync_now(shell: &Shell) -> Result<SyncStatus, String> {
+    run_sync(shell, SyncMode::Full)
+}
+
+/// 只推送本地变更，不拉取远端；供后台被动同步使用。
+pub fn push_now(shell: &Shell) -> Result<SyncStatus, String> {
+    run_sync(shell, SyncMode::PushOnly)
+}
+
+fn run_sync(shell: &Shell, mode: SyncMode) -> Result<SyncStatus, String> {
     let (key, dav_cfg) = {
         let sess = SESSION.lock().unwrap();
         let sess = sess.as_ref().ok_or("同步未解锁，请先输入主密码")?;
         (Zeroizing::new(*sess.key), sess.dav.clone())
     };
+    let Some(_guard) = SyncRunGuard::acquire() else {
+        return Ok(status(shell));
+    };
+    set_sync_phase(if mode == SyncMode::Full { "连接远端" } else { "扫描本地变更" });
     let client = DavClient::new(dav_cfg);
-    let result = sync_cycle(shell, &client, key.as_ref());
+    let result = sync_cycle(shell, &client, key.as_ref(), mode);
     // 记录状态（成功/失败都写，供设置页展示）。
     {
         let st = shell.state();
@@ -819,23 +921,28 @@ pub fn sync_now(shell: &Shell) -> Result<SyncStatus, String> {
             Err(e) => meta_set(&core.db, "last_error", e),
         }
     }
+    drop(_guard);
     result?;
     crate::browser::emit_state(shell);
     crate::vault::emit_changed(shell);
     Ok(status(shell))
 }
 
-fn sync_cycle(shell: &Shell, client: &DavClient, key: &[u8]) -> Result<(), String> {
-    client.mkcol(SYNC_DIR)?;
-    let files = client.list(SYNC_DIR)?;
+fn sync_cycle(shell: &Shell, client: &DavClient, key: &[u8], mode: SyncMode) -> Result<(), String> {
     let device = {
         let st = shell.state();
         let core = st.0.lock().unwrap();
         ensure_tables(&core.db)?;
         device_id(&core.db)
     };
+    if mode == SyncMode::Full {
+    set_sync_phase("检查同步目录");
+    client.mkcol(SYNC_DIR)?;
+    set_sync_phase("读取远端清单");
+    let files = client.list(SYNC_DIR)?;
 
     // 1) 拉取：先最新快照（若比本地影子新），再未见批次。
+    set_sync_phase("拉取远端变更");
     let mut snapshots: Vec<&String> = files
         .iter()
         .filter(|f| f.starts_with("snapshot-") && f.ends_with(".enc"))
@@ -954,22 +1061,25 @@ fn sync_cycle(shell: &Shell, client: &DavClient, key: &[u8]) -> Result<(), Strin
         );
     }
 
+    set_sync_phase("合并变更");
     if !changed.is_empty() {
         apply_changed(shell, &shadow, &changed)?;
         let st = shell.state();
         let core = st.0.lock().unwrap();
         save_shadow(&core.db, &shadow);
     }
+    } else {
+        // 仅推送：不读取/拉取远端，只确保同步目录存在后上传本地批次。
+        set_sync_phase("检查同步目录");
+        client.mkcol(SYNC_DIR)?;
+    }
 
     // 2) 差分本地变更 -> outbox -> 推送批次。
-    let (history_enabled, pending) = {
+    set_sync_phase("扫描本地变更");
+    scan_local_changes(shell)?;
+    let pending = {
         let st = shell.state();
-        let mut core = st.0.lock().unwrap();
-        let history_enabled = meta_get(&core.db, "history_enabled").as_deref() == Some("1");
-        let vault_entries = core.vault.export_raw_entries().unwrap_or_default();
-        let vault_wraps = core.vault.export_wraps();
-        let current = collect_entities(&core.db, vault_entries, vault_wraps, history_enabled)?;
-        diff_and_enqueue(&core.db, &current)?;
+        let core = st.0.lock().unwrap();
         let mut stmt = core
             .db
             .prepare("SELECT seq,event FROM sync_outbox ORDER BY seq")
@@ -984,11 +1094,11 @@ fn sync_cycle(shell: &Shell, client: &DavClient, key: &[u8]) -> Result<(), Strin
                 pending.push((seq, ev));
             }
         }
-        (history_enabled, pending)
+        pending
     };
-    let _ = history_enabled;
 
     if !pending.is_empty() {
+        set_sync_phase("上传变更");
         let seq = {
             let st = shell.state();
             let core = st.0.lock().unwrap();
@@ -1015,6 +1125,9 @@ fn sync_cycle(shell: &Shell, client: &DavClient, key: &[u8]) -> Result<(), Strin
     }
 
     // 3) 批次过多 -> 写快照并清理旧批次/旧快照（保留最新一份）。
+    // 仅完整同步（启动/手动）执行，后台推送不动远端已有文件。
+    if mode == SyncMode::Full {
+    set_sync_phase("整理远端文件");
     let files = client.list(SYNC_DIR)?;
     let batch_files: Vec<&String> = files
         .iter()
@@ -1077,6 +1190,7 @@ fn sync_cycle(shell: &Shell, client: &DavClient, key: &[u8]) -> Result<(), Strin
             params![name, now_ms()],
         );
     }
+    }
     Ok(())
 }
 
@@ -1085,6 +1199,12 @@ fn sync_cycle(shell: &Shell, client: &DavClient, key: &[u8]) -> Result<(), Strin
 // ---------------------------------------------------------------------------
 
 pub fn status(shell: &Shell) -> SyncStatus {
+    let syncing = SYNC_RUNNING.load(Ordering::Acquire);
+    let phase = if syncing {
+        current_sync_phase()
+    } else {
+        String::new()
+    };
     let st = shell.state();
     let core = st.0.lock().unwrap();
     let _ = ensure_tables(&core.db);
@@ -1105,6 +1225,8 @@ pub fn status(shell: &Shell) -> SyncStatus {
             .db
             .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0),
+        syncing,
+        sync_phase: phase,
     }
 }
 
@@ -1415,32 +1537,60 @@ pub fn cmd_set_history(shell: &Shell, enabled: bool) -> SyncStatus {
     status(shell)
 }
 
-/// 后台循环：启动先尝试钥匙串自动解锁（无感知），此后每分钟检查
-/// 本地差分（防抖推送）+ 拉取。未配置/已暂停时只睡不做事。
+/// 后台循环：启动先尝试钥匙串自动解锁（无感知）并做一次完整同步
+/// （拉取远端 + 推送本地）。此后每 5 秒只检查本地差分：有变更防抖后
+/// 推送本地批次（不拉取远端）；无变更时不发任何网络请求。未配置/已
+/// 暂停时只做自动解锁兜底。远端拉取只在启动与用户手动同步时发生。
 pub fn start_background(shell: Shell) {
     std::thread::spawn(move || {
+        let mut retry_at = 0i64;
+        let mut backoff = RETRY_BASE_MS;
         if try_auto_unlock(&shell) {
             if let Err(e) = sync_now(&shell) {
                 eprintln!("pinea: sync startup cycle failed: {e}");
+                retry_at = now_ms() + backoff;
+                backoff = (backoff * 2).min(RETRY_MAX_MS);
             }
         }
-        let mut tick = 0u64;
+        let mut last_change_at = 0i64;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-            tick += 1;
+            std::thread::sleep(BACKGROUND_TICK);
             if SESSION.lock().unwrap().is_none() {
                 // 钥匙串包裹可能在运行期被重新开启（设置页解锁会直接
                 // 建会话）；这里只做一次自动解锁重试兜底。
                 if !try_auto_unlock(&shell) {
+                    last_change_at = 0;
                     continue;
                 }
             }
-            // 每分钟都跑完整周期：无变更时只有一次 PROPFIND + 差分，
-            // 成本低；拉取轮询实际为 1 分钟（严于 15 分钟要求，
-            // 坚果云频率限制下 PROPFIND 每分钟一次可接受）。
-            let _ = tick;
-            if let Err(e) = sync_now(&shell) {
-                eprintln!("pinea: sync cycle failed: {e}");
+            let now = now_ms();
+            if now < retry_at || SYNC_RUNNING.load(Ordering::Acquire) {
+                continue;
+            }
+            let (new_events, pending) = match scan_local_changes(&shell) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("pinea: local sync diff failed: {e}");
+                    continue;
+                }
+            };
+            if new_events > 0 {
+                last_change_at = now;
+            }
+            if !should_run_cycle(now, pending, last_change_at, retry_at) {
+                continue;
+            }
+            match push_now(&shell) {
+                Ok(_) => {
+                    backoff = RETRY_BASE_MS;
+                    retry_at = 0;
+                    last_change_at = 0;
+                }
+                Err(e) => {
+                    eprintln!("pinea: sync cycle failed: {e}");
+                    retry_at = now + backoff;
+                    backoff = (backoff * 2).min(RETRY_MAX_MS);
+                }
             }
         }
     });
@@ -1618,5 +1768,20 @@ mod tests {
         merge_events(&conn_b, &mut shadow_b, &events_a);
         assert_eq!(shadow_a, shadow_b);
         assert_eq!(shadow_a["node"].len(), 2);
+    }
+
+    #[test]
+    fn background_schedule_debounce_and_backoff() {
+        let t0 = 1_000_000i64;
+        // 无本地变更：不触发任何同步（哪怕很久没同步）。
+        assert!(!should_run_cycle(t0, 0, 0, 0));
+        // 本地有新变更：防抖期内等一等，满 5 秒推送。
+        assert!(!should_run_cycle(t0, 2, t0 - 2_000, 0));
+        assert!(should_run_cycle(t0, 2, t0 - LOCAL_DEBOUNCE_MS, 0));
+        // 进程重启后 outbox 已有待推送事件（last_change_at=0）：立即推送。
+        assert!(should_run_cycle(t0, 1, 0, 0));
+        // 失败退避期内即使有待推送也不重试。
+        assert!(!should_run_cycle(t0, 1, 0, t0 + 1));
+        assert!(should_run_cycle(t0, 1, 0, t0));
     }
 }

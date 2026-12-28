@@ -193,7 +193,7 @@ const S = {
   // 启动提示（侧栏底部卡片）是否正在显示。
   dbPrompt: false,
   // 内置密码保险库（P1-6）的界面状态；明文只短暂驻留在内存中，关闭面板即清空。
-  sync: { status: null, busy: false, msg: '' },
+  sync: { status: null, busy: false, msg: '', draft: null },
   vault: {
     status: null, // VaultStatus | null（尚未读取）
     entries: [],
@@ -1268,6 +1268,11 @@ function setNativeOverlay(open) {
 
 async function openOverlay(kind) {
   const wasOpen = !!S.overlay;
+  if (kind === 'settings' && S.overlay !== 'settings') {
+    // 每次打开设置页都从后端已保存配置重新回显，清掉上次未保存草稿与提示。
+    S.sync.draft = null;
+    S.sync.msg = '';
+  }
   S.overlay = kind;
   if (!wasOpen) {
     await setNativeOverlay(true);
@@ -1282,6 +1287,7 @@ async function closeOverlay() {
   S.overlay = null;
   S.confirmData = null;
   if (was === 'vault') resetVaultUi();
+  if (was === 'settings') syncPollStop();
   const ob = $('#omnibox');
   if (ob) ob.classList.remove('focus');
   overlayRoot.innerHTML = '';
@@ -1300,6 +1306,7 @@ async function closeOverlayThen(fn) {
   S.overlay = null;
   S.confirmData = null;
   if (was === 'vault') resetVaultUi();
+  if (was === 'settings') syncPollStop();
   const ob = $('#omnibox');
   if (ob) ob.classList.remove('focus');
   overlayRoot.innerHTML = '';
@@ -2882,6 +2889,29 @@ const SYNC_PRESETS = [
   ['custom', '自定义 WebDAV', ''],
 ];
 
+let syncPollTimer = null;
+let syncPollTicks = 0;
+
+function syncDraftFromStatus(st) {
+  const preset = (st && st.preset) || 'jianguoyun';
+  const presetUrl = (SYNC_PRESETS.find(([k]) => k === preset) || [])[2] || '';
+  return {
+    preset,
+    baseUrl: (st && st.base_url) || presetUrl,
+    username: (st && st.username) || '',
+    davPassword: '',
+    masterPassword: '',
+    recoveryCode: '',
+    historyEnabled: !!(st && st.history_enabled),
+    dirty: false,
+  };
+}
+
+function syncEnsureDraft(st) {
+  if (!S.sync.draft) S.sync.draft = syncDraftFromStatus(st);
+  return S.sync.draft;
+}
+
 function syncCardHtml() {
   const title = `<div class="b-card-title">同步 <span class="extra">WebDAV · 端到端加密</span></div>`;
   if (inIncognito()) {
@@ -2891,91 +2921,158 @@ function syncCardHtml() {
   if (!st) {
     return `${title}<div class="b-set-row"><div><div class="sl">正在读取同步状态</div></div></div>`;
   }
+  const d = syncEnsureDraft(st);
+  const syncing = !!st.syncing;
+  const disabled = S.sync.busy || syncing ? 'disabled' : '';
+  const phase = st.sync_phase ? `正在${st.sync_phase}…` : '正在同步…';
   const last = st.last_sync_at ? new Date(st.last_sync_at).toLocaleString() : '尚未同步';
-  const stateText = !st.configured ? '未配置' : st.unlocked ? '自动同步中' : st.auto_unlock ? '已配置 · 启动自动同步' : '已暂停 · 需主密码重新开启';
+  const stateText = !st.configured
+    ? '未配置'
+    : syncing
+      ? '同步中'
+      : st.unlocked
+        ? '已开启 · 变更自动推送'
+        : st.auto_unlock
+          ? '已配置 · 启动自动同步'
+          : '已暂停 · 需主密码重新开启';
   const presetOpts = SYNC_PRESETS.map(
-    ([key, label]) => `<option value="${key}" ${st.preset === key ? 'selected' : ''}>${label}</option>`
+    ([key, label]) => `<option value="${key}" ${d.preset === key ? 'selected' : ''}>${label}</option>`
   ).join('');
-  const presetUrl = (SYNC_PRESETS.find(([k]) => k === (st.preset || 'jianguoyun')) || [])[2] || '';
   return `${title}
     <div class="b-set-row">
       <div><div class="sl">同步 · ${stateText}</div>
-      <div class="sd">标签树、设置与密码保险库密文同步到你自己的 WebDAV 存储，上传前本地加密，云盘厂商看不见内容。同步免费，不需要松针账号。</div></div>
+      <div class="sd">标签树、设置与密码保险库密文同步到你自己的 WebDAV 存储，上传前本地加密，云盘厂商看不见内容。不需要松针账号。本地变更自动推送；其他设备的改动在下次启动或点「立即同步」时拉取。</div></div>
     </div>
     <div class="b-set-row stack">
-      <div><div class="sl">存储服务</div><div class="sd">坚果云需在网页端「账户信息 → 安全选项」生成第三方应用密码；Nextcloud 填你的服务器 DAV 地址</div></div>
-      <select class="sel" id="sync-preset">${presetOpts}</select>
-      <input class="sel" id="sync-base-url" placeholder="WebDAV 地址" value="${esc(st.base_url || presetUrl)}" spellcheck="false" />
-      <input class="sel" id="sync-username" placeholder="账号" value="${esc(st.username || '')}" spellcheck="false" autocomplete="off" />
-      <input class="sel" id="sync-dav-password" type="password" placeholder="应用密码" autocomplete="off" />
-      ${st.unlocked ? '' : `<input class="sel" id="sync-master-password" type="password" placeholder="主密码（与保险库相同，首次设置/加入时填一次）" autocomplete="off" />
-      <input class="sel" id="sync-recovery-code" placeholder="恢复码（可选，首次设置时填入可作第二恢复方式）" spellcheck="false" autocomplete="off" />`}
+      <div><div class="sl">存储服务</div><div class="sd">坚果云需在网页端「账户信息 → 安全选项」生成第三方应用密码；Nextcloud 填你的服务器 DAV 地址；NAS 填挂载点目录（如 https://host/dav/挂载名/），不要填 /dav/ 根路径</div></div>
+      <select class="sel" id="sync-preset" ${S.sync.busy ? 'disabled' : ''}>${presetOpts}</select>
+      <input class="sel" id="sync-base-url" placeholder="WebDAV 地址" value="${esc(d.baseUrl)}" spellcheck="false" />
+      <input class="sel" id="sync-username" placeholder="账号" value="${esc(d.username)}" spellcheck="false" autocomplete="off" />
+      <input class="sel" id="sync-dav-password" type="password" placeholder="应用密码" value="${esc(d.davPassword)}" autocomplete="off" />
+      ${st.unlocked ? '' : `<input class="sel" id="sync-master-password" type="password" placeholder="主密码（与保险库相同，首次设置/加入时填一次）" value="${esc(d.masterPassword)}" autocomplete="off" />
+      <input class="sel" id="sync-recovery-code" placeholder="恢复码（可选，首次设置时填入可作第二恢复方式）" value="${esc(d.recoveryCode)}" spellcheck="false" autocomplete="off" />`}
     </div>
     <div class="b-set-row">
       <div><div class="sl">同步历史记录</div><div class="sd">默认关闭；开启后同步最近 90 天历史（同样加密）</div></div>
-      <select class="sel" id="sync-history">
-        <option value="0" ${!st.history_enabled ? 'selected' : ''}>关闭</option>
-        <option value="1" ${st.history_enabled ? 'selected' : ''}>开启</option>
+      <select class="sel" id="sync-history" ${S.sync.busy ? 'disabled' : ''}>
+        <option value="0" ${!d.historyEnabled ? 'selected' : ''}>关闭</option>
+        <option value="1" ${d.historyEnabled ? 'selected' : ''}>开启</option>
       </select>
     </div>
-    <div class="b-set-row">
-      <div><div class="sl">上次同步</div><div class="sd">${esc(last)}${st.pending_events ? ` · 待推送 ${st.pending_events} 条变更` : ''}${st.last_error ? ` · 上次失败：${esc(st.last_error)}` : ''}</div></div>
-      <div>
-        <button class="btn" data-action="sync-test" ${S.sync.busy ? 'disabled' : ''}>测试连接</button>
-        <button class="btn primary" data-action="sync-configure" ${S.sync.busy ? 'disabled' : ''}>${st.configured ? (st.unlocked ? '保存配置' : '保存并开启同步') : '开启同步'}</button>
-        ${st.configured && !st.unlocked ? `<button class="btn" data-action="sync-unlock" ${S.sync.busy ? 'disabled' : ''}>输主密码开启同步</button>` : ''}
-        ${st.unlocked ? `<button class="btn" data-action="sync-now" ${S.sync.busy ? 'disabled' : ''}>立即同步</button>
-        <button class="btn" data-action="sync-lock">暂停同步</button>` : ''}
+    <div class="b-set-row stack">
+      <div><div class="sl">${syncing ? phase : '上次同步'}</div><div class="sd">${esc(last)}${st.pending_events ? ` · 待推送 ${st.pending_events} 条变更` : ''}${st.last_error ? ` · 上次失败：${esc(st.last_error)}` : ''}</div></div>
+      <div class="sync-actions">
+        <button class="btn" data-action="sync-test" ${disabled}>测试连接</button>
+        <button class="btn primary" data-action="sync-configure" ${disabled}>${st.configured ? (st.unlocked ? '保存配置' : '保存并开启同步') : '开启同步'}</button>
+        ${st.configured && !st.unlocked ? `<button class="btn" data-action="sync-unlock" ${disabled}>输主密码开启同步</button>` : ''}
+        ${st.unlocked ? `<button class="btn" data-action="sync-now" ${disabled}>${syncing ? '同步中…' : '立即同步'}</button>
+        <button class="btn" data-action="sync-lock" ${S.sync.busy ? 'disabled' : ''}>暂停同步</button>` : ''}
       </div>
     </div>
     ${S.sync.msg ? `<div class="b-note">${ICONS.info}<span>${esc(S.sync.msg)}</span></div>` : ''}
-    <div class="b-note">${ICONS.info}<span>首次开启输一次主密码，此后同步密钥由系统钥匙串托管、启动自动同步；暂停同步会清除本机免密。主密码与恢复码全丢则同步数据不可恢复。WebDAV 同步长期免费。</span></div>`;
+    <div class="b-note">${ICONS.info}<span>首次开启输一次主密码，此后同步密钥由系统钥匙串托管、启动自动同步；暂停同步会清除本机免密。主密码与恢复码全丢则同步数据不可恢复。</span></div>`;
 }
 
-async function refreshSyncStatus() {
+/** 局部重绘同步卡片：保留正在编辑的输入框焦点与光标位置。 */
+function renderSyncCard() {
+  if (S.overlay !== 'settings') return;
+  const card = $('#s-sync-card');
+  if (!card) return;
+  const active = card.contains(document.activeElement) ? document.activeElement : null;
+  const keepId = active && active.id ? active.id : '';
+  const start = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
+  const end = active && typeof active.selectionEnd === 'number' ? active.selectionEnd : null;
+  card.innerHTML = syncCardHtml();
+  if (keepId) {
+    const el = document.getElementById(keepId);
+    if (el && !el.disabled) {
+      el.focus();
+      if (start !== null && typeof el.setSelectionRange === 'function') {
+        try {
+          el.setSelectionRange(start, end);
+        } catch (e) {}
+      }
+    }
+  }
+}
+
+function syncPollStop() {
+  if (syncPollTimer) {
+    clearInterval(syncPollTimer);
+    syncPollTimer = null;
+  }
+}
+
+/** 设置页打开期间轮询同步状态：同步进行中 0.7s 一次，空闲约 3.5s 一次。 */
+function syncPollUpdate() {
+  if (S.overlay !== 'settings') {
+    syncPollStop();
+    return;
+  }
+  if (syncPollTimer) return;
+  syncPollTimer = setInterval(() => {
+    if (S.overlay !== 'settings') {
+      syncPollStop();
+      return;
+    }
+    const fast = !!(S.sync.busy || (S.sync.status && S.sync.status.syncing));
+    syncPollTicks += 1;
+    if (fast || syncPollTicks % 5 === 0) refreshSyncStatus();
+  }, 700);
+}
+
+async function refreshSyncStatus(force = false) {
+  const prev = JSON.stringify(S.sync.status);
   try {
     S.sync.status = await invoke('sync_status');
   } catch (e) {
     S.sync.status = null;
   }
-  if (S.overlay === 'settings') {
-    const card = $('#s-sync-card');
-    if (card) card.innerHTML = syncCardHtml();
+  const changed = JSON.stringify(S.sync.status) !== prev;
+  if (S.sync.status && (!S.sync.draft || !S.sync.draft.dirty)) {
+    S.sync.draft = syncDraftFromStatus(S.sync.status);
   }
+  if (force || changed) renderSyncCard();
+  syncPollUpdate();
   return S.sync.status;
 }
 
 function syncFormValues() {
-  const v = (id) => {
+  const d = S.sync.draft || syncDraftFromStatus(S.sync.status || {});
+  const v = (id, key) => {
     const el = document.getElementById(id);
-    return el ? el.value.trim() : '';
+    return el ? el.value.trim() : String(d[key] || '').trim();
   };
+  const historyEl = document.getElementById('sync-history');
+  const historyVal = historyEl ? historyEl.value : d.historyEnabled ? '1' : '0';
   return {
-    preset: v('sync-preset') || 'custom',
-    baseUrl: v('sync-base-url'),
-    username: v('sync-username'),
-    davPassword: v('sync-dav-password'),
-    masterPassword: v('sync-master-password'),
-    recoveryCode: v('sync-recovery-code') || null,
-    historyEnabled: v('sync-history') === '1',
+    preset: v('sync-preset', 'preset') || 'custom',
+    baseUrl: v('sync-base-url', 'baseUrl'),
+    username: v('sync-username', 'username'),
+    davPassword: v('sync-dav-password', 'davPassword'),
+    masterPassword: v('sync-master-password', 'masterPassword'),
+    recoveryCode: v('sync-recovery-code', 'recoveryCode') || null,
+    historyEnabled: historyVal === '1',
   };
 }
 
-async function syncRun(fn, okMsg) {
+async function syncRun(fn, okMsg, opts = {}) {
   if (S.sync.busy) return;
   S.sync.busy = true;
   S.sync.msg = '';
-  const card = $('#s-sync-card');
-  if (card) card.innerHTML = syncCardHtml();
+  renderSyncCard();
+  syncPollUpdate();
   try {
     const st = await fn();
     if (st) S.sync.status = st;
-    S.sync.msg = okMsg || '';
+    if (opts.resetDraft) S.sync.draft = null;
+    if (st && st.syncing) S.sync.msg = opts.syncingMsg || '同步正在进行中…';
+    else S.sync.msg = okMsg || '';
   } catch (e) {
     S.sync.msg = String(e && e.message ? e.message : e);
   } finally {
     S.sync.busy = false;
-    await refreshSyncStatus();
+    await refreshSyncStatus(true);
   }
 }
 
@@ -4672,22 +4769,30 @@ async function handleAction(action, el, e) {
     }
     case 'sync-configure': {
       const f = syncFormValues();
-      await syncRun(() => invoke('sync_configure', f), '同步已开启并完成首次同步');
+      await syncRun(() => invoke('sync_configure', f), '同步已开启并完成首次同步', {
+        resetDraft: true,
+        syncingMsg: '配置已保存，同步正在进行中…',
+      });
       break;
     }
     case 'sync-unlock': {
       const f = syncFormValues();
       await syncRun(
         () => invoke('sync_unlock', { masterPassword: f.masterPassword }),
-        '同步已开启，此后自动同步'
+        '同步已开启，此后自动同步',
+        { resetDraft: true, syncingMsg: '同步已开启，正在同步中…' }
       );
       break;
     }
     case 'sync-now':
-      await syncRun(() => invoke('sync_now'), '同步完成');
+      await syncRun(() => invoke('sync_now'), '同步完成', {
+        syncingMsg: '同步正在进行中…',
+      });
       break;
     case 'sync-lock':
-      await syncRun(() => invoke('sync_lock'), '同步已暂停，本机免密已清除');
+      await syncRun(() => invoke('sync_lock'), '同步已暂停，本机免密已清除', {
+        resetDraft: true,
+      });
       break;
     case 'vault-os-enable':
       await vaultOsToggle(true);
@@ -4882,6 +4987,17 @@ document.addEventListener('input', (e) => {
     const len = $('#vault-gen-len');
     if (len) len.textContent = String(S.vault.gen.length);
     scheduleVaultGenerate();
+  } else if (t.id === 'sync-base-url' || t.id === 'sync-username' || t.id === 'sync-dav-password' || t.id === 'sync-master-password' || t.id === 'sync-recovery-code') {
+    const d = syncEnsureDraft(S.sync.status || {});
+    const key = {
+      'sync-base-url': 'baseUrl',
+      'sync-username': 'username',
+      'sync-dav-password': 'davPassword',
+      'sync-master-password': 'masterPassword',
+      'sync-recovery-code': 'recoveryCode',
+    }[t.id];
+    d[key] = t.value;
+    d.dirty = true;
   }
 });
 
@@ -4894,10 +5010,21 @@ document.addEventListener('change', (e) => {
   else if (t.id === 'set-history-days') updateSettings({ historyDays: +t.value });
   else if (t.id === 'sync-preset') {
     const preset = SYNC_PRESETS.find(([k]) => k === t.value);
+    const d = syncEnsureDraft(S.sync.status || {});
+    d.preset = t.value;
+    d.dirty = true;
     const urlEl = document.getElementById('sync-base-url');
-    if (preset && preset[2] && urlEl) urlEl.value = preset[2];
+    if (preset && preset[2]) {
+      d.baseUrl = preset[2];
+      if (urlEl) urlEl.value = preset[2];
+    }
   } else if (t.id === 'sync-history') {
-    invoke('sync_set_history', { enabled: t.value === '1' }).then(() => refreshSyncStatus());
+    const d = syncEnsureDraft(S.sync.status || {});
+    d.historyEnabled = t.value === '1';
+    d.dirty = true;
+    invoke('sync_set_history', { enabled: t.value === '1' })
+      .then(() => refreshSyncStatus())
+      .catch(() => {});
   } else if (t.id === 'set-adblock') updateSettings({ adblockEnabled: t.value === '1' });
   else if (t.id === 'set-adblock-allow') {
     updateSettings({ adblockAllowlist: t.value.split(/\s+/).map((x) => x.trim()).filter(Boolean) });

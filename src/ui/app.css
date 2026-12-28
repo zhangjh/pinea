@@ -1292,6 +1292,7 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .b-set-row .b-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .b-skip { flex: none; padding: 1px 8px; border-radius: 99px; background: var(--line); color: var(--muted); font-size: 11px; font-weight: 600; }
 .b-set-row.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+.sync-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .seg-pick {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

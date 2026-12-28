@@ -59,6 +59,7 @@ function installMock(page, snapshot, opts = {}) {
             configured: false, unlocked: false, auto_unlock: false, preset: '', base_url: '',
             username: '', device_id: 'dev-test', history_enabled: false,
             last_sync_at: 0, last_error: '', pending_events: 0,
+            syncing: false, sync_phase: '',
           },
           clone(opts.sync || {})
         ),
@@ -489,6 +490,7 @@ function installMock(page, snapshot, opts = {}) {
             base_url: args.baseUrl, username: args.username,
             history_enabled: !!args.historyEnabled,
             last_sync_at: Date.now(), last_error: '', pending_events: 0,
+            syncing: false, sync_phase: '',
           });
           return clone(state.sync);
         },
@@ -501,11 +503,15 @@ function installMock(page, snapshot, opts = {}) {
         },
         sync_now: () => {
           state.sync.last_sync_at = Date.now();
+          state.sync.syncing = false;
+          state.sync.sync_phase = '';
           return clone(state.sync);
         },
         sync_lock: () => {
           state.sync.unlocked = false;
           state.sync.auto_unlock = false;
+          state.sync.syncing = false;
+          state.sync.sync_phase = '';
           return clone(state.sync);
         },
         sync_set_history: ({ enabled }) => {
