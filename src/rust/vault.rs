@@ -162,6 +162,9 @@ pub struct PendingSave {
     pub username: String,
     pub password: Zeroizing<String>,
     pub at: i64,
+    /// 最后一次展示提示时所在的文档主机（登录页跨域跳转后与新文档不同，
+    /// 保存/关闭回调按它校验，避免提示随旧文档一起消失后无法操作）。
+    pub prompt_host: String,
 }
 
 pub struct Vault {
