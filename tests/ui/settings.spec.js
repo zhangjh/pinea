@@ -117,6 +117,34 @@ test.describe('设置页', () => {
     await expect(page.locator('#set-engine')).toHaveValue('baidu');
   });
 
+  test('下载卡片：显示保存位置，更改目录、询问开关与恢复默认', async ({ page }) => {
+    await boot(page);
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-download-card');
+    await expect(card.locator('.b-card-title')).toHaveText('下载');
+    await expect(page.locator('#set-download-dir')).toHaveText('C:\\Users\\me\\Downloads\\Pinea');
+    await expect(page.locator('#reset-download-dir')).toBeHidden();
+    await expect(page.locator('#set-download-ask')).toHaveValue('0');
+
+    await card.locator('[data-action="pick-download-dir"]').click();
+    await expect.poll(async () => callsOf(page, 'pick_download_dir')).toHaveLength(1);
+    await expect(page.locator('#set-download-dir')).toHaveText('D:\\Files\\Downloads');
+    await expect(page.locator('#reset-download-dir')).toBeVisible();
+
+    await page.locator('#set-download-ask').selectOption('1');
+    await expect
+      .poll(async () => (await callsOf(page, 'update_settings')).map((c) => c.args.patch))
+      .toEqual([{ downloadAsk: true }]);
+
+    await page.locator('#reset-download-dir').click();
+    await expect
+      .poll(async () => (await callsOf(page, 'update_settings')).map((c) => c.args.patch))
+      .toEqual([{ downloadAsk: true }, { downloadDir: '' }]);
+    await expect(page.locator('#set-download-dir')).toHaveText('C:\\Users\\me\\Downloads\\Pinea');
+    await expect(page.locator('#reset-download-dir')).toBeHidden();
+  });
+
   test('Escape 关闭设置页', async ({ page }) => {
     await boot(page);
     await page.locator('[data-action="open-settings"]').click();

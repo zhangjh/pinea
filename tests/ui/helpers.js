@@ -407,9 +407,22 @@ function installMock(page, snapshot, opts = {}) {
           if (patch.historyDays != null) st.history_days = patch.historyDays;
           if (patch.fontSize != null) st.font_size = patch.fontSize;
           if (patch.adblockEnabled != null) st.adblock_enabled = patch.adblockEnabled;
+          if (patch.downloadAsk != null) st.download_ask = patch.downloadAsk;
+          if (patch.downloadDir != null) {
+            st.download_dir_custom = patch.downloadDir !== '';
+            st.download_dir = patch.downloadDir || 'C:\\Users\\me\\Downloads\\Pinea';
+          }
           if (patch.adblockAllowlist != null) st.adblock_allowlist = patch.adblockAllowlist;
           return clone(state.snapshot);
         },
+        pick_download_dir: () => {
+          const st = state.snapshot.settings;
+          st.download_dir = 'D:\\Files\\Downloads';
+          st.download_dir_custom = true;
+          return clone(state.snapshot);
+        },
+        open_download: () => null,
+        reveal_download: () => null,
         default_browser_status: () => clone(state.defaultBrowser),
         default_browser_nag: () => ({ show: !!state.defaultBrowserNag }),
         dismiss_default_browser_nag: () => {

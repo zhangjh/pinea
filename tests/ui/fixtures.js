@@ -115,6 +115,9 @@ function makeSnapshot(over = {}) {
       sidebar_collapsed: false,
       history_days: 180,
       font_size: 'standard',
+      download_dir: 'C:\\Users\\me\\Downloads\\Pinea',
+      download_dir_custom: false,
+      download_ask: false,
     },
     budget: {
       total_mb: 512,

@@ -35,6 +35,41 @@ test.describe('下载面板', () => {
     await expect(rows.nth(2).locator('.dl-risk')).toHaveCount(0);
   });
 
+  test('已完成下载可打开文件或所在文件夹，面板头部显示保存目录', async ({ page }) => {
+    await boot(page);
+    await page.locator('[data-action="open-downloads"]').click();
+
+    const modal = page.locator('.modal');
+    await expect(modal.locator('.dl-head-dir')).toContainText('C:\\Users\\me\\Downloads\\Pinea');
+    const row = modal.locator('.dl-row').nth(2);
+    await row.locator('[data-action="open-download"]').click();
+    expect(await lastCall(page, 'open_download')).toEqual({
+      path: 'C:\\Users\\me\\Downloads\\Pinea\\manual.pdf',
+    });
+    await row.locator('[data-action="reveal-download"]').click();
+    expect(await lastCall(page, 'reveal_download')).toEqual({
+      path: 'C:\\Users\\me\\Downloads\\Pinea\\manual.pdf',
+    });
+  });
+
+  test('下载完成 toast 带打开文件 / 打开所在文件夹动作', async ({ page }) => {
+    await boot(page);
+    await emit(page, 'toast', {
+      kind: 'success',
+      title: '下载完成',
+      text: 'manual.pdf 已保存到 D:\\Files',
+      actions: [
+        { id: 'open-download', label: '打开文件', path: 'D:\\Files\\manual.pdf' },
+        { id: 'reveal-download', label: '打开所在文件夹', path: 'D:\\Files\\manual.pdf' },
+      ],
+    });
+    const toastEl = page.locator('#toasts .toast.success');
+    await expect(toastEl).toContainText('manual.pdf 已保存到 D:\\Files');
+    await toastEl.locator('[data-action="reveal-download"]').click();
+    expect(await lastCall(page, 'reveal_download')).toEqual({ path: 'D:\\Files\\manual.pdf' });
+    await expect(page.locator('#toasts .toast.success')).toHaveCount(0);
+  });
+
   test('没有下载记录时显示空态', async ({ page }) => {
     const s = makeSnapshot();
     s.downloads = [];

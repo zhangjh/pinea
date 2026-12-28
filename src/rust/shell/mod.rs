@@ -171,6 +171,36 @@ impl Shell {
         }
     }
 
+    /// Like `run_on_main_sync` but without a timeout, for native modal
+    /// dialogs (file/folder pickers) where the user may take as long as
+    /// they like. Returns None only if called from the main thread or the
+    /// event loop is already gone.
+    pub fn run_on_main_blocking<T, F>(&self, f: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut MainState) -> T + Send + 'static,
+    {
+        if self.is_main_thread() {
+            debug_assert!(false, "run_on_main_blocking called from the main thread");
+            eprintln!("pinea: run_on_main_blocking called from main thread; dropped");
+            return None;
+        }
+        if self.exited.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self
+            .proxy
+            .send_event(UserEvent::Main(Box::new(move |ms| {
+                let _ = tx.send(f(ms));
+            })))
+            .is_err()
+        {
+            return None;
+        }
+        rx.recv().ok()
+    }
+
     /// Emit a Rust -> shell UI event; the UI's `listen` callback receives
     /// `{ payload }`.
     pub fn emit<S: Serialize>(&self, event: &str, payload: S) {
