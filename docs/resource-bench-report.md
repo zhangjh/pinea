@@ -1,7 +1,7 @@
-# 资源占用对标报告：松针 vs Chrome（macOS 真机 + Linux 基线对比）
+# 资源占用对标报告：松针 vs Chrome（macOS / Windows 真机 + Linux 基线对比）
 
-日期：2026-12-26｜数据来源：`bench/baseline.json`（`macos` 段 + Linux 顶层键）、
-`bench/out-mac/results.json` 与 `console*.log`（本地原始产物，未入库）｜复现：
+日期：2026-12-28（追加 Windows 首测）｜数据来源：`bench/baseline.json`（`macos` / `windows` 段 + Linux 顶层键）、
+`bench/out-mac/results.json`、`bench/out-win/results.json` 与日志（本地原始产物，未入库）｜复现：
 `bench/README.md`。
 
 ## 一、结论
@@ -29,27 +29,37 @@
   一个没少。隐藏后松针占用约为 Chrome 的 **1/8**；Linux 上 Chrome 同场景回收
   6.4%，两平台的 Chrome 行为一致（几乎不释放）。
 - **松针相对 Chrome 的内存优势，Mac（−66.7%）比 Linux（−17.4%）大得多**，
-  不能跨平台套用比例；Windows WebView2 未测。
+  不能跨平台套用比例。**Windows 真机首测（2026-12-28，i5-1335U / Win11 / WebView2 159 /
+  Chrome 159）量级与 Mac 一致**：30 重型标签松针 706.2MB（opened）→ 闲置 150s 后
+  352.4MB（温存冻结生效，5 个温存标签被挂起），Chrome 最高档 2306.5MB → 3287.6MB
+  （150s 内一个标签未丢弃），松针约为 Chrome 的 1/3.3 ～ 1/10.7；失控页松针
+  1350.6→211.0MB（回收 84.4%），Chrome 1384.4→1432.6MB（−3.5%，不回收）；冷恢复
+  p50 0.30s；单标签增量 75.9MB vs Chrome 70.3MB（1.08×）。**两个失败项均已修复**
+  （见 §三 Windows 段发现 2、3）：① 预算面板 `total_mb` 在 Windows 上 ≈ 进程树 RSS，
+  对私有内存高估 2.1–3.1×（`gc.rs` 私有工作集采集实现缺陷）；② 闲置 CPU 8.75% 超 5%
+  门槛（外壳 UI renderer 常驻 60fps 动画，见下）。修复后单场景复核 0 标签闲置 CPU
+  2.29%（debug，外壳 renderer 0.05%），同机 Chrome 0 标签 2.44%；全量基准待复跑。
+  USS 与 phys_footprint 口径不同，不能与 Mac/Linux 绝对数横比。
 
 ## 二、测试条件与口径
 
-| 项目 | Linux 基线（2026-12-25） | macOS 真机（2026-12-26） |
-|---|---|---|
-| 机器 | dev1，Debian 13，4 vCPU / 8GB，Xvfb 1440x900，**无 GPU（软件渲染）** | MacBook Air M1（MacBookAir10,1），8 核 / 16GB，**插电**，真 GPU |
-| 引擎 | WebKitGTK 2.54.5 / Chrome 158.0.8127.107 | WKWebView（macOS 27.0.1）/ Chrome 159.0.8154.113 |
-| 内存口径 | 进程树 **PSS**（`smaps_rollup`） | 进程树 **`phys_footprint`**（`proc_pid_rusage`，活动监视器「内存」同口径） |
-| CPU 口径 | 进程树 ticks 差分（100% = 1 核） | user+system ns 差分（100% = 1 核） |
-| 归属方式 | 进程树 | WKWebView XPC helper 按启动前基线差分；Chrome 按 `.app` 路径 |
-| 页集 | 本地确定性页：重型 32MB 堆 + 3000 DOM；失控 25MB/s 至 900MB + rAF/定时器；30 个独立源 | 同页集；30 源用 `h1..h30.localhost`（macOS 不路由 127.0.0.0/8） |
-| 松针策略 | `loaded_cap=7`、`warm_min=1`、`cold_min=2` | 同左（默认） |
-| Chrome 对照 | Memory Saver 最高档：`state=2, aggressiveness=2, time_before_discard=2min`（写入 Local State 并校验保留） | 同左，且统一带 `--no-sandbox`（与 Linux 同口径） |
-| 运行 | `bench/bench.py`，单次 | `bench/bench_mac.py`，单次；含 `chrome-runaway` 补测，14 项阈值全过 |
-| 补测记录 | — | `chrome-runaway` 于 13:02 插电单独补跑（4 分 43 秒）；其余四场景在 11:39–12:04 同一插电会话 |
+| 项目 | Linux 基线（2026-12-25） | macOS 真机（2026-12-26） | Windows 真机（2026-12-28） |
+|---|---|---|---|
+| 机器 | dev1，Debian 13，4 vCPU / 8GB，Xvfb 1440x900，**无 GPU（软件渲染）** | MacBook Air M1（MacBookAir10,1），8 核 / 16GB，**插电**，真 GPU | 13th Gen Intel Core i5-1335U，12 逻辑核 / 16GB，Windows 11（10.0 build 26200），起跑接电（AC 32%），查场景期间转电池供电（结束 28%），真 GPU |
+| 引擎 | WebKitGTK 2.54.5 / Chrome 158.0.8127.107 | WKWebView（macOS 27.0.1）/ Chrome 159.0.8154.113 | WebView2 运行时 159.0.4402.78 / Chrome 159.0.8154.113 |
+| 内存口径 | 进程树 **PSS**（`smaps_rollup`） | 进程树 **`phys_footprint`**（`proc_pid_rusage`，活动监视器「内存」同口径） | 进程树 **USS**（psutil `memory_full_info().uss`，私有工作集等价）；同时记录 RSS 与提交（private） |
+| CPU 口径 | 进程树 ticks 差分（100% = 1 核） | user+system ns 差分（100% = 1 核） | psutil `cpu_times()` user+system 秒差分（100% = 1 核） |
+| 归属方式 | 进程树 | WKWebView XPC helper 按启动前基线差分；Chrome 按 `.app` 路径 | Toolhelp32 快照建进程树；WebView2 另按命令行含隔离数据目录的 `msedgewebview2.exe` 及其子孙归属；Chrome 按本次启动进程的子孙 |
+| 页集 | 本地确定性页：重型 32MB 堆 + 3000 DOM；失控 25MB/s 至 900MB + rAF/定时器；30 个独立源 | 同页集；30 源用 `h1..h30.localhost`（macOS 不路由 127.0.0.0/8） | 同页集；30 源用 `127.0.0.1..127.0.0.30`（Windows 路由 127.0.0.0/8） |
+| 松针策略 | `loaded_cap=7`、`warm_min=1`、`cold_min=2` | 同左（默认） | 同左（默认）；数据目录用 `APPDATA` / `LOCALAPPDATA` 隔离 |
+| Chrome 对照 | Memory Saver 最高档：`state=2, aggressiveness=2, time_before_discard=2min`（写入 Local State 并校验保留） | 同左，且统一带 `--no-sandbox`（与 Linux 同口径） | 同左；WebView2 经 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--no-sandbox`、Chrome 带 `--no-sandbox`（嵌套沙箱下必需，与 Linux/macOS 同口径） |
+| 运行 | `bench/bench.py`，单次 | `bench/bench_mac.py`，单次；含 `chrome-runaway` 补测，14 项阈值全过 | `bench/bench_win.py`，单次；14 项阈值 8 通过（失败项见 §三 Windows 段） |
+| 补测记录 | — | `chrome-runaway` 于 13:02 插电单独补跑（4 分 43 秒）；其余四场景在 11:39–12:04 同一插电会话 | 五场景同一会话 13:38–14:02 连续跑完（23 分 38 秒）；起跑 AC，运行中转为电池 |
 
-**口径警示**：PSS 与 `phys_footprint` 记账方式不同（共享页/压缩页/文件页处理
+**口径警示**：PSS、`phys_footprint` 与 USS 记账方式不同（共享页/压缩页/文件页处理
 不一样），**绝对 MB 不能跨平台横比**，只比「同平台内松针与 Chrome 的比值」和
-方向性结论。硬件与渲染条件也不同（Linux 无 GPU，Mac 真 GPU），这也是 CPU 差异
-的重要背景。
+方向性结论。硬件与渲染条件也不同（Linux 无 GPU，Mac 真 GPU，Windows 在自动化会话
+内以 `--no-sandbox` 启动且保留了 GPU 进程），这也是 CPU 差异的重要背景。
 
 ## 三、核心数据对比
 
@@ -83,6 +93,85 @@
   窗口内同样 30 个标签一个都没丢弃（`tabs_after_idle=31`，恢复 n=0/30）。
 - 恢复峰值：Mac 峰值 890.2 来自 tick 采样（连续激活冷标签期间），阈值 ≤ 闲置 ×1.30。
 
+### Windows 真机首测（2026-12-28）
+
+内存为单位 MB 的 USS（私有工作集等价），括号内为 RSS（工作集，含共享页）。
+同机同页集、单次运行，共 14 项阈值（含新增 2 项）8 项通过：
+
+| 指标 | 松针 Windows | Chrome 最高档 Windows | 说明 |
+|---|---|---|---|
+| 0 标签基线 | 158.3（497.7） | 196.6（667.5） | 松针 7 进程 / Chrome 11 进程 |
+| 30 重型标签 opened30 | 706.2（1450.4） | 2306.5（4385.0） | loaded 7/30 vs 30/30；Chrome 38 进程 |
+| 闲置 150s（idle150） | **352.4**（785.1） | **3287.6**（5398.8） | 松针 1 live + 5 warm（已冻结）+ 24 cold；Chrome 31 标签未丢弃（restore n=0/30） |
+| 松针相对 Chrome（opened / idle） | **−69.4% / −89.3%** | — | 按 USS；按 RSS 为 −66.9% / −85.5% |
+| 单标签增量成本（松针 7 加载 vs Chrome 30 平均） | 75.9 MB | 70.3 MB | **1.08×**（Mac 1.2×，Linux 3.5× 口径不同仅作方向参考） |
+| 恢复后 after-restore | 729.1（1496.5） | 1846.0（3965.4） | Chrome 全程未丢弃，无冷恢复 |
+| 恢复期峰值（相对 opened30） | 809.8（+14.7%） | — | 相对 idle150 为 2.3×（温存冻结把 idle150 压低所致） |
+| 冷恢复 p50 | **0.30s**（n=24，0.26–0.40s） | 无（未丢弃） | 门槛 <2.5s |
+| 失控页前台 70s | 1350.6（2035.1） | 1384.4（2302.0） | 松针 7 loaded，Chrome 19 进程 |
+| 失控页隐藏 200s | **211.0**（636.2） | **1432.6**（2355.3） | 松针回收 **84.4%**（loaded=1）；Chrome 回收 **−3.5%**（19 进程不变，失控 renderer 仍占 ~1040MB） |
+| 闲置 CPU（0 标签 60s） | **8.75%** 单核 | 未测 | main 1.07% / 外壳 UI renderer 5.29% / browser 1.22% / gpu 1.18% |
+| 预算面板 `total_mb` vs 外部 USS | 500/175.1、1456/706.2、778/352.4、1502/729.1 | — | 偏差 +185.6% / +106.2% / +120.8% / +106.0%（对 RSS 则 −1.2% / +0.4% / −0.9% / +0.4%） |
+
+**Windows 段结论与三个发现**
+
+1. **内存量级与 Mac 同向，优势来自「少加载 + 冷存 + 温存冻结」**：30 重型标签
+   opened 约 1/3.3、闲置 150s 约 1/10.7；失控页回收 84.4% 对 Chrome 的「几乎不回收」；
+   冷恢复 p50 0.30s；单标签成本与 Chrome 基本持平（1.08×）。温存冻结在 Windows
+   上确实生效：idle150 只有 opened30 的一半（706.2 → 352.4），状态为 1 live + 5 warm
+   （已冻结）+ 24 cold、进程数 14 → 13。
+2. **【已修复 2026-12-28】预算面板 Windows 私有内存采集失真（`src/rust/gc.rs`）**：面板
+   `total_mb` 在四个阶段都与进程树 RSS 几乎重合（偏差 ≤1.2%），而对实际私有内存
+   USS 高估 2.1–3.1×。根因：Windows 分支 `platform_private_memory` 调
+   `QueryWorkingSetEx` 时把数组每项 `virtual_address` 填成 null——该 API 要求调用方
+   先枚举进程工作集里的真实页地址；null 地址全部查不到（或查同一页），`private_pages`
+   为 0，函数返回 None，上层 `unwrap_or(rss_fallback)` 静默退回 **RSS 求和**（把
+   WebView2 多个进程共享的 DLL/代码页重复计数）。后果：预算/告警口径与设计
+   （任务管理器「内存」= 私有工作集）不符，默认 `mem_budget_mb=1024` 在 Windows 上
+   约等于实际私有 500MB，7 个重型标签面板已报 1456MB（实际 706MB），会比设计更早
+   触发内存预算逻辑；与 Linux 修复前（PR #32 前 +73–80%）同类且更严重。修复方向：
+   修复（2026-12-28）：改用 `NtQueryInformationProcess(ProcessVmCounters)` 的
+   `VM_COUNTERS_EX2.PrivateWorkingSetSize`（Win10 1703+，一次 O(1) 读取、与
+   psutil USS 同口径），不再走逐页枚举；旧系统未填充该字段时仍退回 RSS。补 Windows
+   单测防静默回退。修复后实机复核（0 标签）：面板 `total_mb` 173/163/162 vs 外部
+   USS 173.0/163.6/161.7MB，偏差 <1%（修复前 491 vs 158）；`pinea30` 四阶段偏差
+   ≤10% 留待下次全量基准回归复测。
+3. **【已修复 2026-12-28】闲置 CPU 超阈值（外壳 UI renderer 常驻 60fps 动画）**：
+   0 标签 60s 稳态合计 8.75% 单核（门槛 <5%），其中外壳 UI renderer 5.29%、
+   main 1.07%（门槛 <1%）、WebView2 browser 1.22%、GPU 1.18%；独立复跑同样复现
+   （8.82% / 外壳 5.69%），真实交互式桌面 `idle-attach` 复现（11.0%，外壳 7.25%、
+   GPU 2.18%），排除 `--no-sandbox`/自动化会话伪影。
+   根因：`src/ui/app.css` 的顶栏加载进度条 `.progress::after` **无条件**挂
+   `animation: progressSlide`（`left` 动画，非合成属性），而 `.progress` 常驻 DOM、
+   空闲时仅以 `opacity: 0` 隐藏（非 `display:none`），Blink 仍以约 60fps 驱动该动画，
+   每帧触发 style/layout/paint 与合成（GPU 偏高亦同源）。CDP 实测修复前空闲页面
+   `document.getAnimations()` 仅剩 `progressSlide`，6s 内 LayoutCount +361、
+   RecalcStyleCount +361、TaskDuration 0.221s。
+   修复：`animation` 仅挂在 `.progress.on::after`（加载中才运行），空闲加
+   `visibility: hidden`；动画由 `left` 改为 `transform: translateX`，加载中不再
+   逐帧 layout。跨平台生效（macOS WKWebView 的 CSS 动画由 CoreAnimation 合成，
+   故该问题在 Mac 上仅表现为 0.17% 的外壳开销）。
+   复核（2026-12-28，隔离数据目录 `src/target/debug/pinea.exe`，自动化会话带
+   `--no-sandbox` 与 CDP）：6s 窗口内 `getAnimations()` 为空、LayoutCount +1、
+   TaskDuration 0.0028s；空闲 30s 进程树合计 **2.29%**（外壳 renderer **0.05%**、
+   main 1.25%（debug 构建）、WebView2 browser 0.68%、GPU 0.31%）；同机同口径
+   Chrome 159 0 标签 60s 闲置 **2.44%**（8 进程，USS 209.6→156.1MB）。修复前
+   隔离实例同口径为 6.6%（外壳 renderer 已消失，余量为启动初期 browser 预热与
+   debug main）。Windows 上闲置 CPU 已与 Chrome 持平；release 构建下的 main <1%
+   与 `pinea30` 全量基准回归待复跑确认。
+   真实交互式桌面复核（2026-12-28 15:02，用户重启 `npm run dev` debug 版 pid 10108，
+   session 1、接电 41%、0 操作 60.1s）：total **1.56%**（修复前同实例 11.0%），
+   外壳 UI renderer **0.03%**（前 7.25%）、GPU/utility 0.16%（前 2.47%）、
+   WebView2 browser 0.21%、其他 renderer 0%；USS 164.2MB（7 进程）。
+   shell 渲染器常驻开销已消除；仅剩 main 1.17%（debug，门槛 <1%，前 0.86%）待
+   release 复测（首测 release 1.07%，另属周期性 tick 开销：GC 4s + sync 5s）。
+   该修复跨平台，macOS 0.17% 的外壳开销预计同步下降（WKWebView 下由
+   CoreAnimation 合成，故此前只表现为小量）。
+4. **阈值校准记录**：`pinea30` 恢复峰值在 Windows 相对 `idle150` 达 2.3×（809.8 vs
+   352.4），原因是温存冻结把闲置基准压低到 opened30 的一半；`bench_win.py` 已把
+   Windows 恢复峰值判定改为 `≤ max(idle150, opened30) × 1.30`（809.8 ≤ 918），
+   依据即上述实测。其余失败项（闲置 CPU ×2、面板偏差 ×4）为真实缺陷，未放宽阈值。
+
 ## 四、怎么读这些差异
 
 1. **总占用优势是「少加载」换来的，不只是引擎轻。** 两台机器上松针都只保留
@@ -90,7 +179,9 @@
    没有 Linux 上曾出现的冷存残留进程）。Linux 上因为单页贵 3.5×，7 个已加载的
    开销就接近 Chrome 30 个，总占用只低 17%；Mac 上单页只贵 1.2×，7 个 vs 30 个
    就拉开到 1/3。**这说明总占用优势在单页引擎开销越大时越容易被吃掉**——
-   Linux/Windows 上若继续做这条线，重点是压低单页开销（本次未验证 Windows）。
+   Linux/Windows 上若继续做这条线，重点是压低单页开销。Windows 首测单页增量
+   75.9MB vs Chrome 70.3MB（1.08×），已接近 Chrome；其 30 标签优势（闲置约 1/10.7）
+   更多来自「上限 7 + 冷存 + 温存冻结」。
 2. **Chrome 的「不占」是晚回收，不是不回收。** Chrome Memory Saver 最高档在
    150s 内没有丢弃任何标签（Linux 与 Mac 行为一致，Linux 到 600s 才略降
    5–7%），而松针在 150s 窗口内已稳定在 7 loaded / 23 cold 且峰值只比闲置高
@@ -128,8 +219,15 @@
 - 每场景**单次运行**、无置信区间；量级差异可信，几个百分点的差异不下结论。
 - 本地合成页（固定堆/DOM/泄漏速率），不等于真实站点（视频、复杂 SPA、扩展）；
   网站体验对策见 `docs/mac-bench-checklist.md`（人工清单仍未完成）。
-- **Windows / WebView2 未测**；Linux 的 58–61% 与 Mac 0.40% 的对比包含硬件、
-  GPU 可用性与渲染路径差异，不能全部归因于外壳。
+- Windows 为 2026-12-28 首测（单次运行）：起跑接电、运行中转电池（`chrome*` 两场景
+  可能处于电池供电）；经自动化会话以 `--no-sandbox` 启动（WebView2 与 Chrome 同
+  口径），保留 GPU 进程；USS 与 PSS / `phys_footprint` 不可横比绝对值；未测 Chrome
+  0 标签闲置 CPU（2026-12-28 补测：Chrome 159 0 标签 60s 闲置 2.44%，与修复后
+  松针 2.29% 持平；本报告其余 Windows 数据仍为修复前首测）；未跑
+  `chrome30-default`。Windows 发现的面板口径失真（§三）与闲置 CPU 超阈值
+  （§三发现 3）均已修复并单场景复核，待全量基准复跑后刷新 `baseline.json`。
+- Linux 的 58–61% 与 Mac 0.40% 的对比包含硬件、GPU 可用性与渲染路径差异，
+  不能全部归因于外壳。
 - Mac 未跑 `chrome30-default`、未单独测 Chrome 0 标签闲置 CPU；Linux 未测冷恢复
   延迟；Mac 的 30 源是 `*.localhost`、Linux 是独立回环地址（均为独立源，但站点
   存储隔离行为有细微平台差异）。
@@ -141,11 +239,16 @@
 
 ## 七、来源与复现
 
-- 数据：`bench/baseline.json`（`macos` 段，含 `chrome_runaway_memory_saver_max`、
-  `pinea_runaway`、`chrome30-max` 等；Linux 顶层 `pinea30` / `chrome30` /
-  `pinea_runaway` / `chrome_runaway_memory_saver_max`）。
-- 脚本：`bench/bench_mac.py`（macOS）、`bench/bench.py`（Linux）；口径与阈值见
-  `bench/README.md`；判定标准见 `docs/remaining-tasks.md` P0-4。
+- 数据：`bench/baseline.json`（`macos`、`windows` 段，含
+  `chrome_runaway_memory_saver_max`、`pinea_runaway`、`chrome30-max` 等；Linux 顶层
+  `pinea30` / `chrome30` / `pinea_runaway` / `chrome_runaway_memory_saver_max`）。
+- 脚本：`bench/bench_mac.py`（macOS）、`bench/bench_win.py`（Windows，依赖 psutil）、
+  `bench/bench.py`（Linux）；口径与阈值见 `bench/README.md`；判定标准见
+  `docs/remaining-tasks.md` P0-4。
 - 复现（macOS，插电、退出 Chrome 与松针）：
   `RUSTFLAGS="-C debug-assertions=on" cargo build --release --offline --manifest-path src/Cargo.toml`
   后 `python3 bench/bench_mac.py idle pinea30 pinea-runaway chrome30-max --write-baseline`。
+- 复现（Windows，退出 Chrome 与松针，接电）：
+  `RUSTFLAGS="-C debug-assertions=on" cargo build --release --locked --manifest-path src/Cargo.toml`
+  后 `python bench/bench_win.py idle pinea30 pinea-runaway chrome30-max chrome-runaway --write-baseline`
+  （约 24 分钟）。

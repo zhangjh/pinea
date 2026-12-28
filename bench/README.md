@@ -81,11 +81,45 @@ python3 bench/bench_mac.py idle pinea30 pinea-runaway chrome30-max --write-basel
   （与 `pinea-runaway` 同跑时）松针回收率 > Chrome 最高档同场景回收率。
   改阈值须附实测依据。
 
+### Windows 真机 / Windows real machine
+
+```powershell
+RUSTFLAGS="-C debug-assertions=on" cargo build --release --locked --manifest-path src/Cargo.toml
+python bench/bench_win.py idle pinea30 pinea-runaway chrome30-max --write-baseline
+```
+
+- 环境依赖：Python 3 + `psutil`（`pip install psutil`）。跑前退出松针与 Chrome。
+- 真实桌面复核闲置 CPU：`python bench/bench_win.py idle-attach`。不改动正在运行的
+  松针，附着到唯一的 `pinea.exe`（含其 WebView2 子孙）按同样口径采样 0 标签静置
+  60s，分角色输出 CPU%，结果写 `bench/out-win/attach/idle-attach-*.json`。用于排除
+  自动化会话 `--no-sandbox` 对闲置 CPU 的影响；要求只保留一个松针实例且 60s 内
+  不操作。
+- 口径：内存为进程树 **USS**（`memory_full_info().uss`，私有工作集等价，单位 MB），
+  同时记录 RSS（工作集含共享页）与 private（提交）供参考；CPU 为
+  `cpu_times()` user+system 秒差分（100% = 1 核）。WebView2 子进程按「主进程
+  子孙 + 命令行含隔离数据目录的 `msedgewebview2.exe` 及其子孙」归属；Chrome 按
+  本次启动进程的子孙归属。
+- 数据目录隔离：子进程 `APPDATA` / `LOCALAPPDATA` 分别指向
+  `bench/out-win/data-<name>/appdata` 与 `.../localappdata`（松针数据目录读
+  `APPDATA`，WebView2 profile 走 `LOCALAPPDATA\cn.zhangjh.pinea\EBWebView`）。
+- 30 个源用 `127.0.0.1` … `127.0.0.30`（Windows 路由整个 `127.0.0.0/8`）；
+  冷恢复计时由外壳 JS 经 `update_settings` 写入 SQLite（同 macOS 做法）。
+- 沙箱环境：松针经 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--no-sandbox` 启动
+  WebView2，Chrome 带 `--no-sandbox`（与 Linux/macOS 基准同口径；嵌套沙箱下
+  WebView2 的 Chromium 沙箱无法拉起，controller 回调不返回）。其余渲染参数默认
+  （保留 GPU 进程）。
+- 结果写 `BENCH_OUT`（默认 `bench/out-win/`）：`results.json`、`meta.json`、
+  `samples.csv`、`beacons.log`、各场景日志；`--write-baseline` 写入
+  `bench/baseline.json` 的 `windows` 段。阈值与 macOS 相同（内存字段用 USS），
+  例外：恢复峰值按 `≤ max(idle150, opened30) × 1.30` 判定——Windows 温存冻结
+  （`TrySuspendAsync`）会把 idle150 压低到 opened30 的一半左右（2026-12-28 实测
+  352.4 vs 706.2MB），以两者较大值为基准；改阈值依据见报告 §三。
+
 ## 三场景 / Scenarios
 
 | 场景 | 内容 | 关键读数 |
 |---|---|---|
-| `idle` | 松针 0 标签启动后 60s 稳态（仅 `bench_mac.py`） | 总 CPU%、主进程 / 外壳 UI 渲染 / 其他 helper 分项 |
+| `idle` | 松针 0 标签启动后 60s 稳态（`bench_mac.py` / `bench_win.py`） | 总 CPU%、主进程 / 外壳 UI 渲染 / 其他 helper 分项 |
 | `pinea30` | 30 个重型标签（32MB 堆 + 3000 DOM，30 个 loopback 源）打开、闲置 150s、逐个恢复冷标签 | 各阶段 footprint/PSS、loaded/cold、面板 total_mb、恢复峰值、恢复 p50 |
 | `pinea-runaway` | 1 个失控页（25MB/s 泄漏至 900MB + rAF/定时器忙等）+ 10 个轻标签，前台 70s 后切走隐藏 200s | 前台/隐藏 footprint/PSS、回收率、隐藏后 loaded |
 | `chrome-runaway`（可选） | 同 pinea-runaway 页集，Chrome Memory Saver 最高档 | 前台/隐藏 footprint、回收率（与松针同机对照） |

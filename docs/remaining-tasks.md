@@ -91,6 +91,15 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   跳转回跳；支付流程；拖拽与右键；缩放与字号；会话恢复；
   连续一周主力使用不回 Chrome（与 P3 验收合并记录，注明每次
   回 Chrome 的原因）。
+- [x] **Windows 真机资源基准首测（2026-12-28）**：新增 `bench/bench_win.py`
+  （USS 进程树口径，`APPDATA`/`LOCALAPPDATA` 隔离数据目录，Toolhelp32 + psutil），
+  实跑 idle/pinea30/pinea-runaway/chrome30-max/chrome-runaway 并入
+  `bench/baseline.json` 的 `windows` 段（i5-1335U / Win11 / WebView2 159 / Chrome 159，
+  14 项阈值 8 通过；详见 `docs/resource-bench-report.md` §三 Windows 段）。
+  结果：30 重型标签 706.2MB → 闲置 150s 352.4MB（温存冻结生效）vs Chrome 最高档
+  2306.5 → 3287.6MB；失控回收 84.4% vs Chrome −3.5%；冷恢复 p50 0.30s；单标签
+  75.9 vs 70.3MB（1.08×）。失败项已立项：预算面板 Windows 私有工作集采集退回 RSS
+  （高估 2.1–3.1×）、闲置 CPU 8.75% 超 5% 门槛（外壳 UI renderer 5.29%）。
 - [ ] **判定标准**：资源侧——30 标签闲置总占用（phys_footprint）
   低于 Chrome 最高档、已加载 ≤ 上限、失控隐藏回收 ≥55%、闲置
   CPU 合计 <5% 单核（Linux 修复后约 32%，Mac 若仍 >10% 视为
@@ -100,12 +109,37 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 对标不及时的修改清单（按命中项逐项立项，不预先全做）：
 （2026-12-26 Mac 自动化首测：闲置 CPU 0.40%、冷恢复 p50 0.19s、
 30 标签占用 747.7MB vs Chrome 2243.3MB、失控回收 88.1%，资源侧未命中，
-暂不立项；体验清单待人工完成后按命中项逐条立项。）
+暂不立项；体验清单待人工完成后按命中项逐条立项。2026-12-28 Windows 首测：
+资源侧命中两项——面板口径失真与闲置 CPU 8.75%（外壳 renderer 5.29%），
+两项均已修复，见下；全量基准待复跑。）
 
-- [ ] 外壳闲置 CPU 仍高：定位残余来源（GC tick 全量进程扫描降本：
-  只刷新自家进程树、budget 变化才推送、预算 chip 改 textContent，
-  验收主进程闲置 CPU <1%；外壳合成残余用 DMABUF/合成开关实验
-  给下限参考，Mac 侧查 WKWebView 合成与动画常驻）。
+- [x] **Windows 预算面板内存口径失真（2026-12-28 修复）**：
+  原因：`src/rust/gc.rs` Windows `platform_private_memory` 调 `QueryWorkingSetEx`
+  时把每项 `virtual_address` 填成 null（该 API 需调用方枚举页地址），恒返回 None
+  退回 RSS 求和，共享页被重复计数（0 标签面板 491MB vs 158MB USS）。修复：改用
+  `NtQueryInformationProcess(ProcessVmCounters)` 的
+  `VM_COUNTERS_EX2.PrivateWorkingSetSize` 一次读取私有工作集（= 任务管理器「内存」/
+  psutil USS；旧系统未填充该字段时仍退回 RSS），并补 Windows 单测
+  `windows_private_memory_does_not_silently_fall_back_to_rss`（1 字节哨兵 RSS 兜底
+  + 上界校验，旧实现会失败）。复核：0 标签实机面板 total_mb 173/163/162 vs 外部
+  USS 173.0/163.6/161.7MB，偏差 <1%；`pinea30` 四阶段偏差 ≤10% 留待下次基准回归。
+- [x] **外壳闲置 CPU 仍高（2026-12-28 已修复，待全量回归）**：
+  现象：Windows 首测 0 标签闲置 8.75% 单核（外壳 UI renderer 5.29–7.25%、
+  GPU 1.18–2.18%、main 1.07%），自动化会话与用户真实桌面 `idle-attach`
+  （11.0%，外壳 7.25%）均复现。根因：`src/ui/app.css` 顶栏进度条
+  `.progress::after` 无条件挂 `animation: progressSlide`（且是 `left` 动画），
+  元素常驻 DOM 仅 `opacity:0`，Blink 空闲仍以 60fps 运行导致每帧 layout/paint
+  （CDP：空闲 6s 内 LayoutCount/RecalcStyleCount 各 +361，唯一运行动画即
+  `progressSlide`）。修复：动画仅挂 `.progress.on::after`，空闲
+  `visibility: hidden`，动画改 `transform: translateX` 不再逐帧 layout。
+  复核：隔离实例空闲 30s 合计 2.29%（外壳 renderer 0.05%、browser 0.68%、
+  GPU 0.31%、debug main 1.25%），同机 Chrome 159 0 标签 2.44%；CDP 空闲
+  LayoutCount +1 / 6s。真实桌面 `idle-attach`（重启后 debug 版 15:02，60.1s）：
+  total 1.56%（前 11.0%）、外壳 renderer 0.03%（前 7.25%）、GPU/utility 0.16%、
+  browser 0.21%、main 1.17%（debug，门槛 <1%，前 0.86%）；总门槛达标。
+  待办：release 构建复跑 `idle` 确认 main <1%（若仍超，优化 4s GC / 5s sync
+  后台 tick）与 `pinea30` 面板四阶段偏差 ≤10%（预算面板修复后的首次全量回归），
+  并入 `baseline.json`；Mac 复测外壳 0.17% 是否同步下降。
 - [ ] WKWebView 站点兼容失败：站点白名单 + 「在系统浏览器打开」
   一键逃生；UA/指纹策略复核；兼容问题从「浏览器不能用」降级为
   「这个站用别的开」。推广口径分平台说，不承诺双平台同体验。

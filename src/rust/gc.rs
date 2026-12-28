@@ -71,8 +71,9 @@ pub fn capture_baseline() {
 /// has a resident measure that does not double-count:
 /// - Linux: `Pss` from `/proc/<pid>/smaps_rollup` (shared pages split
 ///   proportionally, so the tree sum is the true total).
-/// - Windows: private working set via `QueryWorkingSetEx` (valid pages whose
-///   Shared bit is clear) — the Task Manager "Memory" column.
+/// - Windows: private working set via `NtQueryInformationProcess`
+///   (`ProcessVmCounters`, `VM_COUNTERS_EX2`) — the Task Manager "Memory"
+///   column (and what psutil reports as USS).
 /// - macOS: `ri_phys_footprint` via `proc_pid_rusage` — the Activity Monitor
 ///   "Memory" column.
 /// Falls back to RSS (`rss_fallback`) when the platform call fails, so the
@@ -115,65 +116,81 @@ fn platform_private_memory(pid: u32, _rss_fallback: u64) -> Option<u64> {
     }
 }
 
+/// Windows: private working set (Task Manager "Memory" column, the figure
+/// psutil reports as USS), read in one call from
+/// `NtQueryInformationProcess(ProcessVmCounters)` using the
+/// `VM_COUNTERS_EX2` layout.
+///
+/// The earlier `QueryWorkingSetEx` version zeroed every entry's address;
+/// that API expects the caller to enumerate page addresses and fill them in,
+/// so it always failed and the caller silently fell back to summed RSS —
+/// double-counting shared engine pages and reporting 2-3x the real footprint
+/// (2026-12-28 Windows bench: 0-tab panel 491MB vs 158MB USS). EX2's
+/// `PrivateWorkingSetSize` (Windows 10 1703+) is O(1) per process, unlike
+/// walking every committed range with `VirtualQueryEx` + `QueryWorkingSetEx`.
+/// Returns None if the OS does not fill the EX2 tail, so the caller keeps its
+/// RSS fallback on older builds.
 #[cfg(windows)]
-fn platform_private_memory(pid: u32, rss_fallback: u64) -> Option<u64> {
+fn platform_private_memory(pid: u32, _rss_fallback: u64) -> Option<u64> {
     use std::ffi::c_void;
     #[repr(C)]
-    struct WsExInfo {
-        virtual_address: *mut c_void,
-        flags: usize,
+    struct VmCountersEx2 {
+        peak_virtual_size: usize,
+        virtual_size: usize,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+        private_working_set_size: usize,
+        #[allow(dead_code)]
+        shared_working_set_size: usize,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
     }
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
-        fn QueryWorkingSetEx(process: *mut c_void, info: *mut WsExInfo, cb: u32) -> i32;
-        fn GetSystemInfo(info: *mut u8);
     }
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_VM_READ: u32 = 0x0010;
-    // PSAPI_WORKING_SET_EX_BLOCK flag bits: Valid:1, ShareCount:3,
-    // Win32Protection:11, Shared:1, ... so Shared is bit 15.
-    const FLAG_VALID: usize = 1;
-    const FLAG_SHARED: usize = 1 << 15;
+    const PROCESS_VM_COUNTERS_CLASS: i32 = 3;
     unsafe {
-        // SYSTEM_INFO: dwPageSize is the u32 at byte offset 4.
-        let mut sysinfo = [0u8; 64];
-        GetSystemInfo(sysinfo.as_mut_ptr());
-        let page_size = u32::from_ne_bytes(sysinfo[4..8].try_into().ok()?) as u64;
-        if page_size == 0 {
-            return None;
-        }
         let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
         if handle.is_null() {
             return None;
         }
-        // Size the buffer from the RSS estimate; entries past the working
-        // set come back with Valid clear. Grow on failure (the set can grow
-        // between the RSS sample and this call).
-        let mut capacity = (rss_fallback / page_size) as usize + 1024;
-        let mut result = None;
-        for _ in 0..4 {
-            let mut entries: Vec<WsExInfo> = (0..capacity)
-                .map(|_| WsExInfo {
-                    virtual_address: std::ptr::null_mut(),
-                    flags: 0,
-                })
-                .collect();
-            let cb = (capacity * std::mem::size_of::<WsExInfo>()) as u32;
-            if QueryWorkingSetEx(handle, entries.as_mut_ptr(), cb) != 0 {
-                let private_pages = entries
-                    .iter()
-                    .filter(|e| e.flags & FLAG_VALID != 0 && e.flags & FLAG_SHARED == 0)
-                    .count() as u64;
-                if private_pages > 0 {
-                    result = Some(private_pages * page_size);
-                }
-                break;
-            }
-            capacity *= 2;
-        }
+        let mut counters = std::mem::MaybeUninit::<VmCountersEx2>::zeroed();
+        let rc = NtQueryInformationProcess(
+            handle,
+            PROCESS_VM_COUNTERS_CLASS,
+            counters.as_mut_ptr() as *mut c_void,
+            std::mem::size_of::<VmCountersEx2>() as u32,
+            std::ptr::null_mut(),
+        );
         CloseHandle(handle);
-        result
+        if rc < 0 {
+            return None;
+        }
+        let counters = counters.assume_init();
+        if counters.private_working_set_size > 0 {
+            Some(counters.private_working_set_size as u64)
+        } else {
+            None
+        }
     }
 }
 
@@ -1453,6 +1470,27 @@ mod tests {
         let bytes = private_memory_bytes(std::process::id(), rss_bound);
         assert!(bytes > 0, "private memory read as zero");
         assert!(bytes <= rss_bound, "private memory {bytes} over bound");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_memory_does_not_silently_fall_back_to_rss() {
+        // Passing a 1-byte sentinel as the RSS fallback makes a failed platform
+        // call observable: the old QueryWorkingSetEx path (zeroed addresses)
+        // always failed and returned the fallback verbatim.
+        let pid = std::process::id();
+        let bytes = private_memory_bytes(pid, 1);
+        assert!(bytes > 256 * 1024, "private working set fell back to RSS sentinel: {bytes}");
+        // Private working set is a subset of the total working set (RSS); allow
+        // slack for sampling skew while other tests allocate/free memory.
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+        let rss = sys.process(Pid::from_u32(pid)).map(|p| p.memory()).unwrap_or(0);
+        assert!(rss > 0, "sysinfo could not read own RSS");
+        assert!(
+            bytes <= rss + rss / 10 + 1024 * 1024,
+            "private working set {bytes} exceeds RSS {rss} beyond slack"
+        );
     }
 
     #[test]
