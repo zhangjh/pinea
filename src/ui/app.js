@@ -1981,7 +1981,7 @@ function downloadCardHtml() {
       </div>
     </div>
     <div class="b-set-row">
-      <div><div class="sl">每次下载前询问保存位置</div><div class="sd">开启后每次下载先弹出另存为对话框，可改目录与文件名；取消对话框即取消下载</div></div>
+      <div class="sl">每次下载前询问保存位置</div>
       <select class="sel" id="set-download-ask">
         <option value="0" ${ask ? '' : 'selected'}>关闭</option>
         <option value="1" ${ask ? 'selected' : ''}>开启</option>
@@ -2539,7 +2539,7 @@ function renderDownloads() {
           </div>`;
         })
         .join('')
-    : `<div class="modal-empty">还没有下载记录。<br/>下载会保存到 ${esc(s.settings.download_dir || '下载/Pinea')}，完成后在这里与侧栏提示，可直接打开文件或所在文件夹。</div>`;
+    : `<div class="modal-empty">还没有下载记录</div>`;
   overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
     <div class="modal">
       <div class="modal-head">
@@ -3531,7 +3531,7 @@ function vaultTransferHtml() {
   </div>
   <div class="vault-card">
     <div class="vault-card-title">导出加密备份</div>
-    <div class="vault-card-sub">导出为口令加密的 JSON 文件（Argon2id + XChaCha20-Poly1305），保存到下载目录（设置 → 下载）；忘记口令将无法恢复。</div>
+    <div class="vault-card-sub">导出为口令加密的 JSON 文件（Argon2id + XChaCha20-Poly1305），保存到下载目录；忘记口令无法恢复。</div>
     ${v.exportPath ? `<div class="vault-export-done"><span>已导出：<code>${esc(v.exportPath)}</code></span><button class="btn" data-action="vault-copy-export-path">复制路径</button></div>` : ''}
     <input class="sel vault-input" id="vault-export-pass" type="password" placeholder="设置备份口令（至少 8 个字符）" autocomplete="new-password" spellcheck="false">
     <input class="sel vault-input" id="vault-export-pass2" type="password" placeholder="再输入一次备份口令" data-enter="vault-export" autocomplete="new-password" spellcheck="false">

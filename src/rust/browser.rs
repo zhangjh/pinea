@@ -561,16 +561,12 @@ pub fn emit_toast(shell: &Shell, kind: &str, title: &str, text: &str) {
 /// 打开所在文件夹 buttons that call back into `open_download_path`.
 /// Action toasts stay up longer than plain ones (see app.js `toast`).
 pub fn emit_download_toast(shell: &Shell, filename: &str, path: &str) {
-    let parent = std::path::Path::new(path)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
     let _ = shell.emit(
         "toast",
         serde_json::json!({
             "kind": "success",
             "title": "下载完成",
-            "text": format!("{filename} 已保存到 {parent}"),
+            "text": filename,
             "actions": [
                 { "id": "open-download", "label": "打开文件", "path": path },
                 { "id": "reveal-download", "label": "打开所在文件夹", "path": path },
@@ -3359,7 +3355,7 @@ pub fn pick_download_dir(shell: &Shell) -> Result<Snapshot, String> {
 pub fn open_download_path(path: &str, reveal: bool) -> Result<(), String> {
     let path = std::path::Path::new(path);
     if !path.is_file() {
-        return Err("文件不存在，可能已被移动或删除".into());
+        return Err("文件不存在".into());
     }
     open_path_os(path, reveal)
 }

@@ -57,14 +57,14 @@ test.describe('下载面板', () => {
     await emit(page, 'toast', {
       kind: 'success',
       title: '下载完成',
-      text: 'manual.pdf 已保存到 D:\\Files',
+      text: 'manual.pdf',
       actions: [
         { id: 'open-download', label: '打开文件', path: 'D:\\Files\\manual.pdf' },
         { id: 'reveal-download', label: '打开所在文件夹', path: 'D:\\Files\\manual.pdf' },
       ],
     });
     const toastEl = page.locator('#toasts .toast.success');
-    await expect(toastEl).toContainText('manual.pdf 已保存到 D:\\Files');
+    await expect(toastEl).toContainText('manual.pdf');
     await toastEl.locator('[data-action="reveal-download"]').click();
     expect(await lastCall(page, 'reveal_download')).toEqual({ path: 'D:\\Files\\manual.pdf' });
     await expect(page.locator('#toasts .toast.success')).toHaveCount(0);
@@ -80,9 +80,9 @@ test.describe('下载面板', () => {
 
   test('下载完成与风险提示 toast 同时出现在侧栏和顶栏', async ({ page }) => {
     await boot(page);
-    await emit(page, 'toast', { kind: 'success', title: '下载完成', text: 'setup.exe 已保存到 下载/Pinea' });
+    await emit(page, 'toast', { kind: 'success', title: '下载完成', text: 'setup.exe' });
     await expect(page.locator('#toasts .toast.success')).toContainText('下载完成');
-    await expect(page.locator('#toasts .toast.success')).toContainText('setup.exe 已保存到 下载/Pinea');
+    await expect(page.locator('#toasts .toast.success')).toContainText('setup.exe');
     await expect(page.locator('#top-toast')).toHaveClass(/show/);
     await expect(page.locator('#top-toast .tt-title')).toHaveText('下载完成');
 
