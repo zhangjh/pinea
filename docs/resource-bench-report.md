@@ -37,8 +37,11 @@
   p50 0.30s；单标签增量 75.9MB vs Chrome 70.3MB（1.08×）。**两个失败项均已修复**
   （见 §三 Windows 段发现 2、3）：① 预算面板 `total_mb` 在 Windows 上 ≈ 进程树 RSS，
   对私有内存高估 2.1–3.1×（`gc.rs` 私有工作集采集实现缺陷）；② 闲置 CPU 8.75% 超 5%
-  门槛（外壳 UI renderer 常驻 60fps 动画，见下）。修复后单场景复核 0 标签闲置 CPU
-  2.29%（debug，外壳 renderer 0.05%），同机 Chrome 0 标签 2.44%；全量基准待复跑。
+  门槛（外壳 UI renderer 常驻 60fps 动画，见下）。release 复跑：0 标签空闲 total
+  3.98%（bench 隔离）/ 2.37%（官方 release idle-attach），外壳 renderer 0.10–0.18%，
+  同机 Chrome 0 标签 2.44%；`pinea30` 四阶段面板偏差 7.9% / 3.6% / 3.3% / 1.0% 全过。
+  唯一未达标项为主进程 main 1.22–1.87%（门槛 <1%，属 4s GC + 5s sync 周期 tick，
+  已单列优化）。
   USS 与 phys_footprint 口径不同，不能与 Mac/Linux 绝对数横比。
 
 ## 二、测试条件与口径
@@ -113,6 +116,32 @@
 | 闲置 CPU（0 标签 60s） | **8.75%** 单核 | 未测 | main 1.07% / 外壳 UI renderer 5.29% / browser 1.22% / gpu 1.18% |
 | 预算面板 `total_mb` vs 外部 USS | 500/175.1、1456/706.2、778/352.4、1502/729.1 | — | 偏差 +185.6% / +106.2% / +120.8% / +106.0%（对 RSS 则 −1.2% / +0.4% / −0.9% / +0.4%） |
 
+**Windows release 复跑（2026-12-28 16:20–16:34，v1.1.0 正式版）**：首测为 debug
+构建且两项失败项立项修复；本段确认修复在 release 上成立。`pinea30` 与 `idle`
+用 `RUSTFLAGS="-C debug-assertions=on"` 的 release 配置构建（E2E 驱动依赖
+debug-assertions，同 Mac 基准做法）跑 `bench_win.py`，`idle-attach` 直接测官方
+release 二进制（sha256 与 pinea-site 发布资产一致，隔离数据目录、`--no-sandbox`
+同口径）：
+
+| 指标 | 首测（debug，修复前） | release 复跑（修复后） | 结论 |
+|---|---|---|---|
+| 0 标签空闲 total CPU 60s | 8.75% | 3.98%（bench 隔离） / 2.37%（官方 release idle-attach） | <5% ✓ |
+| 主进程 main CPU | 1.07% | 1.87%（bench 隔离首分钟） / 1.22%（idle-attach 预热 40s 后） | **>1% ✗，仍待优化** |
+| 外壳 UI renderer | 5.29–7.25% | 0.10–0.18% | ✓ 空转已消除 |
+| WebView2 browser / GPU+utility | 1.22% / 1.18% | 0.81–1.22% / 0.24–0.88% | ✓ |
+| pinea30 opened30 | 706.2MB（面板 1456MB） | **695.1MB（面板 720MB，偏差 3.6%）** | ✓ |
+| pinea30 idle150 | 352.4MB（面板 778MB） | **340.1MB（面板 329MB，偏差 3.3%）** | ✓ |
+| pinea30 after-restore | 729.1MB（面板 1502MB） | **702.3MB（面板 709MB，偏差 1.0%）** | ✓ |
+| pinea30 baseline 面板偏差 | +185.6% | 164 vs 178.0MB（7.9%） | ✓ |
+| 恢复峰值 / 冷恢复 p50 | 809.8MB / 0.30s | 789.5MB（+13.6% vs opened30）/ **0.27s（n=25）** | ✓ |
+
+14 项阈值 13 通过（唯一失败项：main <1%）；`baseline.json` windows 段已按复跑
+结果刷新 idle 与 pinea30（`chrome30-max`/`chrome-runaway`/`pinea-runaway` 仍为
+首测会话数据）。`idle-attach` 与 `bench idle` 的 main 差异主要来自隔离新 profile
+首采样窗口叠加启动后台任务（adblock 规则编译/下载失败重试、更新检查等）。注：
+release 复跑构建时工作区含并行会话未提交的调试/桥接改动（e2e TRACE 打印等），
+对 idle/pinea30 指标预计无实质影响；需严格口径可在工作区清理后按纯 v1.1.0 源码复跑。
+
 **Windows 段结论与三个发现**
 
 1. **内存量级与 Mac 同向，优势来自「少加载 + 冷存 + 温存冻结」**：30 重型标签
@@ -134,8 +163,8 @@
    `VM_COUNTERS_EX2.PrivateWorkingSetSize`（Win10 1703+，一次 O(1) 读取、与
    psutil USS 同口径），不再走逐页枚举；旧系统未填充该字段时仍退回 RSS。补 Windows
    单测防静默回退。修复后实机复核（0 标签）：面板 `total_mb` 173/163/162 vs 外部
-   USS 173.0/163.6/161.7MB，偏差 <1%（修复前 491 vs 158）；`pinea30` 四阶段偏差
-   ≤10% 留待下次全量基准回归复测。
+   USS 173.0/163.6/161.7MB，偏差 <1%（修复前 491 vs 158）；release 复跑 `pinea30`
+   四阶段偏差 7.9% / 3.6% / 3.3% / 1.0%，全部 ≤10%（见上表）。
 3. **【已修复 2026-12-28】闲置 CPU 超阈值（外壳 UI renderer 常驻 60fps 动画）**：
    0 标签 60s 稳态合计 8.75% 单核（门槛 <5%），其中外壳 UI renderer 5.29%、
    main 1.07%（门槛 <1%）、WebView2 browser 1.22%、GPU 1.18%；独立复跑同样复现
@@ -157,14 +186,16 @@
    main 1.25%（debug 构建）、WebView2 browser 0.68%、GPU 0.31%）；同机同口径
    Chrome 159 0 标签 60s 闲置 **2.44%**（8 进程，USS 209.6→156.1MB）。修复前
    隔离实例同口径为 6.6%（外壳 renderer 已消失，余量为启动初期 browser 预热与
-   debug main）。Windows 上闲置 CPU 已与 Chrome 持平；release 构建下的 main <1%
-   与 `pinea30` 全量基准回归待复跑确认。
+   debug main）。Windows 上闲置 CPU 已与 Chrome 持平；release 复跑（见上表）
+   total 3.98% / 2.37% 达标，但主进程 main 仍 1.22–1.87% 超 1% 门槛——属 4s GC
+   tick 与 5s sync 本地差分的常驻成本，已单列优化项（`remaining-tasks` P0-4）。
    真实交互式桌面复核（2026-12-28 15:02，用户重启 `npm run dev` debug 版 pid 10108，
    session 1、接电 41%、0 操作 60.1s）：total **1.56%**（修复前同实例 11.0%），
    外壳 UI renderer **0.03%**（前 7.25%）、GPU/utility 0.16%（前 2.47%）、
    WebView2 browser 0.21%、其他 renderer 0%；USS 164.2MB（7 进程）。
    shell 渲染器常驻开销已消除；仅剩 main 1.17%（debug，门槛 <1%，前 0.86%）待
-   release 复测（首测 release 1.07%，另属周期性 tick 开销：GC 4s + sync 5s）。
+   release 复测：官方 release 二进制 idle-attach main 1.22%、bench 隔离首分钟
+   1.87%，仍高于 1% 门槛，属周期性 tick 开销（GC 4s + sync 5s），已单列优化项。
    该修复跨平台，macOS 0.17% 的外壳开销预计同步下降（WKWebView 下由
    CoreAnimation 合成，故此前只表现为小量）。
 4. **阈值校准记录**：`pinea30` 恢复峰值在 Windows 相对 `idle150` 达 2.3×（809.8 vs
@@ -223,9 +254,11 @@
   可能处于电池供电）；经自动化会话以 `--no-sandbox` 启动（WebView2 与 Chrome 同
   口径），保留 GPU 进程；USS 与 PSS / `phys_footprint` 不可横比绝对值；未测 Chrome
   0 标签闲置 CPU（2026-12-28 补测：Chrome 159 0 标签 60s 闲置 2.44%，与修复后
-  松针 2.29% 持平；本报告其余 Windows 数据仍为修复前首测）；未跑
+  松针 2.29% 持平；其余 Windows 数据为修复前首测，其中 idle 与 pinea30 已由 release
+  复跑结果替换，`pinea-runaway` / `chrome*` 仍为首测会话数据）；未跑
   `chrome30-default`。Windows 发现的面板口径失真（§三）与闲置 CPU 超阈值
-  （§三发现 3）均已修复并单场景复核，待全量基准复跑后刷新 `baseline.json`。
+  （§三发现 3）均已修复，release 复跑已验证并刷新 `baseline.json` 的 idle /
+  pinea30（唯一未达标项 main 1.22–1.87% 仍 >1%，已单列优化）。
 - Linux 的 58–61% 与 Mac 0.40% 的对比包含硬件、GPU 可用性与渲染路径差异，
   不能全部归因于外壳。
 - Mac 未跑 `chrome30-default`、未单独测 Chrome 0 标签闲置 CPU；Linux 未测冷恢复

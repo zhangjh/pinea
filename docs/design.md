@@ -78,6 +78,17 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
   以及普通 window.open 标签的 `window.close` shim）。带尺寸的 OAuth/SSO
   弹窗是松针自建的独立窗口 + 弹窗 webview（见 §6 弹窗），不挂 IPC，
   不进入标签列表。页面必须按普通 Web 应用渲染。
+- 页面 → 外壳桥接（`pinea-bridge://`）：注入脚本把信号编码成
+  `pinea-bridge://…` URL 用 `window.open(url, '_blank')` 发出，外壳在
+  new-window 回调（WebView2 `NewWindowRequested` / macOS WKUIDelegate）里
+  识别、交 Rust 处理并 `Deny`（不建窗口、页面不触发 `beforeunload`、不抢
+  输入焦点）。右击菜单、权限/定位询问、快捷键、保险库信号与弹窗
+  `window.close` shim 共用这条通道。`on_navigation` 保留同一路由作为兜底：
+  Linux WebKitGTK 默认拦截非用户手势的 `window.open`，页面脚本按
+  `navigator.userAgent` 含 Linux 时退回顶层导航。2026-12-28 前用的是取消
+  顶层导航，WebView2 里取消导航仍会触发 `beforeunload` 并失焦，导致 SSO
+  登录页输入丢字、神策 `$WebStay` 刷屏、提交被干扰；Windows 实机 E2E 已
+  验证新通道零 `beforeunload` / 零失焦，macOS 待实机复核。
 - 数据目录保持不变：应用数据 `%APPDATA%\cn.zhangjh.pinea`（pinea.db）、
   WebView2 profile `%LOCALAPPDATA%\cn.zhangjh.pinea\EBWebView`；macOS
   `~/Library/Application Support/cn.zhangjh.pinea`，升级不丢历史、会话与
@@ -235,7 +246,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
     URL 计算真实 origin，与声明不一致直接拒绝（防止跨源伪造授权或
     骗取定位）。
   - 摄像头/麦克风/定位由初始化脚本拦截 `getUserMedia` 与
-    `navigator.geolocation`，经 `pinea-bridge://perm` 桥接导航请
+    `navigator.geolocation`，经 `pinea-bridge://perm` 桥接消息请
     外壳弹窗；决定写入 `site_permissions(origin, kind, decision,
     updated_at)`，按 origin 记住。授权仅当前文档有效
     （`perm_grants` 按标签 label 记录，主框架提交新文档即清）。
@@ -937,12 +948,14 @@ Bitwarden/1Password 密码条目（导入内置加密保险库）。
 
 ## 17. 发布与签名
 
-- macOS：Developer ID 签名 + 公证，否则 Gatekeeper 拦截；
-  需 Apple Developer 账号（年费）。
-- Windows：代码签名证书（年费）或接受 SmartScreen 警告；
-  分发渠道（官网下载 / 商店）待定。
-- 自动更新方案待定（迁移后不再有内置 updater）；若自建更新器，其签名
-  密钥须离线备份，丢失则老版本无法自动更新。
+- 签名（2026-12-28 定版）：**明确不买商业证书**，macOS 未公证、
+  Windows 未签名，与素言同一模式；官网下载区、FAQ 与推广文章讲清
+  原因并给出打开方式（对外口径见 `docs/promotion.md` §6）。
+- 分发：官网仓库 zhangjh/pinea-site 的 GitHub Releases；tag 推送
+  触发 release 工作流，三平台构建后上传并设为最新。
+- 自动更新：内置更新已实现（`src/rust/update.rs`，启动 + 每日读
+  releases Atom，关于页「重启并更新」）；替换脚本的签名与密钥
+  离线备份待落实。
 - OAuth：`drive.appdata` 为 Google 非敏感 scope（2026-12-18
   核实 Google scope 分类），无需 scope 审核与安全评估；
   应用名/logo 展示需品牌验证；同意屏幕须完成 testing →

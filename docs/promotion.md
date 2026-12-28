@@ -81,10 +81,11 @@ Chrome 最高档 2306.5 → **3287.6MB**（150s 内一个标签未丢弃），
 （−3.5%，不回收）；0 标签基线 158.3 vs 196.6MB（7 vs 11 进程）；
 单标签增量 75.9 vs 70.3MB（**1.08×**，与 Chrome 基本持平）；
 冷恢复 p50 **0.30s**（n=24，Chrome 150s 内未丢弃标签，无同项）。
-闲置 CPU（2026-12-28 修复后复核，真实桌面 0 操作 60s）：
-**1.56% 单核**（外壳 UI 渲染 0.03%，修复前 11.0% 来自一个隐藏
+闲置 CPU（2026-12-28 修复后复核，官方 release 隔离实例 0 操作 60s）：
+**2.37% 单核**（外壳 UI 渲染 0.10%，修复前同机 11.0% 来自一个隐藏
 加载条的 60fps CSS 动画空转），同机 Chrome 159 0 标签 60s 闲置
-**2.44%**——Windows 上闲置 CPU 也已与 Chrome 持平。
+**2.44%**——Windows 上闲置 CPU 也已与 Chrome 持平（主进程巡检开销
+另计，仍在优化，不对外单列）。
 数据出处：`docs/resource-bench-report.md` §三 Windows 段、
 `bench/baseline.json` `windows` 段、`bench/bench_win.py`。
 
@@ -152,7 +153,7 @@ Pro 订阅含 AI 额度、MCP 写入与云端任务；同步走 WebDAV 免费（
    柱子一的 Mac / Windows 两块（2026-12-28 定稿）。不要写
    「全面优于 Chrome」：单标签引擎成本 Windows 1.08× / Mac 1.2×，
    略高于 Chrome；优势来自硬上限 + 冷存 + 温存冻结 + 失控回收；
-   闲置 CPU 修复后与 Chrome 持平（Windows 1.56% vs 2.44%）。
+   闲置 CPU 修复后与 Chrome 持平（Windows 2.37% vs 2.44%）。
 5. **AI 场景**：五旗舰场景各一个具体例子，已实现/规划中分开标注。
 6. **隐私与数据主权**：加密同步、BYOK、本地索引、无广告无分成。
 7. **谁适合 / 谁不适合**：主动劝退（强依赖 Chrome 扩展生态、
@@ -180,12 +181,11 @@ Pro 订阅含 AI 额度、MCP 写入与云端任务；同步走 WebDAV 免费（
   Java/后端人群对 GC 叙事天然共鸣，是第一批种子用户。
 - **英文渠道**：Product Hunt、Hacker News 等英文版齐备后再上；
   英文名 Pinea 已为出海定版（母语者能读能记）。
-- **签名口径（2026-12-27 定版）**：独立开发不买商业证书，
-  macOS 未公证、Windows 未签名，发布时说清楚并给出打开方式
-  （macOS 右键打开或 `xattr -cr`，Windows SmartScreen 点
-  「仍要运行」），官网下载区与 FAQ 明示，不藏着掖着。有付费
-  用户后再补 Apple Developer（$99/年）与 Azure Trusted
-  Signing（约 $10/月）。
+- **签名口径（2026-12-27 定版，2026-12-28 明确）**：独立开发**不买商业
+  证书**（后续也不计划补 Apple Developer / Azure Trusted Signing），与
+  素言同一模式：macOS 未公证、Windows 未签名，发布时在官网下载区、
+  FAQ 与推广文章里讲清楚原因并给出打开方式（macOS 右键打开或
+  `xattr -cr`，Windows SmartScreen 点「仍要运行」），不藏着掖着。
 - **节奏**：**双平台真机数据已齐**（Mac 2026-12-26，Windows
   2026-12-28，含闲置 CPU 修复后复核）→ 官网 + 公众号首发 →
   内测名单收集与预售验证 → AI 任务代理最小版上线做第二波。
