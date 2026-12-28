@@ -137,6 +137,18 @@ pub const PERM_JS: &str = r##"
   if (window.__qzPerm) return;
   window.__qzPerm = true;
 
+  // Bridge transport: `window.open` becomes a new-window request that the
+  // shell intercepts and denies (no effect on the document). A cancelled
+  // top-level navigation still fires `beforeunload` and drops keyboard focus
+  // in WebView2. WebKitGTK (Linux) blocks programmatic window.open, so it
+  // keeps the navigation path.
+  const nativeOpen = typeof window.open === 'function' ? window.open.bind(window) : null;
+  const useNavTransport = !nativeOpen || /Linux/.test(navigator.userAgent || '');
+  const openBridge = (url) => {
+    if (useNavTransport) window.location.href = url;
+    else nativeOpen(url, '_blank');
+  };
+
   const pending = new Map();
   let seq = 0;
   // Subframes are never prompted: a cross-origin iframe must not inherit the
@@ -169,7 +181,7 @@ pub const PERM_JS: &str = r##"
     }, 45000);
     pending.set(id, { resolve, timer });
     try {
-      window.location.href = 'pinea-bridge://perm?d=' + encodeURIComponent(JSON.stringify({ id, kind, origin }));
+      openBridge('pinea-bridge://perm?d=' + encodeURIComponent(JSON.stringify({ id, kind, origin })));
     } catch (e) {
       pending.delete(id);
       clearTimeout(timer);
@@ -270,7 +282,7 @@ pub const PERM_JS: &str = r##"
         }, 15000);
         geoPending.set(id, { success, error, timer, cancelled: false });
         try {
-          window.location.href = 'pinea-bridge://geo?d=' + encodeURIComponent(JSON.stringify({ id, origin }));
+          openBridge('pinea-bridge://geo?d=' + encodeURIComponent(JSON.stringify({ id, origin })));
         } catch (e) {
           geoPending.delete(id);
           clearTimeout(timer);
@@ -341,17 +353,26 @@ pub const PERM_JS: &str = r##"
 })();
 "##;
 
-/// Page -> shell bridge. Signals are sent as blocked `pinea-bridge://` iframe navigations,
-/// which do not need shell IPC access for remote origins.
+/// Page -> shell bridge. Signals are encoded as `pinea-bridge://` URLs and
+/// sent with `window.open(..., '_blank')`: the shell's new-window handler
+/// routes and denies them, so remote pages need no shell IPC access, page CSP
+/// cannot block them (unlike an iframe's frame-src), and the document is not
+/// disturbed (unlike a cancelled top-level navigation).
 pub const BRIDGE_JS: &str = r##"
 (() => {
   if (window.__qzBridge) return;
   window.__qzBridge = true;
+  const nativeOpen = typeof window.open === 'function' ? window.open.bind(window) : null;
+  const useNavTransport = !nativeOpen || /Linux/.test(navigator.userAgent || '');
   const send = (kind, data) => {
     try {
-      // Top-level navigation is intercepted and cancelled in Rust. Unlike an iframe
-      // this is not blocked by page CSP (frame-src), and the page stays in place.
-      window.location.href = 'pinea-bridge://' + kind + '?d=' + encodeURIComponent(JSON.stringify(data || {}));
+      const url = 'pinea-bridge://' + kind + '?d=' + encodeURIComponent(JSON.stringify(data || {}));
+      // A cancelled top-level navigation still fires `beforeunload` and drops
+      // input focus in WebView2; new-window requests handled by the shell do
+      // not. WebKitGTK (Linux) blocks programmatic window.open, so it keeps the
+      // navigation path.
+      if (useNavTransport) window.location.href = url;
+      else nativeOpen(url, '_blank');
     } catch (e) {}
   };
   document.addEventListener('contextmenu', (e) => {
@@ -391,6 +412,11 @@ pub const KEYS_JS: &str = concat!(
 (() => {
   if (window.__qzKeys) return;
   window.__qzKeys = true;
+  // Bridge transport: see BRIDGE_JS (new-window request denied by the shell;
+  // Linux WebKitGTK keeps the navigation path because it blocks programmatic
+  // window.open).
+  const nativeOpen = typeof window.open === 'function' ? window.open.bind(window) : null;
+  const useNavTransport = !nativeOpen || /Linux/.test(navigator.userAgent || '');
   window.addEventListener('keydown', (e) => {
     try {
       if (!e.isTrusted) return;
@@ -399,7 +425,9 @@ pub const KEYS_JS: &str = concat!(
       e.preventDefault();
       e.stopImmediatePropagation();
       if (act === 'close_tab' && e.repeat) return;
-      window.location.href = 'pinea-bridge://key?d=' + encodeURIComponent(JSON.stringify({ id: act, t: '__PINEA_KEY_TOKEN__' }));
+      const url = 'pinea-bridge://key?d=' + encodeURIComponent(JSON.stringify({ id: act, t: '__PINEA_KEY_TOKEN__' }));
+      if (useNavTransport) window.location.href = url;
+      else nativeOpen(url, '_blank');
     } catch (err) {}
   }, true);
 })();
@@ -418,9 +446,13 @@ pub const POPUP_CLOSE_JS: &str = r##"
   if (window.__qzPopupClose) return;
   window.__qzPopupClose = true;
   const token = '__PINEA_CLOSE_TOKEN__';
+  const nativeOpen = typeof window.open === 'function' ? window.open.bind(window) : null;
+  const useNavTransport = !nativeOpen || /Linux/.test(navigator.userAgent || '');
   window.close = function close() {
     try {
-      window.location.href = 'pinea-bridge://popup-close?d=' + encodeURIComponent(JSON.stringify({ t: token }));
+      const url = 'pinea-bridge://popup-close?d=' + encodeURIComponent(JSON.stringify({ t: token }));
+      if (useNavTransport) window.location.href = url;
+      else nativeOpen(url, '_blank');
     } catch (e) {}
   };
 })();
@@ -438,9 +470,13 @@ pub const CLOSE_SHIM_JS: &str = r##"
   if (window.__qzClose) return;
   window.__qzClose = true;
   const token = '__PINEA_CLOSE_TOKEN__';
+  const nativeOpen = typeof window.open === 'function' ? window.open.bind(window) : null;
+  const useNavTransport = !nativeOpen || /Linux/.test(navigator.userAgent || '');
   window.close = function close() {
     try {
-      window.location.href = 'pinea-bridge://close?d=' + encodeURIComponent(JSON.stringify({ t: token }));
+      const url = 'pinea-bridge://close?d=' + encodeURIComponent(JSON.stringify({ t: token }));
+      if (useNavTransport) window.location.href = url;
+      else nativeOpen(url, '_blank');
     } catch (e) {}
   };
 })();

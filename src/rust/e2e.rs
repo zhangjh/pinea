@@ -105,10 +105,10 @@ pub fn maybe_spawn(shell: Shell) {
                     crate::handle_menu(&shell, rest.trim());
                 }
                 "pagekey" => {
-                    // Replay the real page-side shortcut path: navigate the
-                    // active tab to pinea-bridge://key with its own token, so
-                    // the action goes through on_navigation -> handle_key_bridge
-                    // -> handle_menu exactly like KEYS_JS.
+                    // Replay the real page-side shortcut path: open
+                    // pinea-bridge://key in the active tab with its own token,
+                    // so the action goes through the new-window handler ->
+                    // handle_key_bridge -> handle_menu exactly like KEYS_JS.
                     let active = browser::snapshot_now(&shell).active_tab;
                     if let Some(id) = active {
                         let (label, token) = {
@@ -122,7 +122,7 @@ pub fn maybe_spawn(shell: Shell) {
                         };
                         if let (Some(label), Some(token)) = (label, token) {
                             let js = format!(
-                                "window.location.href='pinea-bridge://key?d='+encodeURIComponent(JSON.stringify({{id:'{}',t:'{}'}}))",
+                                "window.open('pinea-bridge://key?d='+encodeURIComponent(JSON.stringify({{id:'{}',t:'{}'}})), '_blank')",
                                 rest.trim(),
                                 token
                             );

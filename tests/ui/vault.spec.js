@@ -524,17 +524,28 @@ test.describe('密码保险库 · 页面内右上角保存提示', () => {
 </body></html>`,
       })
     );
-    // Simulate the Rust shell cancelling pinea-bridge:// navigations:
-    // in plain Chrome the unknown-protocol navigation stays pending and
-    // blocks all further page input, so later clicks never land.
+    // Simulate the Rust shell denying pinea-bridge:// new-window requests:
+    // autofill.js sends bridge messages with window.open(url, '_blank'); in
+    // plain Chrome that would open a real popup (or hang on the unknown
+    // protocol), so stub window.open and collect the decoded payloads. Pin a
+    // non-Linux UA so the script always picks the window.open transport.
     const fs = require('fs');
     const src = fs.readFileSync(AUTOFILL_JS, 'utf8');
-    const stubbed = src.replace(
-      "window.location.href = 'pinea-bridge://vault?d=' + encodeURIComponent(JSON.stringify(Object.assign({ t }, data || {})));",
-      "(window.__bridge = window.__bridge || []).push(Object.assign({ t }, data || {}));"
-    );
-    if (stubbed === src) throw new Error('bridge send stub did not apply');
-    await page.addInitScript({ content: stubbed });
+    await page.addInitScript({
+      content: `
+        Object.defineProperty(navigator, 'userAgent', { get: () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0' });
+        window.open = function (url) {
+          url = String(url || '');
+          const prefix = 'pinea-bridge://vault?d=';
+          if (url.indexOf(prefix) !== 0) return null;
+          try {
+            (window.__bridge = window.__bridge || []).push(JSON.parse(decodeURIComponent(url.slice(prefix.length))));
+          } catch (e) {}
+          return null;
+        };
+      `,
+    });
+    await page.addInitScript({ content: src });
     await page.goto('http://127.0.0.1:4173/vault-fixture.html');
     await page.waitForFunction(() => !!window.__qzVault);
   }

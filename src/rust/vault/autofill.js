@@ -5,9 +5,18 @@
   try { if (!/^https?:$/.test(location.protocol)) return; } catch (e) { return; }
 
   const q = window.__qzVault = { version: 1 };
+  // Bridge transport: `window.open` is intercepted by the shell's new-window
+  // handler and denied, which has no side effect on the document. A cancelled
+  // top-level navigation (`location.href`) still fires `beforeunload` and
+  // drops keyboard focus in WebView2, which breaks typing on login pages.
+  // WebKitGTK (Linux) blocks programmatic window.open, so keep navigation there.
+  const nativeOpen = typeof window.open === 'function' ? window.open.bind(window) : null;
+  const useNavTransport = !nativeOpen || /Linux/.test(navigator.userAgent || '');
   const send = (t, data) => {
     try {
-      window.location.href = 'pinea-bridge://vault?d=' + encodeURIComponent(JSON.stringify(Object.assign({ t }, data || {})));
+      const url = 'pinea-bridge://vault?d=' + encodeURIComponent(JSON.stringify(Object.assign({ t }, data || {})));
+      if (useNavTransport) window.location.href = url;
+      else nativeOpen(url, '_blank');
     } catch (e) {}
   };
   const isInput = (el) => !!el && el.tagName === 'INPUT';

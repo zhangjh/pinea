@@ -606,17 +606,30 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-/// Filter lists fetched and cached under the app data dir.
-pub const RULE_LISTS: &[(&str, &str)] = &[
-    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+/// Filter lists fetched and cached under the app data dir, with ordered
+/// mirrors tried in turn. `easylist.to` can drop TLS mid-response on some
+/// networks (surfaced by ureq as `io: unexpected end of file`), while
+/// `easylist-downloads.adblockplus.org` serves the same official EasyList /
+/// EasyPrivacy files. Keeping both orders covers either network.
+pub const RULE_LISTS: &[(&str, &[&str])] = &[
+    (
+        "easylist.txt",
+        &[
+            "https://easylist-downloads.adblockplus.org/easylist.txt",
+            "https://easylist.to/easylist/easylist.txt",
+        ],
+    ),
     (
         "easyprivacy.txt",
-        "https://easylist.to/easylist/easyprivacy.txt",
+        &[
+            "https://easylist-downloads.adblockplus.org/easyprivacy.txt",
+            "https://easylist.to/easylist/easyprivacy.txt",
+        ],
     ),
     // AdGuard Chinese filter (id 224) includes EasyList China.
     (
         "adguard-chinese.txt",
-        "https://filters.adtidy.org/extension/ublock/filters/224.txt",
+        &["https://filters.adtidy.org/extension/ublock/filters/224.txt"],
     ),
 ];
 
@@ -842,7 +855,7 @@ fn extract_generic_selectors(text: &str, out: &mut HashSet<String>) {
 
 /// Download rule lists (and scriptlet resources) when the cache is missing
 /// or older than 7 days. Runs on a background thread; failures keep the
-/// previous cache. New rules apply from the next app start.
+/// previous cache. Completed downloads are hot-swapped into the running engine.
 pub fn refresh_rules_in_background() {
     std::thread::spawn(|| {
         let dir = data_dir();
@@ -850,13 +863,13 @@ pub fn refresh_rules_in_background() {
             return;
         }
         let mut updated = false;
-        for (name, url) in RULE_LISTS {
-            updated |= download_if_stale(&dir, name, url, |text| {
+        for (name, urls) in RULE_LISTS {
+            updated |= download_if_stale(&dir, name, urls, |text| {
                 text.len() > 50_000 && text.contains("Adblock")
             });
         }
         let (name, url) = SCRIPTLET_RESOURCES;
-        updated |= download_if_stale(&dir, name, url, |text| {
+        updated |= download_if_stale(&dir, name, &[url], |text| {
             text.len() > 5_000 && text.contains("/// ")
         });
         if updated {
@@ -868,7 +881,15 @@ pub fn refresh_rules_in_background() {
     });
 }
 
-fn download_if_stale(dir: &Path, name: &str, url: &str, valid: impl Fn(&str) -> bool) -> bool {
+/// Try each mirror in order until one yields a valid, complete body. Only a
+/// validated response replaces the cache atomically; errors from every mirror
+/// are reported together if all fail.
+fn download_if_stale(
+    dir: &Path,
+    name: &str,
+    urls: &[&str],
+    valid: impl Fn(&str) -> bool,
+) -> bool {
     let path = dir.join(name);
     let fresh = std::fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -881,23 +902,38 @@ fn download_if_stale(dir: &Path, name: &str, url: &str, valid: impl Fn(&str) -> 
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .build()
         .new_agent();
-    match agent.get(url).call() {
-        Ok(mut resp) => {
-            if let Ok(text) = resp.body_mut().read_to_string() {
-                if valid(&text) {
-                    let tmp = dir.join(format!("{name}.tmp"));
-                    if std::fs::write(&tmp, &text).is_ok()
-                        && std::fs::rename(&tmp, &path).is_ok()
-                    {
-                        return true;
-                    }
-                } else {
-                    eprintln!("pinea: adblock rule download {name} rejected (unexpected content)");
+    let mut errors = Vec::new();
+    for &url in urls {
+        let text = match agent.get(url).call() {
+            Ok(mut resp) => match resp.body_mut().read_to_string() {
+                Ok(text) => text,
+                Err(e) => {
+                    errors.push(format!("{url}: {e}"));
+                    continue;
                 }
+            },
+            Err(e) => {
+                errors.push(format!("{url}: {e}"));
+                continue;
             }
+        };
+        if !valid(&text) {
+            errors.push(format!(
+                "{url}: rejected (unexpected content, {} bytes)",
+                text.len()
+            ));
+            continue;
         }
-        Err(e) => eprintln!("pinea: adblock rule download {name} failed: {e}"),
+        let tmp = dir.join(format!("{name}.tmp"));
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            return true;
+        }
+        errors.push(format!("{url}: failed to write cache"));
     }
+    eprintln!(
+        "pinea: adblock rule download {name} failed: {}",
+        errors.join("; ")
+    );
     false
 }
 

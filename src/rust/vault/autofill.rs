@@ -14,6 +14,9 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 const CANDIDATE_TTL_MS: i64 = 120_000;
+/// 页面内提示在跨文档跳转（如 SSO 登录后 `location.replace`）时会随旧文档销毁，
+/// 新文档加载后在这个时间窗内重新展示同一待确认项。
+const REPLAY_TTL_MS: i64 = 120_000;
 
 #[derive(Deserialize, Default)]
 struct VaultBridgeMsg {
@@ -265,14 +268,6 @@ pub fn maybe_prompt_save(shell: &Shell, tab_id: &str) {
             core.vault.candidates.remove(tab_id);
             return;
         }
-        if core
-            .vault
-            .pending_saves
-            .values()
-            .any(|p| p.tab_id == tab_id && p.host == c.host && p.username == c.username)
-        {
-            return;
-        }
         let domain = match normalize_site(&c.host) {
             Ok(d) => d,
             Err(_) => {
@@ -293,16 +288,39 @@ pub fn maybe_prompt_save(shell: &Shell, tab_id: &str) {
             }
         }
         let status = core.vault.status();
-        let token = crate::db::new_id("vs");
-        let pending = PendingSave {
-            tab_id: tab_id.to_string(),
-            origin: c.origin.clone(),
-            host: c.host.clone(),
-            username: c.username.clone(),
-            password: c.password.clone(),
-            at: now,
+        let prompt_host = tab_host(&core, tab_id).unwrap_or_else(|| c.host.clone());
+        // 同一标签同站点的旧待确认项：提示可能已随上一次页面跳转销毁（跨域 SSO
+        // 登录成功后 `location.replace` 会整个换掉文档），这里用本次输入的密码
+        // 刷新它并重新展示，而不是静默丢弃导致之后再登录也弹不出来。
+        let reuse = core
+            .vault
+            .pending_saves
+            .iter()
+            .filter(|(_, p)| p.tab_id == tab_id && p.host == c.host && p.username == c.username)
+            .max_by_key(|(_, p)| p.at)
+            .map(|(k, _)| k.clone());
+        let token = if let Some(token) = reuse {
+            if let Some(p) = core.vault.pending_saves.get_mut(&token) {
+                p.origin = c.origin.clone();
+                p.password = c.password.clone();
+                p.at = now;
+                p.prompt_host = prompt_host;
+            }
+            token
+        } else {
+            let token = crate::db::new_id("vs");
+            let pending = PendingSave {
+                tab_id: tab_id.to_string(),
+                origin: c.origin.clone(),
+                host: c.host.clone(),
+                username: c.username.clone(),
+                password: c.password.clone(),
+                at: now,
+                prompt_host,
+            };
+            core.vault.pending_saves.insert(token.clone(), pending);
+            token
         };
-        core.vault.pending_saves.insert(token.clone(), pending);
         core.vault.candidates.remove(tab_id);
         let payload = serde_json::json!({
             "token": token,
@@ -316,10 +334,22 @@ pub fn maybe_prompt_save(shell: &Shell, tab_id: &str) {
         (payload, tab_id.to_string())
     };
     let (payload, target_tab) = prepared;
-    if let Ok(payload) = serde_json::to_string(&payload) {
+    show_prompt(shell, &target_tab, &payload);
+}
+
+/// 标签当前文档主机（只取 Rust 侧记录的地址）。
+fn tab_host(core: &crate::browser::Core, tab_id: &str) -> Option<String> {
+    core.tabs
+        .get(tab_id)
+        .and_then(|t| url::Url::parse(&t.current_url).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+fn show_prompt(shell: &Shell, tab_id: &str, payload: &serde_json::Value) {
+    if let Ok(payload) = serde_json::to_string(payload) {
         browser::eval_in_tab(
             shell,
-            &target_tab,
+            tab_id,
             &format!(
                 "window.__qzVault && window.__qzVault.showSave && window.__qzVault.showSave({})",
                 payload
@@ -328,23 +358,63 @@ pub fn maybe_prompt_save(shell: &Shell, tab_id: &str) {
     }
 }
 
-/// 标签加载完成时调用：只有存在刚输入过的凭据候选时才让页面回报表单状态。
+/// 标签加载完成时调用：存在刚输入过的凭据候选时让页面回报表单状态；
+/// 存在待确认的保存提示时在新文档里重新展示（提示卡随旧文档销毁后补回来）。
 pub fn on_tab_loaded(shell: &Shell, tab_id: &str) {
     let now = crate::db::now_ms();
-    let want = {
+    let (want, replay) = {
         let st = shell.state();
-        let core = st.0.lock().unwrap();
+        let mut core = st.0.lock().unwrap();
         if core.tabs.get(tab_id).map(|t| t.incognito).unwrap_or(true) {
-            false
-        } else {
-            core.vault
-                .candidates
-                .get(tab_id)
-                .map(|c| now - c.at <= CANDIDATE_TTL_MS)
-                .unwrap_or(false)
+            return;
         }
+        let want = core
+            .vault
+            .candidates
+            .get(tab_id)
+            .map(|c| now - c.at <= CANDIDATE_TTL_MS)
+            .unwrap_or(false);
+        let mut replay = None;
+        if let Some(host) = tab_host(&core, tab_id) {
+            let token = core
+                .vault
+                .pending_saves
+                .iter()
+                .filter(|(_, p)| p.tab_id == tab_id && now - p.at <= REPLAY_TTL_MS)
+                .max_by_key(|(_, p)| p.at)
+                .map(|(k, _)| k.clone());
+            if let Some(token) = token {
+                let status = core.vault.status();
+                let pending = core.vault.pending_saves.get(&token).cloned();
+                if let Some(p) = pending {
+                    let domain = normalize_site(&p.host).unwrap_or_default();
+                    let update = status.unlocked
+                        && core
+                            .vault
+                            .find_entry(&domain, &p.username)
+                            .ok()
+                            .flatten()
+                            .is_some();
+                    if let Some(item) = core.vault.pending_saves.get_mut(&token) {
+                        item.prompt_host = host;
+                    }
+                    replay = Some(serde_json::json!({
+                        "token": token,
+                        "mode": if update { "update" } else { "save" },
+                        "origin": p.origin,
+                        "host": p.host,
+                        "username": p.username,
+                        "locked": !status.unlocked,
+                        "canOsUnlock": status.os_unlock,
+                    }));
+                }
+            }
+        }
+        (want, replay)
     };
-    if want {
+    if let Some(payload) = replay {
+        show_prompt(shell, tab_id, &payload);
+    } else if want {
         browser::eval_in_tab(
             shell,
             tab_id,
@@ -364,14 +434,15 @@ pub fn prune_stale(shell: &Shell) {
     core.vault.pending_saves.retain(|_, p| now - p.at <= 10 * 60_000);
 }
 
-/// 校验 token 属于该标签当前页面（主机一致），防止跨站伪造保存回复。
+/// 校验 token 属于该标签、且来自展示提示的那个文档（主机一致），
+/// 防止跨站伪造保存回复；跨域跳转后 `prompt_host` 会随重放更新到新文档。
 fn token_matches(shell: &Shell, tab_id: &str, host: &str, token: &str) -> bool {
     let st = shell.state();
     let core = st.0.lock().unwrap();
     core.vault
         .pending_saves
         .get(token)
-        .map(|p| p.tab_id == tab_id && p.host == host)
+        .map(|p| p.tab_id == tab_id && p.prompt_host == host)
         .unwrap_or(false)
 }
 
@@ -396,7 +467,7 @@ fn handle_save_action(shell: &Shell, tab_id: &str, host: &str, msg: &VaultBridge
             .vault
             .pending_saves
             .get(&msg.token)
-            .map(|p| p.tab_id == tab_id && p.host == host)
+            .map(|p| p.tab_id == tab_id && p.prompt_host == host)
             .unwrap_or(false)
         {
             core.vault.pending_saves.remove(&msg.token);
