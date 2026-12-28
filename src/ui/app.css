@@ -963,19 +963,24 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
   height: 2px;
   overflow: hidden;
   opacity: 0;
+  visibility: hidden;
   transition: opacity 0.2s ease;
   pointer-events: none;
 }
-.progress.on { opacity: 1; }
+.progress.on { opacity: 1; visibility: visible; }
 .progress::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 34%;
   background: linear-gradient(90deg, transparent, var(--pine), transparent);
-  animation: progressSlide 1.1s ease-in-out infinite;
+  transform: translateX(-100%);
 }
+/* 仅加载中才跑动画：隐藏时 animation 仍以 60fps 驱动 layout（left 动画无法
+   合成），会让外壳 UI renderer 常驻 5–8% CPU。 */
+.progress.on::after { animation: progressSlide 1.1s ease-in-out infinite; }
 
 /* find bar */
 .findbar {
@@ -1292,6 +1297,7 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .b-set-row .b-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .b-skip { flex: none; padding: 1px 8px; border-radius: 99px; background: var(--line); color: var(--muted); font-size: 11px; font-weight: 600; }
 .b-set-row.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+.sync-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .seg-pick {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -1543,7 +1549,7 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .palette, .modal, .confirm { animation-name: popCenter; }
 @keyframes popCenter { from { opacity: 0; transform: translateX(-50%) translateY(6px) scale(0.98); } to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); } }
 @keyframes slideIn { from { transform: translateX(24px); opacity: 0.4; } to { transform: translateX(0); opacity: 1; } }
-@keyframes progressSlide { 0% { left: -34%; } 100% { left: 100%; } }
+@keyframes progressSlide { 0% { transform: translateX(-100%); } 100% { transform: translateX(294.1%); } }
 @keyframes toastIn { from { opacity: 0; transform: translateY(8px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @keyframes toastOut { to { opacity: 0; transform: translateY(6px) scale(0.97); } }
 

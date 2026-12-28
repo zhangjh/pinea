@@ -235,5 +235,156 @@
    "reclaim_ratio": 0.081,
    "tabs_after_hide": 12
   }
+ },
+ "windows": {
+  "date": "2026-12-28",
+  "machine": "13th Gen Intel(R) Core(TM) i5-1335U, 12 logical cores / 16GB, Windows 10.0 build 26200",
+  "engines": "WebView2 runtime 159.0.4402.78, Chrome 159.0.8154.113",
+  "metric": "USS MB (psutil memory_full_info().uss, private working set equivalent) for process tree; WebView2 children by main-process tree + cmdline data-dir marker; CPU% = user+system seconds delta (100% = 1 core)",
+  "power_state": "AC Power",
+  "note": "Single run per scenario. Windows real-machine scope; USS = psutil memory_full_info().uss (unique set size, private-working-set equivalent), RSS and commit also recorded in results.json; WebView2 children attributed by main-process tree plus msedgewebview2.exe cmdline data-dir marker; Chrome attributed by descendants of the launched browser process; both WebView2 and Chrome launched with --no-sandbox (same as Linux/macOS bench, required under nested sandbox); 30 origins use 127.0.0.1..127.0.0.30 (Windows routes 127.0.0.0/8); Pinea data isolated via APPDATA/LOCALAPPDATA overrides. See bench/README.md.",
+  "idle": {
+   "baseline_uss_mb": 173.3,
+   "idle60_uss_mb": 158.3,
+   "idle_cpu_pct": 8.75,
+   "main_cpu_pct": 1.07,
+   "shell_ui_cpu_pct": 5.29,
+   "webview_browser_cpu_pct": 1.22,
+   "other_renderers_cpu_pct": 0.0,
+   "gpu_utility_cpu_pct": 1.18,
+   "window_s": 60.0
+  },
+  "pinea30": {
+   "baseline": {
+    "loaded": 0,
+    "live": 0,
+    "warm": 0,
+    "cold": 0,
+    "archived": 0,
+    "panel_mb": 500,
+    "uss_mb": 175.1,
+    "procs": 7
+   },
+   "opened30": {
+    "loaded": 7,
+    "live": 7,
+    "warm": 0,
+    "cold": 23,
+    "archived": 0,
+    "panel_mb": 1456,
+    "uss_mb": 706.2,
+    "procs": 14
+   },
+   "idle150": {
+    "loaded": 6,
+    "live": 1,
+    "warm": 5,
+    "cold": 24,
+    "archived": 0,
+    "panel_mb": 778,
+    "uss_mb": 352.4,
+    "procs": 13
+   },
+   "after-restore": {
+    "loaded": 7,
+    "live": 7,
+    "warm": 0,
+    "cold": 23,
+    "archived": 0,
+    "panel_mb": 1502,
+    "uss_mb": 729.1,
+    "procs": 14
+   },
+   "restore_peak_uss_mb": 809.8,
+   "restore_p50_s": 0.3,
+   "restore_latency_s": [
+    0.26,
+    0.4,
+    0.27,
+    0.26,
+    0.33,
+    0.27,
+    0.29,
+    0.34,
+    0.39,
+    0.3,
+    0.31,
+    0.33,
+    0.28,
+    0.32,
+    0.3,
+    0.29,
+    0.27,
+    0.33,
+    0.3,
+    0.36,
+    0.3,
+    0.35,
+    0.37,
+    0.39
+   ]
+  },
+  "pinea_runaway": {
+   "baseline_uss_mb": 249.8,
+   "fg70_uss_mb": 1350.6,
+   "hidden200_uss_mb": 211.0,
+   "reclaim_ratio": 0.844,
+   "loaded_hidden": 1
+  },
+  "chrome30-max": {
+   "samples_uss_mb": {
+    "baseline": {
+     "uss_mb": 196.6,
+     "procs": 11
+    },
+    "opened30": {
+     "uss_mb": 2306.5,
+     "procs": 38
+    },
+    "idle30": {
+     "uss_mb": 2283.4,
+     "procs": 38
+    },
+    "idle60": {
+     "uss_mb": 2283.8,
+     "procs": 38
+    },
+    "idle90": {
+     "uss_mb": 3392.6,
+     "procs": 38
+    },
+    "idle120": {
+     "uss_mb": 2881.5,
+     "procs": 38
+    },
+    "idle150": {
+     "uss_mb": 3287.6,
+     "procs": 38
+    },
+    "after-restore": {
+     "uss_mb": 1846.0,
+     "procs": 38
+    }
+   },
+   "tabs_after_idle": 31,
+   "restore_p50_s": null,
+   "pref_performance_tuning": {
+    "high_efficiency_mode": {
+     "aggressiveness": 2,
+     "state": 2,
+     "time_before_discard_in_minutes": 2
+    },
+    "last_battery_use": {
+     "timestamp": "13442910836083868"
+    }
+   }
+  },
+  "chrome_runaway_memory_saver_max": {
+   "baseline_uss_mb": 211.0,
+   "fg70_uss_mb": 1384.4,
+   "hidden200_uss_mb": 1432.6,
+   "reclaim_ratio": -0.035,
+   "tabs_after_hide": 12
+  }
  }
 }
