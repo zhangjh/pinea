@@ -1,8 +1,11 @@
 //! AI 接入通道（P1-1 最小闭环，design.md §9.1）。
 //!
-//! - BYOK：OpenAI 兼容接口（`/chat/completions`，流式 SSE），Base URL 可配
-//!   （OpenAI / DeepSeek / 通义等兼容端点）；API Key 经 `secret.rs` 存系统
-//!   钥匙串（macOS）或 DPAPI 密文（Windows），不进 SQLite 明文、同步与日志。
+//! - BYOK：Base URL 可配，按地址自动选择协议：
+//!   - OpenAI 兼容接口（`/chat/completions`，`Authorization: Bearer`）；
+//!   - Gemini 原生 Interactions API（`/interactions`，`x-goog-api-key`，
+//!     step 事件流）。`.../v1beta/openai` 仍走 OpenAI 兼容通道。
+//!   API Key 经 `secret.rs` 存系统钥匙串（macOS）或 DPAPI 密文（Windows），
+//!   不进 SQLite 明文、同步与日志。
 //! - 计费来源抽象：`BillingSource` 预留 BYOK 与订阅额度（P1-5）两种来源，
 //!   调用层只按枚举记账；订阅分支待 P1-5 落地。
 //! - 用量统计：`ai_usage` 逐次记账，token 只取服务端上报的 `usage`（未上报
@@ -16,6 +19,7 @@ use crate::secret;
 use crate::shell::Shell;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
@@ -35,6 +39,8 @@ pub struct AiConfig {
     pub enabled: bool,
     pub base_url: String,
     pub model: String,
+    /// 页面上下文开关（P1-3）：关闭后不读取当前页正文/选中文本，划词动作也不可用。
+    pub context_enabled: bool,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -43,6 +49,7 @@ pub struct AiConfigPatch {
     pub enabled: Option<bool>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub context_enabled: Option<bool>,
 }
 
 impl AiConfig {
@@ -57,6 +64,9 @@ impl AiConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            context_enabled: get_setting(db, "ai_context_enabled")
+                .map(|v| v != "0")
+                .unwrap_or(true),
         }
     }
 
@@ -71,13 +81,16 @@ impl AiConfig {
             Some(v) => normalize_model(v)?,
             None => cur.model,
         };
+        let context_enabled = patch.context_enabled.unwrap_or(cur.context_enabled);
         set_setting(db, "ai_enabled", if enabled { "1" } else { "0" })?;
         set_setting(db, "ai_base_url", &base_url)?;
         set_setting(db, "ai_model", &model)?;
+        set_setting(db, "ai_context_enabled", if context_enabled { "1" } else { "0" })?;
         Ok(AiConfig {
             enabled,
             base_url,
             model,
+            context_enabled,
         })
     }
 }
@@ -192,6 +205,7 @@ pub fn record_usage(
 #[derive(Serialize, Clone, Debug)]
 pub struct AiStatus {
     pub enabled: bool,
+    pub context_enabled: bool,
     pub base_url: String,
     pub model: String,
     pub key_configured: bool,
@@ -213,6 +227,7 @@ fn build_status(
     let sum = usage_summary(db);
     AiStatus {
         enabled: cfg.enabled,
+        context_enabled: cfg.context_enabled,
         base_url: cfg.base_url.clone(),
         model: cfg.model.clone(),
         key_configured: key.map(|k| !k.trim().is_empty()).unwrap_or(false),
@@ -306,10 +321,69 @@ pub struct ChatDone {
     pub model: String,
 }
 
-/// 把配置的 Base URL 规范成 `/chat/completions` 端点：已带完整路径时原样使用，
-/// 否则拼上路径（兼容用户只填 `https://host/v1` 或填完整端点两种写法）。
+/// 测试连接的临时表单值：只用于本次请求，不写 settings、不保存 Key。
+/// 未传或为空的字段回退到已保存配置（Key 未传时回退到系统密钥存储）。
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnection {
+    pub key: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+}
+
+/// 接口协议：OpenAI 兼容 Chat Completions，或 Gemini 原生 Interactions API。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    OpenAi,
+    Gemini,
+}
+
+/// 根据 Base URL 判定协议：
+/// - 路径以 `/interactions` 结尾，或主机为 Gemini 官方域名且路径不含 `/openai`
+///   → Gemini 原生（`.../v1beta`、`.../v1beta/interactions` 均可直接填）；
+/// - 其余按 OpenAI 兼容处理（含 `.../v1beta/openai`、`.../chat/completions`）。
+pub fn protocol_for(base_url: &str) -> Protocol {
+    let b = base_url.trim().trim_end_matches('/');
+    let lower = b.to_ascii_lowercase();
+    if lower.ends_with("/interactions") {
+        return Protocol::Gemini;
+    }
+    if lower.ends_with("/openai") || lower.contains("/openai/") {
+        return Protocol::OpenAi;
+    }
+    let gemini_host = url::Url::parse(b)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|h| {
+            h == "generativelanguage.googleapis.com" || h == "aiplatform.googleapis.com"
+        })
+        .unwrap_or(false);
+    if gemini_host {
+        Protocol::Gemini
+    } else {
+        Protocol::OpenAi
+    }
+}
+
+/// 把配置的 Base URL 规范成实际请求端点：
+/// - OpenAI 兼容：补 `/chat/completions`（已带完整路径时原样使用）；
+/// - Gemini 原生：补 `/interactions`；裸域名（无路径）补 `/v1beta/interactions`。
 pub fn endpoint(base_url: &str) -> String {
     let b = base_url.trim().trim_end_matches('/');
+    if protocol_for(b) == Protocol::Gemini {
+        if b.to_ascii_lowercase().ends_with("/interactions") {
+            return b.to_string();
+        }
+        let empty_path = url::Url::parse(b)
+            .ok()
+            .map(|u| u.path().trim_matches('/').is_empty())
+            .unwrap_or(false);
+        return if empty_path {
+            format!("{b}/v1beta/interactions")
+        } else {
+            format!("{b}/interactions")
+        };
+    }
     if b.ends_with("/chat/completions") {
         b.to_string()
     } else {
@@ -328,6 +402,37 @@ pub fn request_body(model: &str, messages: &[ChatMessage]) -> serde_json::Value 
         "stream": true,
         "stream_options": { "include_usage": true }
     })
+}
+
+/// Gemini Interactions API 请求体：`system` 消息合并进 `system_instruction`，
+/// 其余消息映射为无状态 `input` 历史（`user_input` / `model_output`）。
+/// 固定 `store: false`：不把页面正文与对话留在服务商侧（对应隐私承诺）。
+pub fn gemini_request_body(model: &str, messages: &[ChatMessage]) -> serde_json::Value {
+    let mut system: Vec<&str> = Vec::new();
+    let mut input: Vec<serde_json::Value> = Vec::new();
+    for m in messages {
+        match m.role.as_str() {
+            "system" => system.push(m.content.as_str()),
+            "assistant" => input.push(serde_json::json!({
+                "type": "model_output",
+                "content": [{ "type": "text", "text": m.content }]
+            })),
+            _ => input.push(serde_json::json!({
+                "type": "user_input",
+                "content": [{ "type": "text", "text": m.content }]
+            })),
+        }
+    }
+    let mut body = serde_json::json!({
+        "model": model,
+        "input": input,
+        "stream": true,
+        "store": false,
+    });
+    if !system.is_empty() {
+        body["system_instruction"] = serde_json::Value::String(system.join("\n\n"));
+    }
+    body
 }
 
 #[derive(Debug, PartialEq)]
@@ -361,13 +466,7 @@ pub fn parse_sse_line(line: &str) -> Vec<SseEvent> {
         return out;
     };
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-        let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| err.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| err.to_string());
-        out.push(SseEvent::Error(msg));
+        out.push(SseEvent::Error(error_text_from_value(err)));
         return out;
     }
     if let Some(content) = v
@@ -390,6 +489,112 @@ pub fn parse_sse_line(line: &str) -> Vec<SseEvent> {
                 completion_tokens: c,
             });
         }
+    }
+    out
+}
+
+fn error_text_from_value(err: &serde_json::Value) -> String {
+    err.get("message")
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| err.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| err.to_string())
+}
+
+/// 解析 Gemini Interactions API 的一行 SSE。
+/// 流按 step 组织：`step.start` 标记该 index 的 step 类型，`step.delta` 携带
+/// 增量；只采纳 `model_output` step 的 `text` 增量（thought / thought_signature
+/// 丢弃）。`interaction.completed` 的 usage 取 `total_input_tokens` 与
+/// `total_output_tokens`（`total_thought_tokens` 单列，不并入输出，保持服务端
+/// 上报口径）；`[DONE]` 结束。`event:` 行本身忽略，一切以数据里的
+/// `event_type` 为准。
+pub fn parse_gemini_sse_line(
+    line: &str,
+    step_types: &mut HashMap<i64, String>,
+) -> Vec<SseEvent> {
+    let mut out = Vec::new();
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return out;
+    };
+    let data = rest.trim();
+    if data.is_empty() {
+        return out;
+    }
+    if data == "[DONE]" {
+        out.push(SseEvent::Done);
+        return out;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+        return out;
+    };
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        out.push(SseEvent::Error(error_text_from_value(err)));
+        return out;
+    }
+    let event = v.get("event_type").and_then(|x| x.as_str()).unwrap_or("");
+    let index = v.get("index").and_then(|x| x.as_i64());
+    match event {
+        "step.start" => {
+            if let (Some(i), Some(kind)) = (
+                index,
+                v.get("step")
+                    .and_then(|s| s.get("type"))
+                    .and_then(|t| t.as_str()),
+            ) {
+                step_types.insert(i, kind.to_string());
+            }
+        }
+        "step.stop" => {
+            if let Some(i) = index {
+                step_types.remove(&i);
+            }
+        }
+        "step.delta" => {
+            let Some(delta) = v.get("delta") else {
+                return out;
+            };
+            if delta.get("type").and_then(|x| x.as_str()) != Some("text") {
+                return out;
+            }
+            if let Some(kind) = index.and_then(|i| step_types.get(&i)) {
+                if kind != "model_output" {
+                    return out;
+                }
+            }
+            if let Some(text) = delta.get("text").and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    out.push(SseEvent::Delta(text.to_string()));
+                }
+            }
+        }
+        "interaction.completed" => {
+            if let Some(u) = v.get("interaction").and_then(|i| i.get("usage")) {
+                let p = u
+                    .get("total_input_tokens")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                let c = u
+                    .get("total_output_tokens")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                if p > 0 || c > 0 {
+                    out.push(SseEvent::Usage {
+                        prompt_tokens: p,
+                        completion_tokens: c,
+                    });
+                }
+            }
+        }
+        "interaction.failed" | "error" => {
+            let msg = v
+                .get("interaction")
+                .and_then(|i| i.get("error"))
+                .map(error_text_from_value)
+                .unwrap_or_else(|| "Gemini 返回失败状态".to_string());
+            out.push(SseEvent::Error(msg));
+        }
+        _ => {}
     }
     out
 }
@@ -420,11 +625,13 @@ fn validate_messages(messages: &[ChatMessage]) -> Result<(), String> {
 
 fn extract_error_message(body: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let e = v.get("error")?;
-    if let Some(m) = e.get("message").and_then(|x| x.as_str()) {
-        return Some(m.to_string());
-    }
-    e.as_str().map(|s| s.to_string())
+    // Google API 的出错响应有时是数组包裹：[{ "error": { ... } }]。
+    let root = match v.as_array() {
+        Some(items) => items.iter().find(|x| x.get("error").is_some_and(|e| !e.is_null()))?,
+        None => &v,
+    };
+    let e = root.get("error").filter(|e| !e.is_null())?;
+    Some(error_text_from_value(e))
 }
 
 fn http_error_message(code: u16, body: &str) -> String {
@@ -438,6 +645,9 @@ fn http_error_message(code: u16, body: &str) -> String {
     });
     match code {
         401 => format!("API Key 无效或已过期（401）：{detail}"),
+        400 if detail.to_ascii_lowercase().contains("api key") => {
+            format!("API Key 无效或已过期（400）：{detail}")
+        }
         403 => format!("没有访问权限（403）：{detail}"),
         404 => format!("接口地址不存在（404），请检查 Base URL：{detail}"),
         429 => format!("请求被限流或额度不足（429）：{detail}"),
@@ -459,6 +669,74 @@ fn emit_delta(shell: &Shell, stream_id: &str, pending: &mut String) {
 // ---------------------------------------------------------------------------
 // 流式对话
 // ---------------------------------------------------------------------------
+
+struct StreamOutcome {
+    text: String,
+    usage: Option<(i64, i64)>,
+}
+
+/// 发送流式请求并逐行解析 SSE。HTTP 层与协议层解耦：`parse_line` 决定如何把
+/// 一行 SSE 变成事件（OpenAI 兼容 / Gemini 原生），`on_delta` 负责增量展示。
+fn post_stream(
+    url: &str,
+    auth_name: &str,
+    auth_value: &str,
+    body_str: &str,
+    mut parse_line: impl FnMut(&str) -> Vec<SseEvent>,
+    mut on_delta: impl FnMut(&str),
+) -> Result<StreamOutcome, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut resp = agent
+        .post(url)
+        .header(auth_name, auth_value)
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .send(body_str)
+        .map_err(|e| format!("请求失败：{e}"))?;
+
+    let code = resp.status().as_u16();
+    if code != 200 {
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        return Err(http_error_message(code, &text));
+    }
+
+    let mut reader = BufReader::new(resp.body_mut().as_reader());
+    let mut line = String::new();
+    let mut text = String::new();
+    let mut usage: Option<(i64, i64)> = None;
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => return Err(format!("读取流式响应中断：{e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        for ev in parse_line(&line) {
+            match ev {
+                SseEvent::Delta(d) => {
+                    text.push_str(&d);
+                    on_delta(&d);
+                }
+                SseEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                } => usage = Some((prompt_tokens, completion_tokens)),
+                SseEvent::Error(msg) => return Err(format!("模型返回错误：{msg}")),
+                SseEvent::Done => return Ok(StreamOutcome { text, usage }),
+            }
+        }
+    }
+    Ok(StreamOutcome { text, usage })
+}
 
 /// 流式对话：增量经 `ai-stream` 事件推送（`{stream_id, delta}`），结束时返回
 /// 汇总（文本 + 服务端上报的 token 用量）。失败返回可展示的错误文案（不含
@@ -490,92 +768,114 @@ pub fn chat(
     let key = key
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| "尚未配置 API Key，请先在设置中填写".to_string())?;
-    validate_messages(&messages)?;
+    stream_chat(shell, stream_id, &messages, &feature, &cfg.base_url, &cfg.model, &key)
+}
 
-    let url = endpoint(&cfg.base_url);
-    let body = request_body(&cfg.model, &messages);
+/// 测试连接：用表单当前值发一条测试消息并记用量，但**不保存**任何设置或 Key。
+/// 测试是显式动作，不要求「启用 AI 助手」已保存为开启。
+pub fn test_connection(
+    shell: &Shell,
+    stream_id: &str,
+    over: TestConnection,
+) -> Result<ChatDone, String> {
+    let (cfg, stored_key) = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        let cfg = AiConfig::load(&core.db);
+        let key = secret::get_secret(&core.db, SECRET_NAME)?;
+        (cfg, key)
+    };
+    let given_key = over
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    let key = match given_key {
+        Some(k) => k,
+        None => stored_key
+            .filter(|k| !k.trim().is_empty())
+            .ok_or_else(|| "尚未配置 API Key，请先在设置中填写".to_string())?,
+    };
+    let base_url = match over.base_url.as_deref() {
+        Some(v) => normalize_base_url(v)?,
+        None => cfg.base_url,
+    };
+    let model = match over.model.as_deref() {
+        Some(v) => normalize_model(v)?,
+        None => cfg.model,
+    };
+    let messages = vec![ChatMessage {
+        role: "user".into(),
+        content: "请用一句话回复「连接正常」。".into(),
+    }];
+    stream_chat(shell, stream_id, &messages, "test", &base_url, &model, &key)
+}
+
+/// 按给定配置发起一次流式对话并记账：`chat` 与 `test_connection` 共用。
+fn stream_chat(
+    shell: &Shell,
+    stream_id: &str,
+    messages: &[ChatMessage],
+    feature: &str,
+    base_url: &str,
+    model: &str,
+    key: &str,
+) -> Result<ChatDone, String> {
+    validate_messages(messages)?;
+
+    let proto = protocol_for(base_url);
+    let url = endpoint(base_url);
+    let (body, auth_name, auth_value) = match proto {
+        Protocol::OpenAi => (
+            request_body(model, messages),
+            "Authorization",
+            format!("Bearer {key}"),
+        ),
+        Protocol::Gemini => (
+            gemini_request_body(model, messages),
+            "x-goog-api-key",
+            key.to_string(),
+        ),
+    };
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .timeout_recv_body(Some(Duration::from_secs(300)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-
-    let mut resp = agent
-        .post(&url)
-        .header("Authorization", &format!("Bearer {key}"))
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .send(body_str)
-        .map_err(|e| format!("请求失败：{e}"))?;
-
-    let code = resp.status().as_u16();
-    if code != 200 {
-        let text = resp.body_mut().read_to_string().unwrap_or_default();
-        return Err(http_error_message(code, &text));
-    }
-
-    let mut reader = BufReader::new(resp.body_mut().as_reader());
-    let mut line = String::new();
-    let mut text = String::new();
     let mut pending = String::new();
     let mut last_flush = Instant::now();
-    let mut usage: Option<(i64, i64)> = None;
-    let mut saw_done = false;
-    loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(e) => {
+    let mut gemini_steps: HashMap<i64, String> = HashMap::new();
+    let res = post_stream(
+        &url,
+        auth_name,
+        &auth_value,
+        &body_str,
+        |line| match proto {
+            Protocol::OpenAi => parse_sse_line(line),
+            Protocol::Gemini => parse_gemini_sse_line(line, &mut gemini_steps),
+        },
+        |d| {
+            pending.push_str(d);
+            if pending.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(80) {
                 emit_delta(shell, stream_id, &mut pending);
-                return Err(format!("读取流式响应中断：{e}"));
+                last_flush = Instant::now();
             }
-        };
-        if n == 0 {
-            break;
-        }
-        for ev in parse_sse_line(&line) {
-            match ev {
-                SseEvent::Delta(d) => {
-                    text.push_str(&d);
-                    pending.push_str(&d);
-                    if pending.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(80) {
-                        emit_delta(shell, stream_id, &mut pending);
-                        last_flush = Instant::now();
-                    }
-                }
-                SseEvent::Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                } => usage = Some((prompt_tokens, completion_tokens)),
-                SseEvent::Error(msg) => {
-                    emit_delta(shell, stream_id, &mut pending);
-                    return Err(format!("模型返回错误：{msg}"));
-                }
-                SseEvent::Done => saw_done = true,
-            }
-        }
-        if saw_done {
-            break;
-        }
-    }
+        },
+    );
     emit_delta(shell, stream_id, &mut pending);
+    let outcome = res?;
 
     // 只认服务端 usage；未上报时记 0，不做字符估算。
-    let (prompt_tokens, completion_tokens) = usage.unwrap_or((0, 0));
+    let (prompt_tokens, completion_tokens) = outcome.usage.unwrap_or((0, 0));
+    let text = outcome.text;
     {
         let st = shell.state();
         let core = st.0.lock().unwrap();
         if let Err(e) = record_usage(
             &core.db,
-            &cfg.model,
+            model,
             prompt_tokens,
             completion_tokens,
             BillingSource::Byok,
-            &feature,
+            feature,
         ) {
             eprintln!("pinea: ai usage record failed: {e}");
         }
@@ -585,7 +885,7 @@ pub fn chat(
         text,
         prompt_tokens,
         completion_tokens,
-        model: cfg.model,
+        model: model.to_string(),
     })
 }
 
@@ -605,6 +905,7 @@ mod tests {
             enabled: true,
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
+            context_enabled: true,
         }
     }
 
@@ -635,6 +936,7 @@ mod tests {
         let cfg = cfg();
         let s = build_status(&db, &cfg, Some("sk-test"), "");
         assert!(s.key_configured);
+        assert!(s.context_enabled);
         assert!(s.key_error.is_empty());
         assert_eq!(s.window_days, USAGE_WINDOW_DAYS);
         assert_eq!(s.calls, 0);
@@ -656,6 +958,7 @@ mod tests {
         assert!(!cur.enabled);
         assert_eq!(cur.base_url, DEFAULT_BASE_URL);
         assert_eq!(cur.model, DEFAULT_MODEL);
+        assert!(cur.context_enabled);
 
         let cfg = AiConfig::save(
             &db,
@@ -663,16 +966,19 @@ mod tests {
                 enabled: Some(true),
                 base_url: Some("https://api.deepseek.com/v1/".into()),
                 model: Some(" deepseek-chat ".into()),
+                context_enabled: Some(false),
             },
         )
         .unwrap();
         assert!(cfg.enabled);
+        assert!(!cfg.context_enabled);
         assert_eq!(cfg.base_url, "https://api.deepseek.com/v1");
         assert_eq!(cfg.model, "deepseek-chat");
 
         let reloaded = AiConfig::load(&db);
         assert_eq!(reloaded.base_url, "https://api.deepseek.com/v1");
         assert_eq!(reloaded.model, "deepseek-chat");
+        assert!(!reloaded.context_enabled);
 
         // 部分更新保留其余字段。
         let cfg = AiConfig::save(
@@ -684,6 +990,7 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.enabled);
+        assert!(!cfg.context_enabled);
         assert_eq!(cfg.model, "deepseek-reasoner");
 
         assert!(AiConfig::save(
@@ -839,5 +1146,269 @@ mod tests {
         assert!(http_error_message(429, r#"{"error":{"message":"quota"}}"#).contains("限流"));
         assert!(http_error_message(500, "oops").contains("500"));
         assert!(http_error_message(502, "").contains("响应为空"));
+        // Google 的 JSON 数组错误体：解出 message 而不再把原始 JSON 前缀甩到界面。
+        let google = r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]"#;
+        let msg = http_error_message(400, google);
+        assert!(msg.starts_with("API Key 无效或已过期（400）："));
+        assert!(msg.contains("API key not valid"));
+        assert!(!msg.contains("\"code\""));
+    }
+
+    #[test]
+    fn gemini_endpoint_and_protocol_detection() {
+        use Protocol::{Gemini, OpenAi};
+        assert_eq!(protocol_for("https://api.openai.com/v1"), OpenAi);
+        assert_eq!(protocol_for("https://api.deepseek.com/v1"), OpenAi);
+        assert_eq!(
+            protocol_for("https://generativelanguage.googleapis.com/v1beta/openai"),
+            OpenAi
+        );
+        assert_eq!(
+            endpoint("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            protocol_for("https://generativelanguage.googleapis.com/v1beta/interactions"),
+            Gemini
+        );
+        assert_eq!(
+            endpoint("https://generativelanguage.googleapis.com/v1beta/interactions"),
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        );
+        assert_eq!(
+            endpoint("https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        );
+        assert_eq!(
+            endpoint("https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        );
+        assert_eq!(protocol_for("https://generativelanguage.googleapis.com/v1beta"), Gemini);
+        // 自定义网关只要路径以 /interactions 结尾即走 Gemini 原生协议。
+        assert_eq!(
+            protocol_for("https://gw.example.com/api/google/v1beta/interactions"),
+            Gemini
+        );
+        assert_eq!(
+            endpoint("https://gw.example.com/api/google/v1beta/interactions"),
+            "https://gw.example.com/api/google/v1beta/interactions"
+        );
+        assert_eq!(protocol_for("https://gw.example.com/v1"), OpenAi);
+    }
+
+    #[test]
+    fn gemini_request_body_maps_messages() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "规则一".into(),
+            },
+            ChatMessage {
+                role: "system".into(),
+                content: "规则二".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "问一".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "答一".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "问二".into(),
+            },
+        ];
+        let body = gemini_request_body("gemini-helium", &msgs);
+        assert_eq!(body["model"], "gemini-helium");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["system_instruction"], "规则一\n\n规则二");
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["type"], "user_input");
+        assert_eq!(input[0]["content"][0]["type"], "text");
+        assert_eq!(input[0]["content"][0]["text"], "问一");
+        assert_eq!(input[1]["type"], "model_output");
+        assert_eq!(input[1]["content"][0]["text"], "答一");
+        assert_eq!(input[2]["type"], "user_input");
+        assert_eq!(input[2]["content"][0]["text"], "问二");
+
+        let single = gemini_request_body(
+            "gemini-helium",
+            &[ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+        );
+        assert!(single.get("system_instruction").is_none());
+    }
+
+    #[test]
+    fn gemini_sse_parser_handles_steps_thought_and_usage() {
+        let mut steps: HashMap<i64, String> = HashMap::new();
+        assert_eq!(parse_gemini_sse_line("event: step.start", &mut steps), vec![]);
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"interaction":{"id":"v1_1","status":"in_progress"},"event_type":"interaction.created"}"#,
+                &mut steps
+            ),
+            vec![]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}"#,
+                &mut steps
+            ),
+            vec![]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"index":0,"delta":{"signature":"sig","type":"thought_signature"},"event_type":"step.delta"}"#,
+                &mut steps
+            ),
+            vec![]
+        );
+        // 思考 step 即使带 text 也不输出。
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"index":0,"delta":{"text":"内部推理","type":"text"},"event_type":"step.delta"}"#,
+                &mut steps
+            ),
+            vec![]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}"#,
+                &mut steps
+            ),
+            vec![]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"index":1,"delta":{"text":"你好","type":"text"},"event_type":"step.delta"}"#,
+                &mut steps
+            ),
+            vec![SseEvent::Delta("你好".into())]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"index":1,"delta":{"type":"image"},"event_type":"step.delta"}"#,
+                &mut steps
+            ),
+            vec![]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"index":1,"event_type":"step.stop"}"#,
+                &mut steps
+            ),
+            vec![]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"interaction":{"id":"v1_1","status":"completed","usage":{"total_tokens":346,"total_input_tokens":11,"total_output_tokens":90,"total_thought_tokens":245}},"event_type":"interaction.completed"}"#,
+                &mut steps
+            ),
+            vec![SseEvent::Usage {
+                prompt_tokens: 11,
+                completion_tokens: 90
+            }]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(
+                r#"data: {"interaction":{"status":"failed","error":{"message":"blocked"}},"event_type":"interaction.failed"}"#,
+                &mut steps
+            ),
+            vec![SseEvent::Error("blocked".into())]
+        );
+        assert_eq!(
+            parse_gemini_sse_line(r#"data: {"error":{"message":"bad key"}}"#, &mut steps),
+            vec![SseEvent::Error("bad key".into())]
+        );
+        assert_eq!(
+            parse_gemini_sse_line("data: [DONE]", &mut steps),
+            vec![SseEvent::Done]
+        );
+    }
+
+    #[test]
+    fn post_stream_sends_goog_header_and_parses_gemini_stream() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let mut header_end: Option<usize> = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        for line in head.lines() {
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(h) = header_end {
+                    if buf.len() >= h + content_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&buf).to_string();
+            let req_lower = req.to_ascii_lowercase();
+            assert!(req.starts_with("POST /v1beta/interactions HTTP/1.1"));
+            assert!(req_lower.contains("x-goog-api-key: test-key"));
+            assert!(!req_lower.contains("authorization:"));
+            assert!(req.contains(r#""store":false"#));
+            let sse = concat!(
+                "event: step.start\n",
+                "data: {\"index\":0,\"step\":{\"type\":\"model_output\"},\"event_type\":\"step.start\"}\n\n",
+                "event: step.delta\n",
+                "data: {\"index\":0,\"delta\":{\"text\":\"hello \",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n",
+                "event: step.delta\n",
+                "data: {\"index\":0,\"delta\":{\"text\":\"world\",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n",
+                "event: interaction.completed\n",
+                "data: {\"interaction\":{\"status\":\"completed\",\"usage\":{\"total_input_tokens\":7,\"total_output_tokens\":2}},\"event_type\":\"interaction.completed\"}\n\n",
+                "event: done\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        });
+        let body = r#"{"model":"gemini-helium","input":[{"type":"user_input","content":[{"type":"text","text":"hi"}]}],"stream":true,"store":false}"#;
+        let mut steps: HashMap<i64, String> = HashMap::new();
+        let mut deltas: Vec<String> = Vec::new();
+        let out = post_stream(
+            &format!("http://{addr}/v1beta/interactions"),
+            "x-goog-api-key",
+            "test-key",
+            body,
+            |line| parse_gemini_sse_line(line, &mut steps),
+            |d| deltas.push(d.to_string()),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(deltas, vec!["hello ", "world"]);
+        assert_eq!(out.text, "hello world");
+        assert_eq!(out.usage, Some((7, 2)));
     }
 }

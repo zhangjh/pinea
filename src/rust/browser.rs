@@ -16,6 +16,8 @@ use crate::shell::webview::{self, TabSpec};
 /// child page webviews must use these values multiplied by `Core::ui_zoom`.
 pub const TOPBAR_H: f64 = 48.0;
 pub const SIDEBAR_W: f64 = 288.0;
+/// 右侧 AI 面板宽度（CSS 变量 `--ai-panel-w` 同值，按 ui_zoom 缩放）。
+pub const AI_PANEL_W: f64 = 380.0;
 
 /// Synthetic workspace id for the incognito session. It never appears in the
 /// `workspaces` table; the session and its tabs live only in `Core` memory.
@@ -278,6 +280,8 @@ pub struct Core {
     pub label_map: HashMap<String, String>,
     pub overlay: bool,
     pub sidebar_w: f64,
+    /// 右侧 AI 面板占用的宽度（0 = 面板关闭）；页面 webview 右侧让出该宽度。
+    pub ai_panel_w: f64,
     /// Effective zoom of the shell webview (font-size tier × start-page zoom).
     /// Multiplies TOPBAR_H / SIDEBAR_W when positioning child page webviews.
     pub ui_zoom: f64,
@@ -355,6 +359,7 @@ impl Core {
             label_map: HashMap::new(),
             overlay: false,
             sidebar_w,
+            ai_panel_w: 0.0,
             ui_zoom,
             mem: MemStats::default(),
             mem_budget_mb: 0.0,
@@ -513,6 +518,11 @@ impl Core {
 
 pub fn bounds_for(shell: &Shell, sidebar_w: f64, ui_zoom: f64) -> (f64, f64, f64, f64) {
     let info = shell.window_info();
+    let panel_w = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        core.ai_panel_w
+    };
     let w = info.width;
     let h = info.height;
     let top_h = TOPBAR_H * ui_zoom;
@@ -528,7 +538,7 @@ pub fn bounds_for(shell: &Shell, sidebar_w: f64, ui_zoom: f64) -> (f64, f64, f64
     (
         sidebar_w,
         top_h,
-        (w - sidebar_w).max(120.0),
+        (w - sidebar_w - panel_w).max(120.0),
         (content_h - dock_h).max(120.0),
     )
 }
@@ -973,6 +983,7 @@ pub(crate) fn handle_bridge(shell: &Shell, id: &str, u: &url::Url) {
         Some("perm") => perm::handle_bridge(shell, id, u),
         Some("geo") => perm::handle_geo_bridge(shell, id, u),
         Some("vault") => crate::vault::autofill::handle_bridge(shell, id, u),
+        Some("ai") => crate::page_ai::handle_bridge(shell, id, u),
         _ => {}
     }
 }
@@ -2624,6 +2635,9 @@ pub fn zoom_shell_internal(shell: &Shell, delta: f64) -> Result<f64, String> {
         core.ui_zoom = zoom;
         if !collapsed {
             core.sidebar_w = SIDEBAR_W * zoom;
+        }
+        if core.ai_panel_w > 0.5 {
+            core.ai_panel_w = AI_PANEL_W * zoom;
         }
         zoom
     };
@@ -4305,6 +4319,9 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
             core.ui_zoom = ui_zoom;
             if !collapsed {
                 core.sidebar_w = SIDEBAR_W * ui_zoom;
+            }
+            if core.ai_panel_w > 0.5 {
+                core.ai_panel_w = AI_PANEL_W * ui_zoom;
             }
         }
         // Native interception consults the live cache per request, so a

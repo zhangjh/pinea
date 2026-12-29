@@ -182,11 +182,11 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 ## P1 — M4 AI 通道与任务代理（核心差异化）
 
 ### P1-1 AI 接入双通道（BYOK 先行，订阅额度随 P1-5）
-- [x] OpenAI 兼容单通道接入（流式 SSE）；API Key 存系统密钥存储（macOS Keychain / Windows DPAPI 密文存 `settings.secret.ai_api_key`），不进同步数据与日志。实现：`src/rust/ai.rs`、`src/rust/secret.rs`、`db.rs` `ai_usage` 表、`ipc.rs` 五条命令、顶栏 AI 入口的独立「AI 助手」配置浮层（与设置、资源预算同级，配置与测试连接；不再占设置页）。
+- [x] OpenAI 兼容单通道接入（流式 SSE）；API Key 存系统密钥存储（macOS Keychain / Windows DPAPI 密文存 `settings.secret.ai_api_key`），不进同步数据与日志。实现：`src/rust/ai.rs`、`src/rust/secret.rs`、`db.rs` `ai_usage` 表、`ipc.rs` 五条命令、顶栏 AI 入口的独立「AI 助手」配置浮层（与设置、资源预算同级，配置与测试连接；不再占设置页）。2026-12-29 增补 Gemini 原生 Interactions API：按 Base URL 自动选协议（`.../v1beta`、`.../v1beta/interactions` 走 `x-goog-api-key`、`store: false` 与 step 事件流；`.../v1beta/openai` 仍走 OpenAI 兼容通道），`ai.rs` 内解耦 `post_stream` 并补充本地 mock 服务器测试。
 - [x] token 用量统计（近 30 天滚动窗口，跨平台无时区依赖）：只取服务商返回的 `usage`，未上报记 0，不做字符估算；AI 配置浮层显示近 30 天调用次数与输入/输出 tokens。**不做费用估算与预算熔断**（2026-12-29 范围变更：BYOK 用自己的 Key，按手填单价折算的花费不是真实账单，忽略缓存折扣/推理 token/分段计价等，松针无义务复现；花费以服务商账单为准，订阅通道额度由服务端计量与封顶）。
 - [x] 通道抽象预留订阅额度：`BillingSource::{Byok, Subscription}` 与 `ai_usage.billing` 列；当前只走 `Byok`，订阅分支待 P1-5。
 - 平台注意：`ai_chat` 在 IPC blocking 线程池执行，流式增量经 `ai-stream` 事件回推；Linux 无钥匙串 API 返回明确错误。
-- 验证：Rust 单测 8 项、Playwright `tests/ui/ai.spec.js` 12 项 + `tests/ui/quick-find.spec.js` 7 项、Windows 实机 `scripts/verify-ai.py` 20/20（本地 SSE mock，含填 Key 后直接测试连接自动保存、toast 浮层上方与 `ai_usage` 无费用/估算列断言）；改动待提交，macOS 未实机验证。
+- 验证：Rust 单测 8 项、Playwright `tests/ui/ai.spec.js` 12 项 + `tests/ui/quick-find.spec.js` 7 项、Windows 实机 `scripts/verify-ai.py` 24/24（本地 SSE mock，含测试连接只用表单值临时请求、不保存 Key/配置，点「保存 AI 设置」才落盘、toast 浮层上方与 `ai_usage` 无费用/估算列断言）；改动待提交，macOS 未实机验证。
 
 ### P1-2 任务代理 Task Agent（AI 主打，design.md §9.3-1）
 - [ ] 单标签任务引擎：结构化页面快照（元素引用编号）+ 点击/输入/
@@ -201,8 +201,11 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 - [ ] 任务模板（Skills）：常用任务存为一键模板；分享/市场后置。
 
 ### P1-3 页面深度理解 Page Copilot（design.md §9.3-2）
-- [ ] 当前页带定位问答（答案引用原文段落可跳转）、翻译、术语解释、
+- [x] 当前页带定位问答（答案引用原文段落可跳转）、翻译、术语解释、
   表格提取；划词快捷动作。入场券功能，紧接 P1-1 交付最小版。
+- 实现（2026-12-29 最小版）：`src/rust/page_ai.rs` + `inject.rs` `PAGE_AI_JS`（顶层文档可见正文按段提取为 `p1..` 编号、表格抽取、引用定位高亮 1.6s、划词 Shadow DOM 气泡：解释/翻译/总结/提取）+ 壳右侧「AI 助手」对话面板（顶栏对话图标或 `Mod+Shift+A`）：页面问答（system 注入当前页段落与选中文本，回答中的 `[pN]` 渲染为可点击引用并跳回高亮）、总结本页、翻译本页、提取表格（预览/复制 CSV/导出 CSV 到下载目录）、划词动作；AI 配置浮层新增「页面上下文」总开关（关闭后提取/表格/划词均被拒并提示）。面板宽度由 `core.ai_panel_w` 进入布局（页面 webview 收缩 380px，缩放与 Windows docked DevTools 几何同步）；桥消息 `pinea-bridge://ai` 校验活动标签与每 webview `key_token`。
+- 边界：只读当前页顶层文档可见正文（同源/跨域 iframe 不提取，遵循 §9.2 同源策略）；只带当前页，不带历史/收藏；不解析 PDF 与 Shadow DOM 组件；页面正文超过 32,000 字符截断；页面变化或切换标签后会话重置、需重新读取。
+- 验证：Rust 单测 127 项（新增 `page_ai::*` 7 项及 `shortcuts`/`ai` 增补）、Playwright 全量 192 项通过（新增 `tests/ui/ai-page.spec.js` 11 项；6 并行满载下 `quick-find` 侧栏 rAF 偶发超时，单文件 7/7 与 3 并行全量复跑通过）、Windows 实机 `scripts/verify-ai-page.py` 30/30（注入脚本无 `__PINEA__`/`__TAURI_INTERNALS__`、提取 6 段跳过隐藏与导航/页脚、表格 t1 与 CSV BOM、定位高亮自动移除、面板宽度 1248→868→1248、划词气泡→流式回答→引用回跳、上下文开关拒绝并落盘 SQLite、ai_usage 2 条 240/60 tokens）、`scripts/verify-ai.py` 20/20 回归通过。2026-12-29 后续修复：页面注入脚本不再使用 `innerHTML`（Google 系页面启用 Trusted Types，`require-trusted-types-for 'script'` 下会静默失效），划词支持 contenteditable 与表单控件选区、选区上限 6000 字符；`verify-ai-page.py` 测试页启用 Trusted Types 并改为在 contenteditable 中划词（30/30）。AI 配置浮层文案精简（测试连接不保存等解释性长文案移除）。macOS 未实机验证（E2E 隔离环境跳过钥匙串，脚本自动跳过对话链路，页面提取/布局/配置开关可覆盖）。
 
 ### P1-4 哨兵 / 个人记忆 / 数据工坊（design.md §9.3-3/4/5）
 - [ ] 哨兵监控：RSS/公开 API/静态页语义 diff 通知；需登录 SPA
@@ -277,7 +280,7 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 **B. AI 主线（核心差异化，按 P1）**
 7. [x] P1-1 AI 接入双通道：OpenAI 兼容接入 + BYOK Key 安全存储（macOS Keychain / Windows DPAPI）、token 用量统计（只取服务商 usage，不做费用估算与预算熔断；订阅额度抽象预留）。（2026-12-29 完成；改动待提交）
    - 2026-12-29 入口调整：AI 配置改为顶栏 AI 按钮打开的独立浮层，与设置、资源预算同级，不随 P1-3 收进对话面板（对话面板齿轮只作同一浮层的快捷入口）；原命令面板移除，`Mod+K` 改为清空并聚焦地址栏的快速查找。
-8. [ ] P1-3 页面理解最小版（紧接 P1-1）：当前页带定位问答、翻译、术语解释、表格提取、划词动作——对「扩展场景」最直接的兑现。
+8. [x] P1-3 页面理解最小版（紧接 P1-1）：当前页带定位问答、翻译、术语解释、表格提取、划词动作——对「扩展场景」最直接的兑现。（2026-12-29 完成最小版，实现与验证见 P1-3 节；改动待提交）
 9. [ ] P1-2 任务代理最小闭环：结构化页面快照 + 动作集、观察-规划-执行-校验循环、执行可视化与人机接力、权限分级（只读自动/写入确认/支付提交删除人工拍板）+ 提示注入隔离。
 10. [ ] P1-4 哨兵 / 个人记忆 / 数据工坊；P1-5 订阅额度服务与 Pro 预售页（预售页排在 P1-3 之后）。
 11. 约束：对外只写「规划中」，交付前不承诺替代扩展（`promotion.md` 已定口径）。
