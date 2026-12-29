@@ -18,9 +18,11 @@
      不做费用估算与预算熔断）；
   6. 401 错误文案；
   7. 清除 Key 后请求被拒；
-  8. 顶栏 AI 入口打开独立配置浮层，在输入框填 Key 后直接点「测试连接」：
-     自动保存密钥、流式输出显示、用量刷新为 2 次调用、Key 状态刷新为已保存，
-     且 toast 挂在浮层上方（#toast-layer），侧栏无重复节点；
+  8. 顶栏 AI 入口打开独立配置浮层，在输入框填 Key 且表单模型改为 bad-key 后
+     点「测试连接」：用表单值临时请求（401 失败），不保存 Key 与配置；恢复模型为
+     mock-model 再测成功，Key 状态仍为未配置、输入框保留、用量刷新为 2 次调用，
+     toast 挂在浮层上方（#toast-layer），侧栏无重复节点；再点「保存 AI 设置」
+     才把 Key 与配置落盘；
   9. 进程退出后直接读 SQLite：secret.ai_api_key 非明文、ai_usage 2 行。
 
 macOS 说明：E2E 调试构建在 PINEA_E2E 下跳过登录钥匙串（与 vault 一致），
@@ -161,22 +163,35 @@ def build_script(port):
         "js window.__ERR=''; window.__PINEA__.invoke('ai_chat',{streamId:'s3',messages:[{role:'user',content:'你好'}]}).then(r=>{window.__ERR='OK'}).catch(e=>{window.__ERR=String(e)})",
         "wait 900",
         "evalq window.__ERR",
-        # 8) AI 配置浮层 UI 端到端：先恢复 mock-model（第 6 步改成了 bad-key），
-        #    顶栏 AI 按钮打开浮层 → 在输入框填 Key 后直接点「测试连接」（不先单独保存）
-        #    → 应自动保存密钥并流式输出；同时校验 toast 挂在浮层上方
-        #    （#toast-layer），侧栏不渲染重复节点
+        # 8) AI 配置浮层 UI 端到端：先恢复已保存的 mock-model（第 6 步改成了 bad-key），
+        #    顶栏 AI 按钮打开浮层 → 填 Key、表单模型改成 bad-key → 点「测试连接」
+        #    应只用表单值临时请求并 401 失败，不保存 Key/配置；恢复模型 mock-model
+        #    再测成功；最后点「保存 AI 设置」才落盘。
         "js window.__PINEA__.invoke('ai_save_config',{patch:{model:'mock-model'}}).then(r=>{window.__S7=r}).catch(e=>{window.__S7={err:String(e)}})",
         "wait 500",
         "js document.querySelector('[data-action=\"open-ai\"]').click()",
         "wait 1000",
         "evalq ({sheet: !!document.querySelector('#ai-sheet'), key: (document.querySelector('#ai-key-state')||{}).textContent})",
-        f"js (()=>{{const el=document.querySelector('#set-ai-key'); el.value='{AI_KEY}'; el.dispatchEvent(new Event('input',{{bubbles:true}}));}})()",
+        f"js (()=>{{const el=document.querySelector('#set-ai-key'); el.value='{AI_KEY}'; el.dispatchEvent(new Event('input',{{bubbles:true}})); const m=document.querySelector('#set-ai-model'); m.value='bad-key'; m.dispatchEvent(new Event('input',{{bubbles:true}}));}})()",
+        "js document.querySelector('[data-action=\"ai-test\"]').click()",
+        "wait 2500",
+        "evalq ({toast: (document.querySelector('#toast-layer .toast')||{}).textContent||'', out: (document.querySelector('#ai-test-output')||{}).textContent||'', key: (document.querySelector('#ai-key-state')||{}).textContent, input: (document.querySelector('#set-ai-key')||{}).value})",
+        "js (()=>{const m=document.querySelector('#set-ai-model'); m.value='mock-model'; m.dispatchEvent(new Event('input',{bubbles:true}));})()",
         "js document.querySelector('[data-action=\"ai-test\"]').click()",
         "wait 3000",
         "evalq (document.querySelector('#ai-test-output')||{}).textContent",
         "evalq (document.querySelector('#ai-usage')||{}).textContent",
         "evalq (document.querySelector('#set-ai-enabled')||{}).value",
-        "evalq ({key: (document.querySelector('#ai-key-state')||{}).textContent, toast: (document.querySelector('#toast-layer .toast')||{}).textContent||'', sidebarToasts: document.querySelectorAll('#toasts .toast').length})",
+        "evalq ({key: (document.querySelector('#ai-key-state')||{}).textContent, input: (document.querySelector('#set-ai-key')||{}).value, toast: (document.querySelector('#toast-layer .toast')||{}).textContent||'', sidebarToasts: document.querySelectorAll('#toasts .toast').length})",
+        "js window.__PINEA__.invoke('ai_status').then(r=>{window.__S8=r}).catch(e=>{window.__S8={err:String(e)}})",
+        "wait 500",
+        "evalq ({k:(window.__S8||{}).key_configured,m:(window.__S8||{}).model,b:(window.__S8||{}).base_url,err:(window.__S8||{}).err})",
+        "js document.querySelector('[data-action=\"ai-save-config\"]').click()",
+        "wait 1500",
+        "evalq ({key: (document.querySelector('#ai-key-state')||{}).textContent, input: (document.querySelector('#set-ai-key')||{}).value, model: (document.querySelector('#set-ai-model')||{}).value, toast: (document.querySelector('#toast-layer .toast')||{}).textContent||''})",
+        "js window.__PINEA__.invoke('ai_status').then(r=>{window.__S9=r}).catch(e=>{window.__S9={err:String(e)}})",
+        "wait 500",
+        "evalq ({k:(window.__S9||{}).key_configured,m:(window.__S9||{}).model,b:(window.__S9||{}).base_url,calls:(window.__S9||{}).calls,err:(window.__S9||{}).err})",
     ]
     return lines
 
@@ -367,32 +382,66 @@ def main():
         and "未配置" in e8.get("key"),
         json.dumps(e8, ensure_ascii=False),
     )
-    e9 = at(9)
+    e9 = at(9) or {}
     check(
-        "填 Key 后直接点测试连接：自动保存并流式输出完整文本",
-        e9 == MOCK_REPLY,
-        str(e9),
+        "测试连接只用表单值：模型改 bad-key 后 401 失败且不保存（Key 仍未配置、输入保留）",
+        "AI 连接失败" in str(e9.get("toast", ""))
+        and ("401" in str(e9.get("toast", "")) or "API Key 无效" in str(e9.get("toast", "")))
+        and e9.get("out") == ""
+        and "未配置" in str(e9.get("key", ""))
+        and e9.get("input") == AI_KEY,
+        json.dumps(e9, ensure_ascii=False),
     )
     e10 = at(10)
+    check("恢复模型 mock-model 再测：测试连接流式输出完整文本", e10 == MOCK_REPLY, str(e10))
+    e11 = at(11)
     check(
         "AI 配置浮层用量刷新：2 次调用、输入 200 / 输出 100 tokens",
-        isinstance(e10, str)
-        and "2 次调用" in e10
-        and "输入 200 / 输出 100 tokens" in e10
-        and "花费" not in e10
-        and "预算" not in e10,
-        str(e10),
+        isinstance(e11, str)
+        and "2 次调用" in e11
+        and "输入 200 / 输出 100 tokens" in e11
+        and "花费" not in e11
+        and "预算" not in e11,
+        str(e11),
     )
-    e11 = at(11)
-    check("AI 配置浮层启用开关回显为开启", e11 == "1", str(e11))
-    e12 = at(12) or {}
+    e12 = at(12)
+    check("AI 配置浮层启用开关回显为开启", e12 == "1", str(e12))
+    e13 = at(13) or {}
     check(
-        "测试连接后 Key 状态刷新为已保存；toast 挂在浮层上方且侧栏无重复",
-        isinstance(e12.get("key"), str)
-        and "API Key 已保存" in e12.get("key")
-        and "AI 连接正常" in str(e12.get("toast", ""))
-        and e12.get("sidebarToasts") == 0,
-        json.dumps(e12, ensure_ascii=False),
+        "测试连接不保存：Key 状态仍未配置、输入框保留；toast 在浮层上方且侧栏无重复",
+        isinstance(e13.get("key"), str)
+        and "未配置" in e13.get("key", "")
+        and e13.get("input") == AI_KEY
+        and "AI 连接正常" in str(e13.get("toast", ""))
+        and e13.get("sidebarToasts") == 0,
+        json.dumps(e13, ensure_ascii=False),
+    )
+    e14 = at(14) or {}
+    check(
+        "测试连接不保存已保存配置：ai_status 仍为未配置 Key、模型 mock-model",
+        e14.get("k") is False
+        and e14.get("m") == "mock-model"
+        and e14.get("b") == f"http://127.0.0.1:{port}/v1",
+        json.dumps(e14, ensure_ascii=False),
+    )
+    e15 = at(15) or {}
+    check(
+        "点「保存 AI 设置」才落盘：Key 状态变为已保存、输入框清空、toast 保存成功",
+        isinstance(e15.get("key"), str)
+        and "API Key 已保存" in e15.get("key", "")
+        and e15.get("input") == ""
+        and e15.get("model") == "mock-model"
+        and "AI 设置已保存" in str(e15.get("toast", "")),
+        json.dumps(e15, ensure_ascii=False),
+    )
+    e16 = at(16) or {}
+    check(
+        "保存后 ai_status：Key 已配置、模型与地址正确、用量 2 次",
+        e16.get("k") is True
+        and e16.get("m") == "mock-model"
+        and e16.get("b") == f"http://127.0.0.1:{port}/v1"
+        and e16.get("calls") == 2,
+        json.dumps(e16, ensure_ascii=False),
     )
 
     # mock 服务端收到的请求断言
@@ -412,8 +461,8 @@ def main():
         f"ok={len(ok_reqs)} bad={len(bad_reqs)}",
     )
     check(
-        "未配置 / 清除 Key 的请求未发出到服务端",
-        len(bad_reqs) == 1 and len(REQ_LOG) == 3,
+        "测试连接的未保存模型 bad-key 也发到服务端（共 4 次请求：2 正常 + 2 个 401）",
+        len(bad_reqs) == 2 and len(REQ_LOG) == 4,
         f"total={len(REQ_LOG)}",
     )
 

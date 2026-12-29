@@ -9,9 +9,11 @@ test.describe('AI 助手配置浮层（P1-1 BYOK 流式通道）', () => {
 
     await expect(page.locator('#ai-sheet')).toBeVisible();
     await expect(page.locator('#ai-sheet .sheet-head h2')).toHaveText('AI 助手');
-    await expect(page.locator('#ai-sheet .sheet-head .sub')).toHaveText('BYOK · OpenAI 兼容');
+    await expect(page.locator('#ai-sheet .sheet-head .sub')).toHaveText('自带 API Key');
     const card = page.locator('#s-ai-card');
     await expect(card).toBeVisible();
+    await expect(card).toContainText('关闭后页面对话、总结、翻译、表格提取与划词均不可用');
+    await expect(card).toContainText('经 DPAPI 加密保存在本机，不写入数据库明文、不进同步与日志');
     await expect(page.locator('#set-ai-enabled')).toHaveValue('0');
     await expect(page.locator('#set-ai-base-url')).toHaveValue('https://api.openai.com/v1');
     await expect(page.locator('#set-ai-model')).toHaveValue('gpt-4o-mini');
@@ -52,6 +54,9 @@ test.describe('AI 助手配置浮层（P1-1 BYOK 流式通道）', () => {
     await expect(page.locator('#set-ai-base-url')).toHaveValue('https://api.deepseek.com/v1');
     await expect(page.locator('#set-ai-model')).toHaveValue('deepseek-chat');
     await expect(page.locator('#ai-key-state')).toContainText('系统钥匙串');
+    await expect(page.locator('#s-ai-card')).toContainText(
+      '保存在系统钥匙串，不写入数据库明文、不进同步与日志'
+    );
     await expect(page.locator('#ai-clear-key')).toBeVisible();
     await expect(page.locator('#ai-usage')).toContainText('3 次调用');
     await expect(page.locator('#ai-usage')).toContainText('输入 1200 / 输出 300 tokens');
@@ -70,6 +75,7 @@ test.describe('AI 助手配置浮层（P1-1 BYOK 流式通道）', () => {
     await expect.poll(async () => lastCall(page, 'ai_save_config')).toEqual({
       patch: {
         enabled: true,
+        contextEnabled: true,
         baseUrl: 'https://api.deepseek.com/v1',
         model: 'deepseek-chat',
       },
@@ -99,16 +105,41 @@ test.describe('AI 助手配置浮层（P1-1 BYOK 流式通道）', () => {
     await expect(page.locator('#ai-clear-key')).toBeHidden();
   });
 
-  test('填写 API Key 后直接点测试连接会先保存密钥再发起对话', async ({ page }) => {
+  test('填写 API Key 后点测试连接只临时测试，不保存 Key 与配置', async ({ page }) => {
     await boot(page);
     await page.locator('[data-action="open-ai"]').click();
     await expect(page.locator('#ai-key-state')).toHaveText('API Key 未配置');
 
+    await page.locator('#set-ai-base-url').fill('https://api.deepseek.com/v1');
+    await page.locator('#set-ai-model').fill('deepseek-chat');
     await page.locator('#set-ai-key').fill('sk-typed-456');
     await page.locator('[data-action="ai-test"]').click();
-    await expect.poll(async () => lastCall(page, 'ai_save_key')).toEqual({ key: 'sk-typed-456' });
-    await expect.poll(async () => callsOf(page, 'ai_chat')).toHaveLength(1);
+    await expect.poll(async () => lastCall(page, 'ai_test_connection')).toEqual({
+      streamId: expect.any(String),
+      key: 'sk-typed-456',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+    });
     await expect(page.locator('#ai-test-output')).toHaveText('连接正常。');
+    expect(await callsOf(page, 'ai_chat')).toEqual([]);
+    expect(await callsOf(page, 'ai_save_key')).toEqual([]);
+    expect(await callsOf(page, 'ai_save_config')).toEqual([]);
+    // 输入框与状态保持不变，只有点保存才落库。
+    await expect(page.locator('#set-ai-key')).toHaveValue('sk-typed-456');
+    await expect(page.locator('#set-ai-base-url')).toHaveValue('https://api.deepseek.com/v1');
+    await expect(page.locator('#set-ai-model')).toHaveValue('deepseek-chat');
+    await expect(page.locator('#ai-key-state')).toHaveText('API Key 未配置');
+
+    await page.locator('[data-action="ai-save-config"]').click();
+    await expect.poll(async () => lastCall(page, 'ai_save_key')).toEqual({ key: 'sk-typed-456' });
+    await expect.poll(async () => lastCall(page, 'ai_save_config')).toEqual({
+      patch: {
+        enabled: false,
+        contextEnabled: true,
+        baseUrl: 'https://api.deepseek.com/v1',
+        model: 'deepseek-chat',
+      },
+    });
     await expect(page.locator('#set-ai-key')).toHaveValue('');
     await expect(page.locator('#ai-key-state')).toContainText('API Key 已保存');
   });
@@ -119,6 +150,7 @@ test.describe('AI 助手配置浮层（P1-1 BYOK 流式通道）', () => {
     await page.locator('[data-action="ai-test"]').click();
     await expect(page.locator('#toast-layer .toast').last()).toContainText('请先填写 API Key');
     expect(await callsOf(page, 'ai_chat')).toEqual([]);
+    expect(await callsOf(page, 'ai_test_connection')).toEqual([]);
     expect(await callsOf(page, 'ai_save_key')).toEqual([]);
   });
 
@@ -146,11 +178,13 @@ test.describe('AI 助手配置浮层（P1-1 BYOK 流式通道）', () => {
     await expect(page.locator('#ai-test-btn')).toBeEnabled();
     await expect(page.locator('#ai-test-btn')).toHaveText('测试连接');
 
-    const call = await lastCall(page, 'ai_chat');
-    expect(call.feature).toBe('test');
-    expect(call.messages).toHaveLength(1);
-    expect(call.messages[0].role).toBe('user');
-    expect(typeof call.streamId).toBe('string');
+    const call = await lastCall(page, 'ai_test_connection');
+    expect(call).toEqual({
+      streamId: expect.any(String),
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+    });
+    expect(await callsOf(page, 'ai_chat')).toEqual([]);
   });
 
   test('测试连接失败提示错误且不显示输出', async ({ page }) => {

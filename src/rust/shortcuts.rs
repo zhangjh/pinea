@@ -74,6 +74,7 @@ fn map_key(code: u16, cmd: bool, ctrl: bool, alt: bool, shift: bool, key: &str) 
         if shift {
             return match code {
                 3 => Some(Fullscreen),
+                0 => Some(Menu("ai_panel")),
                 17 => Some(Menu("reopen_closed")),
                 45 => Some(Menu("new_incognito")),
                 15 => Some(Menu("hard_reload")),
@@ -206,6 +207,9 @@ mod tests {
         assert_eq!(map_key(40, true, false, false, false, "k"), Some(Shortcut::Menu("quick_find")));
         assert_eq!(map_key(3, true, false, false, false, "f"), Some(Shortcut::Menu("find")));
         assert_eq!(map_key(46, true, false, false, true, "m"), Some(Shortcut::Menu("budget")));
+        assert_eq!(map_key(0, true, false, false, true, "a"), Some(Shortcut::Menu("ai_panel")));
+        // Cmd+A 仍是全选（编辑快捷键不拦截）。
+        assert_eq!(map_key(0, true, false, false, false, "a"), None);
         assert_eq!(map_key(11, true, false, false, false, "b"), Some(Shortcut::Menu("toggle_sidebar")));
         assert_eq!(map_key(38, true, false, false, false, "j"), Some(Shortcut::Menu("downloads")));
         assert_eq!(map_key(16, true, false, false, false, "y"), Some(Shortcut::Menu("history")));

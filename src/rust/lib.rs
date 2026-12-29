@@ -10,6 +10,7 @@ mod e2e;
 mod engine;
 mod gc;
 mod inject;
+mod page_ai;
 mod perm;
 mod secret;
 mod shell;
@@ -228,6 +229,9 @@ pub(crate) fn handle_menu(shell: &Shell, id: &str) {
         }
         "ai" => {
             shell.emit("ui-command", "ai");
+        }
+        "ai_panel" => {
+            shell.emit("ui-command", "ai-panel");
         }
         "downloads" => {
             shell.emit("ui-command", "downloads");

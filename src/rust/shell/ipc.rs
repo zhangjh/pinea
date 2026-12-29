@@ -424,6 +424,42 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
                 feature.as_deref().unwrap_or("chat"),
             )?)
         }
+        "ai_test_connection" => {
+            let stream_id: String = arg(a, "streamId")?;
+            let over = crate::ai::TestConnection {
+                key: opt_arg(a, &["key"])?,
+                base_url: opt_arg(a, &["baseUrl", "base_url"])?,
+                model: opt_arg(a, &["model"])?,
+            };
+            json(crate::ai::test_connection(shell, &stream_id, over)?)
+        }
+        // ---- 页面理解（P1-3）：正文/表格提取、引用定位、表格导出、面板布局 ----
+        "ai_page_extract" => {
+            let tab_id: Option<String> = opt_arg(a, &["tabId", "tab_id"])?;
+            json(crate::page_ai::extract(shell, tab_id)?)
+        }
+        "ai_page_tables" => {
+            let tab_id: Option<String> = opt_arg(a, &["tabId", "tab_id"])?;
+            let tables = crate::page_ai::tables(shell, tab_id)?;
+            json(serde_json::json!({ "tables": tables }))
+        }
+        "ai_page_reveal" => {
+            let tab_id: Option<String> = opt_arg(a, &["tabId", "tab_id"])?;
+            let block_id: String = arg(a, "blockId")?;
+            crate::page_ai::reveal(shell, tab_id, block_id)?;
+            json(())
+        }
+        "ai_export_table" => {
+            let tab_id: Option<String> = opt_arg(a, &["tabId", "tab_id"])?;
+            let table_id: String = arg(a, "tableId")?;
+            let path = crate::page_ai::export_table(shell, tab_id, table_id)?;
+            json(serde_json::json!({ "path": path }))
+        }
+        "set_ai_panel" => {
+            let open: bool = arg(a, "open")?;
+            crate::page_ai::set_panel(shell, open);
+            json(())
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }
