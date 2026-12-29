@@ -1,5 +1,10 @@
 # Mac 真机基础浏览体验对标 Chrome 清单（P0-4）
 
+> 状态：人工验证已完成。2026-12-28 用户在 Mac 真机基本逐项验证通过（未逐项记录
+> 耗时/秒数）；同日 Windows 隔离实例 20 站 `PINEA_E2E` 自动冒烟补齐证据（18/20
+> complete，余 2 站仅网络耗时）。结果与口径见 `docs/remaining-tasks.md` P0-4 与
+> `docs/resource-bench-report.md`。
+>
 > 用途：同机同站点，松针 vs Chrome 逐项记录。资源侧自动化基准见
 > `bench/bench_mac.py` 与 `bench/README.md`；本文只覆盖需要人工操作的体验
 > 侧。判定标准见 `docs/remaining-tasks.md` P0-4。

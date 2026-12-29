@@ -2,7 +2,7 @@
 
 > 适用分支：`feat/adblock-stage1`。
 > 适用平台：macOS、Windows；自动化端到端脚本仅支持 macOS。
-> 最后验证：2026-12-27，macOS 实机全链路通过（39 项断言全 PASS，含设置变更即时生效与同标签导航回归）。
+> 最后验证：2026-12-27 macOS 真机全链路通过（39 项断言全 PASS，含设置变更即时生效与同标签导航回归）；2026-12-28 Windows 实机回归通过（WebView2 拦截、设置即时生效、20 站误杀回归，见 `remaining-tasks.md` 当前跟进 3）。
 > 定位：**通用拦截引擎**（对标 Chrome + uBO/uBOL 的规则体系），不含针对单一站点的专用模块。
 
 ## 1. 架构分层
@@ -135,7 +135,7 @@ fetch('https://doubleclick.net/x')
 
 ### 3.4 Windows 原生拦截（WebView2）
 
-Windows 实机验证待做：
+Windows 实机验证（2026-12-28 已通过；以下步骤保留作回归）：
 
 1. 终端启动 debug 版松针；无 `compiled` 日志，请求拦截在首次标签创建时同步读缓存解析。
 2. 打开含广告页面，DevTools → Network：命中请求返回 `403`，响应头 `Blocked by Pinea`。`document` 类型（顶层导航）永不拦截；`image/media/font/script/stylesheet/xhr|fetch/websocket/other` 分别对应引擎请求类型；`$domain=`/`$third-party` 用页面顶层 URL 判定（随 `on_page_load(Started)` 更新）。
@@ -185,4 +185,4 @@ Windows 实机验证待做：
 - **通用 CSS 选择器表**：仅取无域名前缀的纯 CSS `##` 选择器（跳过 procedural/scriptlet/扩展语法），每页注入约 1.4 万条，按 200 条一组分 `<style>`；含 `generichide` 豁免的站点（如本地 `127.0.0.1`）不下发通用表。
 - **Cookie 横幅处理仍是启发式**：匹配 Reject/拒绝类按钮或整块隐藏，不保证覆盖所有站点。
 - **设置改动对已开标签即时生效**：macOS 替换 `WKUserContentController` 用户脚本（removeAllUserScripts 后重加全部标签脚本），Windows 按 id 移除/重加 WebView2 文档脚本；同时对当前文档注入新守卫（开启方向）或调用 `disable()` 撤销页面内隐藏并恢复被移除节点/属性（关闭、放行方向），无需刷新。已执行的 scriptlet 副作用与已发出的请求不会回滚/重发；站点级规则仍绑定守卫生成时的页面 host，同标签跨站导航不套用旧站规则。无痕工作区启用拦截；有尺寸的 OAuth/支付弹窗不注入脚本守卫，Windows 不走原生拦截，macOS 随父 webview 继承规则列表。
-- **平台覆盖**：macOS 全链路已实测（含开关/放行实时切换与后续导航）；Windows 代码路径（分类型引擎查询 + 页面 URL 跟踪 + 守卫脚本按 id 重注册）已做等价交叉编译检查，待 Windows 实机回归。
+- **平台覆盖**：macOS 全链路已实测（含开关/放行实时切换与后续导航）；Windows 于 2026-12-28 完成实机回归（WebView2 分类型引擎查询、页面 URL 跟踪、守卫脚本按 id 重注册与 20 站误杀清单）。

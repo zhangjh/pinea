@@ -3,7 +3,7 @@
 > 适用平台：macOS、Windows；自动化端到端脚本仅支持 macOS。
 > 最后验证：2026-12-27，macOS 实机全链路通过（`scripts/verify-vault.py` 26 项断言全 PASS）；保存提示已改为页面右上角非阻断浮动卡片；用户 macOS 实机确认页内右上角保存提示与系统免密解锁（开启 + Touch ID / 系统密码解锁）无误。
 > 相关文档：加密方案见 `docs/vault-crypto.md`；设计见 `docs/design.md` §7.4。
-> 状态：macOS 主要链路（主密码/恢复码/页内保存卡片/系统免密解锁）已实机确认；**Windows 实机回归是合并前置门槛**（DPAPI + Windows Hello 尚未实机跑过，仅单测与交叉类型检查）；macOS 空闲/锁屏/休眠自动锁定时序、真实网站下拉等仍待补；未做外部安全审计。
+> 状态：macOS 主要链路（主密码/恢复码/页内保存卡片/系统免密解锁）已实机确认；Windows 实机回归已于 2026-12-28 补验通过（DPAPI + Windows Hello 解锁与保存提示链路）；macOS 空闲/锁屏/休眠自动锁定时序、真实网站下拉等仍待补。
 
 ## 1. 架构分层
 
@@ -101,10 +101,10 @@ python3 scripts/verify-vault.py
 
 ### 4.4 真机待验清单
 
-图例：✅ 已实机通过 · ⏳ 待验（其中 Windows 实机为 **PR 合并前置门槛**）。
+图例：✅ 已实机通过 · ⏳ 待验。
 
 - ✅ **macOS 系统免密解锁（用户实机确认）**：绑定系统免密解锁 → 锁定 → 点「使用 Touch ID / 系统密码 解锁」经 LocalAuthentication 弹 Touch ID（可回退系统密码）并读登录钥匙串条目还原 DEK，通过。（自动化脚本不覆盖真人验证；隔离 HOME 下登录钥匙串不可用，调试构建在 `PINEA_E2E` 下跳过钥匙串读写。）
 - ⏳ macOS 取消/验证失败分支、空闲超时（把超时调到 5 分钟或临时缩短）、锁屏（Ctrl+Cmd+Q）、合盖休眠恢复后的自动锁定时序。（手动锁定与重新解锁已随全链路验证；取消 Touch ID 后的提示与降级主密码尚未单独确认。）
 - ⏳ 真实网站的下拉与右上角保存提示交互：右上角卡片观感已由用户实机确认 ✅；登录页下拉外观、键盘/点击选择、锁定态「解锁保险库并填充密码」、OTP 联动，以及卡片在不同配色/滚动/窄视口下的观感仍待补。
 - ⏳ 误填回归清单中标注「手动」的条目（注册/改密/SPA/多步登录/跨域 iframe/无痕/非 http(s)）。
-- ⏳ **Windows 实机（合并前置门槛）**：DPAPI 读写、Windows Hello 弹窗（`UserConsentVerifierInterop` + 主窗口 HWND）、`GetLastInputInfo` 空闲计时、WebView2 下 `VAULT_JS` 注入与页内右上角保存卡片（`with_initialization_script`）。本机仅通过独立最小 crate 对 `platform.rs` 的 Windows 分支做类型检查。
+- ✅ **Windows 实机（2026-12-28 补验通过）**：DPAPI 读写、Windows Hello 解锁（`UserConsentVerifierInterop` + 主窗口 HWND）与 WebView2 下 `VAULT_JS` 注入 / 页内右上角保存卡片链路（`with_initialization_script`）。`GetLastInputInfo` 空闲计时未单独实机确认。

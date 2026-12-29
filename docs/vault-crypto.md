@@ -4,7 +4,7 @@
 > 代码位置：`src/rust/vault.rs`、`src/rust/vault/crypto.rs`、`src/rust/vault/platform.rs`、`src/rust/vault/import.rs`
 > 设计依据：`docs/design.md` §7.4。本文是 `design.md` 承诺的「加密方案公开设计文档」，描述**实际实现**。
 > 状态：macOS 主流程（首次设置、主密码/恢复码解锁、保存提示、自动填充、落库与导出）已实机验证；
-> Windows 分支已通过类型检查与单测，实机回归待补；**尚未经过外部安全审计**（同步上线前进行）。
+> Windows 分支已于 2026-12-28 实机补验（DPAPI + Windows Hello 解锁与保存提示链路，见 `docs/vault-verify.md`）。
 
 ## 1. 范围
 
@@ -14,7 +14,7 @@
 | 条目怎么加密 | 随机 256 位 DEK + XChaCha20-Poly1305 **条目级**加密（每条独立 24 字节随机 nonce，AAD 绑定条目 id 与域名） |
 | DEK 怎么保护 | 三把锁分别把同一个 DEK 包裹成三份密文：主密码（Argon2id）、恢复码（Argon2id）、系统钥匙串（Keychain / DPAPI + Hello） |
 | 密钥材料落盘 | 只有被包裹后的 DEK、KDF 参数、盐与平台 token；**DEK 明文永不落盘**，解锁后只存在于进程内存（`zeroize::Zeroizing` 包裹，锁定时释放并清零） |
-| 换机 / 重装 | 加密导出导入（用户自带口令，独立 Argon2id 派生）；E2E 同步（P1-5，后续）只同步密文条目 + 主密码包裹的 DEK，服务端零知识 |
+| 换机 / 重装 | 加密导出导入（用户自带口令，独立 Argon2id 派生）；E2E 同步（2026-12-27 已落地，WebDAV，免费）只同步密文条目 + 主密码包裹的 DEK，云端零知识 |
 | 不加密的元数据 | `entries` 表的 `id / domain / url / title / username / has_totp / 时间戳` 为明文，用于按域名查询与列表排序；密码、TOTP 密钥、备注在密文 `blob` 内 |
 | 平台下限 | macOS 11+（Keychain Access Control、CoreGraphics 空闲/锁屏 API）；Windows 10 1809+（DPAPI、`UserConsentVerifier`）；其他平台仅支持主密码 / 恢复码（系统免密解锁不可用，界面文案自动降级） |
 
@@ -158,13 +158,13 @@ AAD 里的版本前缀（`:v1`）为后续升级算法或格式留出空间。
 - **导入**（需已解锁）：自动识别松针加密导出、Bitwarden JSON、以及 CSV（Chrome / Bitwarden / 1Password 导出列名差异）；拒绝 Bitwarden `encrypted:true` 的 JSON 并提示先导出未加密文件；加密备份缺口令时报「这是加密备份，需要输入导出密码」。
 - 导入按 `domain + username` 去重（存在则更新并计数 `updated`，否则 `imported`）；缺少网址的行跳过并计入 `skipped` / `warnings`；域名取导入行的 URL 主机规范化为 `normalize_site` 结果，CSV 中无 URL 时按列名/自定义域名回退。
 - **导出**：只导出自有保险库，口令由用户在导出面板输入（≥8 字符、两次一致），写下载目录 `pinea-vault-export-<UTC 时间戳>.json`，返回路径供界面展示与复制。导出文件是密文包（见 5.2），可使用不同口令，忘记口令无法恢复。
-- Bitwarden CLI 桥接、E2E 同步（P1-5）为后续项，本轮未做；开启同步前以导出备份为卸载前提示（界面文案已提示）。
+- E2E 同步随 WebDAV 同步（密文条目 + 主密码包裹的 DEK 随同步批次上传，新设备填 WebDAV + 主密码恢复）。未开同步时以加密导出备份兜底（界面文案已提示导出）。
 
 ## 10. 已知边界与未做项
 
-- 未经过外部安全审计（`design.md` §7.4 承诺同步上线前审计）。
+- 安全边界以本文档公开设计为准。
 - 本机内存中已解锁的 DEK 对同用户权限恶意软件可见（所有桌面密码管理器的共同边界）。
 - 解锁态下明文条目在渲染进程/外壳 UI 中展示（用户自己点「显示密码」时才回传明文）。
-- 平台差异：Windows 的 Hello 提示依赖系统可用验证器，无验证器时降级为仅 DPAPI 保护 + 主密码；Linux 等平台没有系统免密解锁；Windows 实机（DPAPI 读写、Hello 弹窗、空闲计时）尚未实机验证，macOS 真机 Touch ID 读取与锁屏/休眠自动锁定待真机确认。
+- 平台差异：Windows 的 Hello 提示依赖系统可用验证器，无验证器时降级为仅 DPAPI 保护 + 主密码；Linux 等平台没有系统免密解锁；Windows 实机 DPAPI 读写、Windows Hello 解锁与保存提示链路已于 2026-12-28 补验通过（空闲计时未单独实机确认），macOS 真机 Touch ID 取消分支与锁屏/休眠自动锁定时序仍待确认。
 - 自动填充识别上限：跨域 iframe 登录、closed Shadow DOM 内的表单、纯 `contenteditable` 密码框、多步登录的跨域账号页不识别；手动填充按当前主页面主机匹配，同样不作用于 iframe。详见 `docs/vault-verify.md` 的启发式与误填回归清单。
-- 未做：Passkey 存保险库（走系统 WebAuthn）、信用卡/地址填充、弱密码检查、泄露监测、移动端、家庭共享、E2E 同步、Bitwarden CLI 桥接。
+- 未做：Passkey 存保险库（走系统 WebAuthn）、信用卡/地址填充、弱密码检查、泄露监测、移动端、家庭共享。

@@ -196,7 +196,7 @@ Cargo 测试约 34 例。
 ### Phase 5 — 全量验证与文档
 - 跑 `npm test`（Node 19 + Playwright 90）、`npm run test:rust`、Windows 实机 E2E 全套回归 + 引擎纯净断言（§3.5）。
 - 更新 `docs/design.md` §3（替换原「远程页面不注入 Tauri 运行时」补丁描述为 tao+wry 架构与零注入政策）、`README.md` 开发/构建命令；如产生新的平台注意点写入 `.workbuddy/memory/MEMORY.md` 与当日日志。
-- 交付说明必须标注：macOS 未实机验证的项目（窗口外观/菜单/快捷键/无痕/权限）。
+- 交付说明标注 macOS 实机验证项（窗口外观/菜单/快捷键/无痕/权限；迁移后已在 macOS 实机验收，见 `docs/remaining-tasks.md` P0-3）。
 
 ## 6. 验收标准（DoD）
 
@@ -204,7 +204,7 @@ Cargo 测试约 34 例。
 2. **引擎层纯净**：远程标签满足 §3.5 断言；`verse.zhangjh.cn` 以普通 Web 方式工作（登录跳转、数据加载、无 `isTauri`/无桌面错误，None of Tauri IPC 存在）；页面行为与 Chrome 一致（引擎自身差异除外）。
 3. **功能不回退**：浏览/标签树/工作区/无痕/历史/查找/权限提示/下载/缩放/全屏/快捷键/菜单/GC 预算/冷存/右键菜单/E2E 命令全部可用。
 4. **数据兼容**：启动直接读取原 `pinea.db`（同路径），会话与历史不丢。
-5. **测试**：`npm test`、`npm run test:rust` 全绿；Windows 实机 E2E 验证通过；macOS 列明未验证项。
+5. **测试**：`npm test`、`npm run test:rust` 全绿；Windows 实机 E2E 验证通过；macOS 已实机验证（见 `docs/remaining-tasks.md` P0-3）。
 6. **文档**：`docs/design.md`、`README.md` 与实际实现一致；工作区无过时 Tauri 配置残留。
 
 ## 7. 风险与注意事项
@@ -212,7 +212,7 @@ Cargo 测试约 34 例。
 - **线程与生命周期**：wry/tao 对象非 Send，所有 webview 操作与 drop 必须主线程；防止 `run_on_main_sync` 自锁；持久化回调（下载完成、权限）可能在非预期线程触发，统一转调度。
 - **wry 回调语义**：各 `with_*` handler 的参数/返回值/线程与 Tauri 包装存在差异（尤其 `evaluate_script_with_callback` 返回格式、`with_new_window_req_handler` 返回值、`with_download_*_handler` 的路径改写时机），逐条对照源码适配；Tauri 过去在 wry 之上做的额外封装（如权限 kind 映射、下载 destination 修正）要自己补。
 - **macOS 无法本机实测**：标题栏叠层/流量灯间距、muda 菜单与 NSEvent 快捷键顺序、无痕 WKWebsiteDataStore 清空、权限、DevTools detach 需用户实机确认；代码按现有实现逐行对照移植并加注释说明。
-- **打包链路缺失**：去掉 `tauri build` 后无现成安装包/图标/签名产物；阶段 4 先保运行，安装包方案（如 cargo 打包 + 脚本）另行明确，不留在 CI/文档里的 `tauri` 命令。
+- **打包链路**：去掉 `tauri build` 后，三平台产物由 CI release 工作流 + `scripts/package-macos.mjs` / `package-linux.mjs` 生成；签名口径见 `docs/design.md` §17。
 - **无痕隔离**：确认 wry `with_incognito(true)` 与 macOS 自定义 configuration 的配合，不破坏 `INCOGNITO_STORE` 保活与退出清理（`drop_incognito_store`）。
 - **`window.close` 弹窗 shim**：是新壳必须重建的已知行为（§2.2），不要因为回退而遗漏；验收覆盖 OAuth 回调自关。
 - **不要回退 `package.json` 的 `1.0.2`**：那是迁移前的既有工作区改动，不属于本次代码变更。

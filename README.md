@@ -3,12 +3,15 @@
 收放有度，针针有数。
 
 松针是一款轻量、AI 原生的桌面浏览器：不自研引擎、不兼容 Chrome 扩展，
-用标签生命周期治理（GC）锁死资源上限，用两级标签树组织全部浏览资产，
-内置 BYOK AI 助手，并通过统一工具层与本地 MCP Server 对 AI 开放浏览器能力。
+用标签生命周期治理（GC）锁死资源上限，用两级标签树组织全部浏览资产。
 
-- 平台：Windows + macOS，双平台同一套方案
+- 已落地：标签 GC 与预算面板、两级标签树（工作区/标签组/收藏/历史）、无痕工作区、
+  广告与追踪拦截、内置加密密码保险库、Chrome 书签与历史导入、WebDAV 端到端加密
+  同步（免费，数据存用户自备云盘/WebDAV）、内置更新与三平台发布链路
+- 规划中：内置 BYOK AI 助手、统一工具层与本地 MCP Server（见 `docs/design.md` §9）
+- 平台：Windows + macOS，双平台同一套方案（均已真机验证）
 - 引擎：tao 0.38 + wry 0.58 + muda 0.22 自建薄壳 + 系统 WebView（Windows WebView2 / macOS WKWebView），不内置 Chromium，框架层不向页面注入运行时
-- 设计文档：[docs/design.md](docs/design.md)；迁移记录：[docs/migration-wry.md](docs/migration-wry.md)
+- 设计文档：[docs/design.md](docs/design.md)；迁移记录：[docs/migration-wry.md](docs/migration-wry.md)；任务与现状：[docs/remaining-tasks.md](docs/remaining-tasks.md)
 
 ## 目录结构
 
@@ -40,7 +43,7 @@ npm run check          # 仅做 cargo check
 
 说明：
 
-- `cargo build --release` 即可得到可直接运行的可执行文件；macOS DMG 与 Linux tar.gz 由 `npm run package:*`（或 CI release 工作流）生成；代码签名与公证尚未接入。
+- `cargo build --release` 即可得到可直接运行的可执行文件；macOS `.dmg` 与 Linux `.tar.gz` 由 `npm run package:*`（或 CI release 工作流）生成。签名口径：明确不买商业证书——Windows 未签名、macOS 未公证（仅用固定本地证书 `Pinea Local Signing` 稳定系统授权，缺失时退回 ad-hoc），打开方式见官网说明（`docs/design.md` §17）。
 - 应用数据目录与旧版一致：Windows `%APPDATA%\cn.zhangjh.pinea`（`pinea.db`）与 WebView2 profile `%LOCALAPPDATA%\cn.zhangjh.pinea\EBWebView`，macOS `~/Library/Application Support/cn.zhangjh.pinea`，直接沿用历史、会话与登录态。
 - 工作区页面不注入任何框架运行时；只有外壳页面（`pinea://` 资产）通过 `window.__PINEA__` 与 Rust 通信。
 
@@ -75,10 +78,10 @@ Secret `PINEA_SITE_TOKEN`（对 `zhangjh/pinea-site` 有写权限的 GitHub toke
    - Windows：release 构建产物 `pinea.exe`
    - macOS：release 构建产物 `pinea`
    - 在工作流中构建完成后，于 pinea-site 创建/更新 GitHub Release（tag 为 `v<version>`）并上传产物
-   - 注：安装包（NSIS / DMG）与签名公证步骤尚未重建，待打包方案明确后补回
+   - 注：Windows 产物为裸 `pinea.exe`（不提供 NSIS 安装器）、macOS 为 `.dmg`、Linux 为 `.tar.gz`；未签名/未公证，口径见 `docs/design.md` §17
 
 需要重新构建已发布的版本时，可在 GitHub Actions 中手动运行本仓库的 Release 工作流并填入对应 tag。
 
 覆盖已有版本重新发布：`npm run release:update`（把本地 tag 移动到当前提交并强制推送；工作流会更新 pinea-site 中已有的 Release 并替换同名产物）。等价于脚本参数 `-u`：bash/zsh 下也可写 `npm run release -- -u`，但 `--` 的参数转发在不同终端 / npm 组合下并不可靠，优先使用不依赖参数转发的 `npm run release:update`。
 
-状态：桌面壳为 tao + wry + muda 薄壳（Windows 实机回归通过；macOS 未实机验证，见 docs/migration-wry.md）。
+状态：当前版本 v1.1.1。桌面壳为 tao + wry + muda 自建薄壳（Tauri 已移除，见 docs/migration-wry.md）；Windows 与 macOS 均已实机验证（macOS 基础浏览体验人工对标见 docs/mac-bench-checklist.md，双平台资源基准见 docs/resource-bench-report.md）。AI 相关功能为规划中，未交付。

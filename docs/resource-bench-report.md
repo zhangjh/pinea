@@ -193,11 +193,12 @@ release 复跑构建时工作区含并行会话未提交的调试/桥接改动�
    session 1、接电 41%、0 操作 60.1s）：total **1.56%**（修复前同实例 11.0%），
    外壳 UI renderer **0.03%**（前 7.25%）、GPU/utility 0.16%（前 2.47%）、
    WebView2 browser 0.21%、其他 renderer 0%；USS 164.2MB（7 进程）。
-   shell 渲染器常驻开销已消除；仅剩 main 1.17%（debug，门槛 <1%，前 0.86%）待
-   release 复测：官方 release 二进制 idle-attach main 1.22%、bench 隔离首分钟
-   1.87%，仍高于 1% 门槛，属周期性 tick 开销（GC 4s + sync 5s），已单列优化项。
-   该修复跨平台，macOS 0.17% 的外壳开销预计同步下降（WKWebView 下由
-   CoreAnimation 合成，故此前只表现为小量）。
+   shell 渲染器常驻开销已消除；仅剩 main 1.17%（debug，门槛 <1%，前 0.86%）。
+   release 复测（2026-12-28 16:20–16:34，v1.1.0 正式版）：官方 release 二进制
+   idle-attach main 1.22%、bench 隔离首分钟 1.87%，仍高于 1% 门槛，属周期性
+   tick 开销（GC 4s + sync 5s），已单列优化项。该修复跨平台生效（macOS
+   WKWebView 下由 CoreAnimation 合成，修复前仅表现为 0.17% 外壳开销；Mac
+   复测数值尚未回填 `baseline.json` macos 段，该段仍为 2026-12-26 首测数据）。
 4. **阈值校准记录**：`pinea30` 恢复峰值在 Windows 相对 `idle150` 达 2.3×（809.8 vs
    352.4），原因是温存冻结把闲置基准压低到 opened30 的一半；`bench_win.py` 已把
    Windows 恢复峰值判定改为 `≤ max(idle150, opened30) × 1.30`（809.8 ≤ 918），
@@ -249,7 +250,7 @@ release 复跑构建时工作区含并行会话未提交的调试/桥接改动�
 
 - 每场景**单次运行**、无置信区间；量级差异可信，几个百分点的差异不下结论。
 - 本地合成页（固定堆/DOM/泄漏速率），不等于真实站点（视频、复杂 SPA、扩展）；
-  网站体验对策见 `docs/mac-bench-checklist.md`（人工清单仍未完成）。
+  网站体验对策见 `docs/mac-bench-checklist.md`（人工清单已由用户真机验证，未逐项记录秒数，见 `remaining-tasks.md` P0-4）。
 - Windows 为 2026-12-28 首测（单次运行）：起跑接电、运行中转电池（`chrome*` 两场景
   可能处于电池供电）；经自动化会话以 `--no-sandbox` 启动（WebView2 与 Chrome 同
   口径），保留 GPU 进程；USS 与 PSS / `phys_footprint` 不可横比绝对值；未测 Chrome
