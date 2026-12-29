@@ -308,6 +308,7 @@ fn complete_bookmark_url(raw: &str) -> Option<String> {
 }
 
 /// 只保留可直接打开的 http/https 页面。
+#[cfg(test)]
 pub(crate) fn parse_bookmarks(raw: &str) -> Vec<Bookmark> {
     serde_json::from_str::<serde_json::Value>(raw)
         .map(|v| parse_bookmarks_value(&v))

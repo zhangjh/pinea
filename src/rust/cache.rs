@@ -31,6 +31,7 @@ pub const CLEAR_COOLDOWN_MS: i64 = 15 * 60_000;
 
 /// 应用标识 + 当前可执行文件名（去重）。macOS 的 WebKit 目录按 bundle id 命名，
 /// 开发期直接跑二进制时则按可执行文件名命名。
+#[cfg(any(target_os = "macos", test))]
 fn store_ids() -> Vec<String> {
     let mut ids = vec![crate::shell::APP_IDENTIFIER.to_string()];
     if let Ok(exe) = std::env::current_exe() {

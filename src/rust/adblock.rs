@@ -79,6 +79,7 @@ pub const COSMETIC_SELECTORS: &[&str] = &[
 ];
 
 /// True when `host` equals a blocked suffix or is a subdomain of one.
+#[cfg(test)]
 pub fn host_blocked(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     BLOCKED_HOSTS
@@ -641,6 +642,9 @@ pub const SCRIPTLET_RESOURCES: (&str, &str) = (
     "https://raw.githubusercontent.com/gorhill/uBlock/1.46.0/assets/resources/scriptlets.js",
 );
 
+/// `hash` / `list_names` 仅用于 macOS 原生内容拦截规则生成；构建期的哈希与
+/// 列表数量在所有平台都用于诊断日志，故非 macOS 下这两个字段无读者。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Rules {
     pub engine: adblock::Engine,
     /// Content hash of the cached lists (keys native compiled rules).
@@ -946,14 +950,17 @@ fn download_if_stale(
 // ---------------------------------------------------------------------------
 
 /// WebKit per-list rule limit is 150k; leave headroom.
+#[cfg(target_os = "macos")]
 const MAX_CB_RULES: usize = 120_000;
 
+#[cfg(target_os = "macos")]
 fn cb_dir() -> PathBuf {
     data_dir().join("cb")
 }
 
 /// Returns `(rules_hash, list_count)`. Generates and caches the chunk files
 /// on first use for this list hash.
+#[cfg(target_os = "macos")]
 pub fn content_blocking_plan() -> (String, usize) {
     let rs = rules();
     let dir = cb_dir();
@@ -978,10 +985,12 @@ pub fn content_blocking_plan() -> (String, usize) {
 }
 
 /// Cached content-blocking JSON for chunk `index` of `hash`.
+#[cfg(target_os = "macos")]
 pub fn content_blocking_chunk(hash: &str, index: usize) -> Option<String> {
     std::fs::read_to_string(cb_dir().join(format!("{hash}-{index}.json"))).ok()
 }
 
+#[cfg(target_os = "macos")]
 fn generate_content_blocking_chunks(rs: &Rules, dir: &Path) -> Result<usize, String> {
     use adblock::content_blocking::CbType;
     if rs.list_names.is_empty() {

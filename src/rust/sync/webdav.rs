@@ -495,7 +495,13 @@ fn http_once(
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let config = rustls::ClientConfig::builder()
+        // rustls 0.23.48+ 将 ring provider 标为 deprecated（不支持后量子算法）；
+        // 本项目仍锁定 ring（见 Cargo.toml），避免 aws-lc-rs 的 cmake/NASM 构建成本。
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS 配置失败: {e}"))?
             .with_root_certificates(roots)
             .with_no_client_auth();
         let server_name = rustls::pki_types::ServerName::try_from(host.clone())
