@@ -625,13 +625,15 @@ mod win {
 
     /// Frame + title-bar rects (physical pixels) inside the main window's
     /// client area: bottom-docked over the page content area (right of the
-    /// sidebar, below the top bar). The top `DOCK_BAR_H` logical px of the
-    /// dock belongs to the shell-UI title bar; the clip frame (which hosts the
-    /// DevTools window) starts below it so Chromium's caption stays cropped.
+    /// sidebar, below the top bar, left of the AI panel). The top `DOCK_BAR_H`
+    /// logical px of the dock belongs to the shell-UI title bar; the clip frame
+    /// (which hosts the DevTools window) starts below it so Chromium's caption
+    /// stays cropped.
     fn compute_geom(
         main: Hwnd,
         sidebar_w: f64,
         ui_zoom: f64,
+        ai_panel_w: f64,
         scale: f64,
     ) -> Option<(FrameGeom, BarGeom)> {
         let mut rc = zero_rect();
@@ -645,7 +647,8 @@ mod win {
         }
         let top_px = (TOPBAR_H * ui_zoom * scale).round() as i32;
         let x = (sidebar_w * scale).round() as i32;
-        let content_w = (cw - x).max(120);
+        let panel_px = (ai_panel_w * scale).round() as i32;
+        let content_w = (cw - x - panel_px).max(120);
         let content_h = (ch - top_px).max(120);
         let dock_h = ((content_h as f64 * DOCK_RATIO).round() as i32).max(1);
         let dock_top = top_px + content_h - dock_h;
@@ -717,10 +720,10 @@ mod win {
         HOOK_SHELL.with(|s| *s.borrow_mut() = None);
     }
 
-    fn sidebar_zoom(shell: &Shell) -> (f64, f64) {
+    fn sidebar_zoom(shell: &Shell) -> (f64, f64, f64) {
         let st = shell.state();
         let core = st.0.lock().unwrap();
-        (core.sidebar_w, core.ui_zoom)
+        (core.sidebar_w, core.ui_zoom, core.ai_panel_w)
     }
 
     /// Position (or hide) the shell UI's `#devtools-bar` overlay. Coordinates
@@ -764,6 +767,11 @@ mod win {
     pub(super) fn layout(shell: &Shell, sidebar_w: f64, ui_zoom: f64) {
         let info = shell.window_info();
         let scale = if info.scale > 0.0 { info.scale } else { 1.0 };
+        let ai_panel_w = {
+            let st = shell.state();
+            let core = st.0.lock().unwrap();
+            core.ai_panel_w
+        };
         let Some((frame, dev, insets, g, bar)) = STATE.with(|s| {
             let mut b = s.borrow_mut();
             let State::Docked(p) = &mut *b else {
@@ -779,7 +787,7 @@ mod win {
                 p.insets = measure_insets(p.dev, scale);
                 p.scale = scale;
             }
-            let (g, bar) = compute_geom(p.main, sidebar_w, ui_zoom, scale)?;
+            let (g, bar) = compute_geom(p.main, sidebar_w, ui_zoom, ai_panel_w, scale)?;
             Some((p.frame, p.dev, p.insets, g, bar))
         }) else {
             emit_bar(shell, None);
@@ -811,10 +819,11 @@ mod win {
             .map(|w| w.hwnd() as Hwnd)
             .filter(|h| !h.is_null())
             .ok_or("no main window")?;
-        let (sidebar_w, ui_zoom) = sidebar_zoom(shell);
+        let (sidebar_w, ui_zoom, ai_panel_w) = sidebar_zoom(shell);
         let info = shell.window_info();
         let scale = if info.scale > 0.0 { info.scale } else { 1.0 };
-        let (geom, _bar) = compute_geom(main, sidebar_w, ui_zoom, scale).ok_or("no client rect")?;
+        let (geom, _bar) =
+            compute_geom(main, sidebar_w, ui_zoom, ai_panel_w, scale).ok_or("no client rect")?;
         let orig_rect = WinRect::of(dev);
         let insets = measure_insets(dev, scale);
 

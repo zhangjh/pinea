@@ -66,6 +66,7 @@ function installMock(page, snapshot, opts = {}) {
         ai: Object.assign(
           {
             enabled: false,
+            context_enabled: true,
             base_url: 'https://api.openai.com/v1',
             model: 'gpt-4o-mini',
             key_configured: false,
@@ -78,6 +79,26 @@ function installMock(page, snapshot, opts = {}) {
           },
           clone(opts.ai || {})
         ),
+        aiPanelCalls: [],
+        aiPageCtx: clone(
+          opts.pageCtx || {
+            url: 'https://example.com/',
+            title: 'Example Domain',
+            lang: 'zh-CN',
+            blocks: [
+              { id: 'p1', kind: 'h1', text: '示例条款' },
+              { id: 'p2', kind: 'p', text: '自动续费条款：到期前 24 小时可取消，逾期按原价续费。' },
+              { id: 'p3', kind: 'p', text: '违约金为订单金额的 20%。' },
+            ],
+            selection: '',
+            truncated: false,
+          }
+        ),
+        aiPageError: opts.aiPageError || '',
+        aiPageTables: clone(opts.pageTables || []),
+        aiPageChunks: clone(opts.aiPageChunks || null),
+        lastReveal: null,
+        lastTableExport: null,
         aiChunks: clone(opts.aiChunks || ['连接', '正常', '。']),
         aiUsage: clone(opts.aiUsage || { prompt_tokens: 12, completion_tokens: 5 }),
         aiError: opts.aiError || '',
@@ -706,9 +727,48 @@ function installMock(page, snapshot, opts = {}) {
         ai_save_config: ({ patch }) => {
           const p = patch || {};
           if (p.enabled !== undefined) state.ai.enabled = !!p.enabled;
+          if (p.contextEnabled !== undefined) state.ai.context_enabled = !!p.contextEnabled;
           if (p.baseUrl !== undefined) state.ai.base_url = p.baseUrl;
           if (p.model !== undefined) state.ai.model = p.model;
           return clone(state.ai);
+        },
+        set_ai_panel: ({ open }) => {
+          state.aiPanelCalls.push({ open: !!open });
+          state.aiPanelOpen = !!open;
+          return null;
+        },
+        ai_page_extract: ({ tabId }) => {
+          if (state.ai.context_enabled === false) {
+            throw new Error('已在 AI 设置中关闭页面上下文，开启后才能读取当前页。');
+          }
+          if (state.aiPageError) throw new Error(state.aiPageError);
+          const a = activeNode() || {};
+          const c = state.aiPageCtx;
+          const blocks = c.blocks || [];
+          return clone({
+            tabId: tabId || a.id || '',
+            url: c.url || a.url || '',
+            title: c.title || a.title || '',
+            lang: c.lang || 'zh-CN',
+            blocks,
+            selection: c.selection || '',
+            chars: c.chars !== undefined ? c.chars : blocks.reduce((n, b) => n + String(b.text || '').length, 0),
+            truncated: !!c.truncated,
+          });
+        },
+        ai_page_tables: () => {
+          if (state.ai.context_enabled === false) {
+            throw new Error('已在 AI 设置中关闭页面上下文，开启后才能读取当前页。');
+          }
+          return clone({ tables: state.aiPageTables || [] });
+        },
+        ai_page_reveal: ({ tabId, blockId }) => {
+          state.lastReveal = { tabId, blockId };
+          return null;
+        },
+        ai_export_table: ({ tabId, tableId }) => {
+          state.lastTableExport = { tabId, tableId };
+          return { path: `/tmp/pinea-table-${tableId}.csv` };
         },
         ai_save_key: ({ key }) => {
           if (!String(key || '').trim()) throw new Error('API Key 不能为空');
@@ -725,7 +785,8 @@ function installMock(page, snapshot, opts = {}) {
         ai_chat: ({ streamId, messages, feature }) => {
           if (state.aiError) throw new Error(state.aiError);
           if (!state.ai.key_configured) throw new Error('尚未配置 API Key，请先在设置中填写');
-          for (const delta of state.aiChunks) {
+          const chunks = feature !== 'test' && state.aiPageChunks ? state.aiPageChunks : state.aiChunks;
+          for (const delta of chunks) {
             for (const cb of state.listeners['ai-stream'] || []) {
               cb({ payload: { stream_id: streamId, delta } });
             }
@@ -736,10 +797,34 @@ function installMock(page, snapshot, opts = {}) {
           state.lastAiChat = { streamId, messages, feature };
           return {
             ok: true,
-            text: state.aiChunks.join(''),
+            text: chunks.join(''),
             prompt_tokens: state.aiUsage.prompt_tokens,
             completion_tokens: state.aiUsage.completion_tokens,
             model: state.ai.model,
+          };
+        },
+        ai_test_connection: ({ streamId, key, baseUrl, model }) => {
+          if (state.aiError) throw new Error(state.aiError);
+          const k = String(key || '').trim();
+          if (!k && !state.ai.key_configured) throw new Error('尚未配置 API Key，请先在设置中填写');
+          const m = String(model || '').trim();
+          if (!m) throw new Error('模型名称不能为空');
+          const chunks = state.aiChunks;
+          for (const delta of chunks) {
+            for (const cb of state.listeners['ai-stream'] || []) {
+              cb({ payload: { stream_id: streamId, delta } });
+            }
+          }
+          state.ai.calls += 1;
+          state.ai.prompt_tokens += state.aiUsage.prompt_tokens;
+          state.ai.completion_tokens += state.aiUsage.completion_tokens;
+          state.lastAiTest = { streamId, key: k, baseUrl, model: m };
+          return {
+            ok: true,
+            text: chunks.join(''),
+            prompt_tokens: state.aiUsage.prompt_tokens,
+            completion_tokens: state.aiUsage.completion_tokens,
+            model: m,
           };
         },
       };

@@ -8,7 +8,7 @@
 
 use super::runtime;
 use super::{assets, ipc, Shell};
-use crate::inject::{BRIDGE_JS, CLOSE_SHIM_JS, PERM_JS, PROBE_JS};
+use crate::inject::{BRIDGE_JS, CLOSE_SHIM_JS, PAGE_AI_JS, PERM_JS, PROBE_JS};
 use crate::vault::autofill::VAULT_JS;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::http::Request;
@@ -905,7 +905,9 @@ pub fn build_tab_webview(
         builder = builder
             .with_initialization_script(PROBE_JS)
             .with_initialization_script(PERM_JS)
-            .with_initialization_script(BRIDGE_JS);
+            .with_initialization_script(BRIDGE_JS)
+            // P1-3 页面理解：提取/定位/划词气泡；token 随每 webview 随机生成。
+            .with_initialization_script(PAGE_AI_JS.replace("__PINEA_AI_TOKEN__", &key_token));
         // 无痕工作区不注入密码保险库脚本（不查询、不保存、不填充）。
         if !incognito {
             builder = builder.with_initialization_script(VAULT_JS);
@@ -1128,7 +1130,7 @@ pub fn build_tab_webview(
     #[cfg(target_os = "macos")]
     let mut mac_initial_hash: Option<String> = None;
     #[cfg(target_os = "macos")]
-    let mac_scripts = mac_scripts_for(&close_token, script_opened, adblock_js.as_deref(), !incognito);
+    let mac_scripts = mac_scripts_for(&key_token, &close_token, script_opened, adblock_js.as_deref(), !incognito);
     #[cfg(target_os = "macos")]
     {
         use wry::WebViewBuilderExtMacos;
@@ -1378,6 +1380,7 @@ fn make_mac_config(
 /// the webview.
 #[cfg(target_os = "macos")]
 fn mac_scripts_for(
+    key_token: &str,
     close_token: &str,
     script_opened: bool,
     guard: Option<&str>,
@@ -1387,6 +1390,7 @@ fn mac_scripts_for(
         PROBE_JS.to_string(),
         PERM_JS.to_string(),
         BRIDGE_JS.to_string(),
+        PAGE_AI_JS.replace("__PINEA_AI_TOKEN__", key_token),
     ];
     if vault_enabled {
         scripts.push(VAULT_JS.to_string());
@@ -2149,13 +2153,15 @@ pub fn refresh_adblock_tabs(
                 let Some(wv) = ms.webviews.get(&label) else {
                     continue;
                 };
-                let (url, script_opened, close_token, incognito) = {
+                #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+                let (url, script_opened, key_token, close_token, incognito) = {
                     let st = sh.state();
                     let core = st.0.lock().unwrap();
                     match core.tabs.get(&tab_id) {
                         Some(rt) => (
                             rt.current_url.clone(),
                             rt.script_opened,
+                            rt.key_token.clone(),
                             rt.close_token.clone(),
                             rt.incognito,
                         ),
@@ -2168,6 +2174,7 @@ pub fn refresh_adblock_tabs(
                 #[cfg(target_os = "macos")]
                 {
                     let scripts = mac_scripts_for(
+                        key_token.as_deref().unwrap_or(""),
                         close_token.as_deref().unwrap_or(""),
                         script_opened,
                         guard.as_deref(),

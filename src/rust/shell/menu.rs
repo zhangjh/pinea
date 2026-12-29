@@ -54,6 +54,7 @@ pub fn build_app_menu() -> Option<muda::Menu> {
         &item("downloads", "下载内容", Some("CmdOrCtrl+J")),
         &item("budget", "资源与预算", Some("CmdOrCtrl+Shift+M")),
         &item("ai", "AI 助手", None),
+        &item("ai_panel", "AI 对话面板", Some("CmdOrCtrl+Shift+A")),
         &item("toggle_sidebar", "折叠 / 展开侧栏", Some("CmdOrCtrl+B")),
     ]);
 

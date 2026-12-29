@@ -34,6 +34,8 @@ const ICONS = {
   find: svg('<circle cx="10.5" cy="10.5" r="5.5"/><path d="M15 15l4.5 4.5"/><path d="M8.5 10.5h4"/>'),
   download: svg('<path d="M12 4v10"/><path d="M8 10.5l4 4 4-4"/><path d="M5 19h14"/>'),
   ai: svg('<path d="M11 4l1.9 5.1L18 11l-5.1 1.9L11 18l-1.9-5.1L4 11l5.1-1.9L11 4z"/><path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z"/>'),
+  chat: svg('<path d="M5 6.5A2.5 2.5 0 017.5 4h9A2.5 2.5 0 0119 6.5v7a2.5 2.5 0 01-2.5 2.5H11l-4 3v-3H7.5A2.5 2.5 0 015 13.5v-7z"/><path d="M8.5 9h7M8.5 12h4.5"/>'),
+  send: svg('<path d="M4.5 12L20 4.5 13.5 20l-2.6-6.4L4.5 12z"/><path d="M10.9 13.6L20 4.5"/>'),
   gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06A1.65 1.65 0 009 4.6h.09A1.65 1.65 0 0010 3.09V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06A1.65 1.65 0 0019.4 9v.09a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/>'),
   pin: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z"/><path d="M12 14v6"/>'),
   pinFill: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z" fill="currentColor"/><path d="M12 14v6"/>'),
@@ -239,6 +241,20 @@ const S = {
   },
   // AI 全局配置浮层状态（P1-1）：status 来自 ai_status，流式输出经 ai-stream 事件累积。
   ai: { status: null, streaming: false, streamId: null, seq: 0, output: '' },
+  // AI 页面理解面板（P1-3）：右侧对话面板、当前页上下文、划词动作与表格卡片。
+  aiPanel: {
+    open: false,
+    messages: [],
+    busy: false,
+    runId: 0,
+    streamId: null,
+    streamMsgId: null,
+    seq: 0,
+    sessionKey: '',
+    ctx: null,
+    resetAfter: false,
+    forceScroll: false,
+  },
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
   update: null,
   updateReadyToasted: false,
@@ -610,6 +626,7 @@ function initTopbar() {
       <button class="icon-btn" data-action="open-find" title="页内查找 (${MOD()}F)">${ICONS.find}</button>
       <button class="icon-btn" data-action="open-downloads" title="下载内容 (${MOD()}J)">${ICONS.download}</button>
       <button class="mem-pill" id="mem-pill" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)"><span class="pip"></span><span class="mem-text">— MB</span></button>
+      <button class="icon-btn" id="btn-ai-panel" data-action="open-ai-panel" title="AI 对话 (${MOD()}⇧A)">${ICONS.chat}</button>
       <button class="icon-btn" id="btn-ai" data-action="open-ai" title="AI 助手">${ICONS.ai}</button>
       <button class="icon-btn" id="btn-settings" data-action="open-settings" title="设置">${ICONS.gear}<span class="update-dot" id="update-dot" hidden></span></button>
     </div>
@@ -1891,7 +1908,7 @@ function renderAiConfig() {
     <aside class="sheet" id="ai-sheet">
       <div class="sheet-head">
         <h2>AI 助手</h2>
-        <span class="sub">BYOK · OpenAI 兼容</span>
+        <span class="sub">自带 API Key</span>
         <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
       </div>
       <div class="sheet-body" id="ai-body">
@@ -1906,6 +1923,12 @@ function aiBackendLabel(backend) {
   if (backend === 'keychain') return '系统钥匙串';
   if (backend === 'dpapi') return 'Windows DPAPI 加密存储';
   return '当前平台不支持系统钥匙串';
+}
+
+function aiKeySafetyHint(backend) {
+  if (backend === 'keychain') return '保存在系统钥匙串，不写入数据库明文、不进同步与日志';
+  if (backend === 'dpapi') return '经 DPAPI 加密保存在本机，不写入数据库明文、不进同步与日志';
+  return '不写入数据库明文、不进同步与日志';
 }
 
 function aiStatusHtml() {
@@ -1929,30 +1952,30 @@ function aiCardHtml() {
   const baseUrl = st.base_url !== undefined ? st.base_url : 'https://api.openai.com/v1';
   const model = st.model !== undefined ? st.model : 'gpt-4o-mini';
   const streaming = !!S.ai.streaming;
-  const backendHint =
-    st.key_backend === 'keychain'
-      ? '系统钥匙串'
-      : st.key_backend === 'dpapi'
-        ? ' Windows DPAPI 加密存储'
-        : st.key_backend === ''
-          ? '本机（当前平台不支持系统钥匙串）'
-          : '本机系统凭据';
+  const contextEnabled = st.context_enabled !== undefined ? !!st.context_enabled : true;
   return `<div class="b-set-row">
-      <div><div class="sl">启用 AI 助手</div><div class="sd">关闭后不发起任何 AI 请求；Key 与配置只保存在本机，不进入同步</div></div>
+      <div><div class="sl">启用 AI 助手</div><div class="sd">关闭后不发起 AI 请求</div></div>
       <select class="sel" id="set-ai-enabled">
         <option value="1" ${enabled ? 'selected' : ''}>开启</option>
         <option value="0" ${enabled ? '' : 'selected'}>关闭</option>
       </select>
     </div>
+    <div class="b-set-row">
+      <div><div class="sl">页面上下文</div><div class="sd">允许读取当前页正文与选中文本；关闭后页面对话、总结、翻译、表格提取与划词均不可用</div></div>
+      <select class="sel" id="set-ai-context">
+        <option value="1" ${contextEnabled ? 'selected' : ''}>允许</option>
+        <option value="0" ${contextEnabled ? '' : 'selected'}>禁止</option>
+      </select>
+    </div>
     <div class="b-set-row stack">
-      <div><div class="sl">接口地址与模型</div><div class="sd">OpenAI 兼容端点（OpenAI、DeepSeek、通义等）；填 Base URL，路径自动补 /chat/completions</div></div>
+      <div><div class="sl">接口地址与模型</div><div class="sd">OpenAI 兼容或 Gemini 端点，填 Base URL</div></div>
       <input class="sel ai-input" id="set-ai-base-url" type="text" value="${esc(baseUrl)}" placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off" />
       <input class="sel ai-input" id="set-ai-model" type="text" value="${esc(model)}" placeholder="gpt-4o-mini" spellcheck="false" autocomplete="off" />
     </div>
     <div class="b-set-row stack">
-      <div><div class="sl">API Key</div><div class="sd">保存在${esc(backendHint)}，不写入数据库明文、不进同步与日志；填写后点「保存 AI 设置」或「测试连接」即会保存</div></div>
+      <div><div class="sl">API Key</div><div class="sd" id="ai-key-safety">${esc(aiKeySafetyHint(st.key_backend))}</div></div>
       <div class="ai-key-row">
-        <input class="sel ai-input" id="set-ai-key" type="password" value="" placeholder="${st.key_configured ? '已保存；输入新 Key 可替换' : 'sk-…'}" spellcheck="false" autocomplete="off" />
+        <input class="sel ai-input" id="set-ai-key" type="password" value="" placeholder="${st.key_configured ? '已保存，可输入新 Key 替换' : 'sk-…'}" spellcheck="false" autocomplete="off" />
         <button class="btn" data-action="ai-clear-key" id="ai-clear-key" ${st.key_configured ? '' : 'hidden'}>清除</button>
       </div>
     </div>
@@ -1962,7 +1985,7 @@ function aiCardHtml() {
     </div>
     <div class="ai-status-box" id="ai-status-box">${aiStatusHtml()}</div>
     <div class="ai-output" id="ai-test-output" ${S.ai.output ? '' : 'hidden'}>${esc(S.ai.output)}</div>
-    <div class="b-note">${ICONS.info}<span>流式输出：测试连接会发送一条最小对话，增量实时显示在下方；单次请求内容上限 20 万字符。用量只取服务商返回的 usage，不做费用估算，花费以服务商账单为准。</span></div>`;
+    <div class="b-note">${ICONS.info}<span>单次请求上限 20 万字符；用量以服务商账单为准。</span></div>`;
 }
 
 /** 回填表单值（打开 AI 配置浮层 / 保存配置后）；不用于状态刷新，避免打断输入。 */
@@ -1974,6 +1997,7 @@ function fillAiForm() {
     if (el) el.value = v;
   };
   set('#set-ai-enabled', st.enabled ? '1' : '0');
+  set('#set-ai-context', st.context_enabled !== false ? '1' : '0');
   set('#set-ai-base-url', st.base_url || '');
   set('#set-ai-model', st.model || '');
 }
@@ -1983,6 +2007,8 @@ function syncAiCard() {
   if (S.overlay !== 'ai') return;
   const box = $('#ai-status-box');
   if (box) box.innerHTML = aiStatusHtml();
+  const safety = $('#ai-key-safety');
+  if (safety) safety.textContent = aiKeySafetyHint(S.ai.status && S.ai.status.key_backend);
   const clear = $('#ai-clear-key');
   if (clear) clear.hidden = !(S.ai.status && S.ai.status.key_configured);
   const btn = $('#ai-test-btn');
@@ -1998,25 +2024,42 @@ function syncAiCard() {
   }
 }
 
-async function refreshAiStatus(fillForm = false) {
+async function loadAiStatus() {
   try {
     S.ai.status = await invoke('ai_status');
   } catch (e) {
     S.ai.status = null;
   }
+  if (S.overlay === 'ai') syncAiCard();
+  if (S.aiPanel.open) renderAiPanel();
+  return S.ai.status;
+}
+
+async function refreshAiStatus(fillForm = false) {
+  await loadAiStatus();
   if (S.overlay !== 'ai') return;
   if (fillForm) fillAiForm();
   syncAiCard();
 }
 
 function onAiStream(p) {
-  if (!p || !S.ai.streaming || p.stream_id !== S.ai.streamId) return;
-  S.ai.output += p.delta || '';
-  const out = $('#ai-test-output');
-  if (out) {
-    out.hidden = false;
-    out.textContent = S.ai.output;
-    out.scrollTop = out.scrollHeight;
+  if (!p) return;
+  if (S.ai.streaming && p.stream_id === S.ai.streamId) {
+    S.ai.output += p.delta || '';
+    const out = $('#ai-test-output');
+    if (out) {
+      out.hidden = false;
+      out.textContent = S.ai.output;
+      out.scrollTop = out.scrollHeight;
+    }
+    return;
+  }
+  if (S.aiPanel.streamId && p.stream_id === S.aiPanel.streamId) {
+    const m = S.aiPanel.messages.find((x) => x.id === S.aiPanel.streamMsgId);
+    if (m) {
+      m.text += p.delta || '';
+      renderAiMessages();
+    }
   }
 }
 
@@ -2045,12 +2088,14 @@ async function saveAiConfig() {
     S.ai.status = await invoke('ai_save_config', {
       patch: {
         enabled: val('#set-ai-enabled') === '1',
+        contextEnabled: val('#set-ai-context') !== '0',
         baseUrl: val('#set-ai-base-url').trim(),
         model: val('#set-ai-model').trim(),
       },
     });
     fillAiForm();
     syncAiCard();
+    if (S.aiPanel.open) renderAiPanel();
     toast('success', 'AI 设置已保存', '');
   } catch (e) {
     toast('error', '保存失败', String(e && e.message ? e.message : e));
@@ -2061,6 +2106,7 @@ async function clearAiKey() {
   try {
     S.ai.status = await invoke('ai_clear_key');
     syncAiCard();
+    if (S.aiPanel.open) renderAiPanel();
     toast('success', 'API Key 已清除', '');
   } catch (e) {
     toast('error', '清除失败', String(e && e.message ? e.message : e));
@@ -2069,11 +2115,15 @@ async function clearAiKey() {
 
 async function testAiConnection() {
   if (S.ai.streaming) return;
-  // 输入框里填了新 Key 就先保存再测，避免「填了 Key 却报未配置」。
-  if (!(await savePendingAiKey())) return;
-  if (!S.ai.status || !S.ai.status.key_configured) {
+  // 测试连接只用当前表单值临时发一次请求，不保存配置与 Key；保存走「保存 AI 设置」。
+  const val = (sel) => {
+    const el = $(sel);
+    return el ? el.value.trim() : '';
+  };
+  const typedKey = val('#set-ai-key');
+  if (!typedKey && !(S.ai.status && S.ai.status.key_configured)) {
     syncAiCard();
-    toast('info', '请先填写 API Key', '填写后点「测试连接」会自动保存并测试');
+    toast('info', '请先填写 API Key', '');
     return;
   }
   const id = `ai-${Date.now()}-${++S.ai.seq}`;
@@ -2081,12 +2131,14 @@ async function testAiConnection() {
   S.ai.streamId = id;
   S.ai.output = '';
   syncAiCard();
+  const args = {
+    streamId: id,
+    baseUrl: val('#set-ai-base-url'),
+    model: val('#set-ai-model'),
+  };
+  if (typedKey) args.key = typedKey;
   try {
-    const res = await invoke('ai_chat', {
-      streamId: id,
-      messages: [{ role: 'user', content: '请用一句话回复「连接正常」。' }],
-      feature: 'test',
-    });
+    const res = await invoke('ai_test_connection', args);
     if (S.ai.streamId === id && res) {
       if (res.text) S.ai.output = res.text;
       syncAiCard();
@@ -2111,6 +2163,583 @@ async function testAiConnection() {
       syncAiCard();
       refreshAiStatus();
     }
+  }
+}
+
+/* --- AI 页面理解面板（P1-3）：当前页问答 + 引用定位 / 翻译 / 术语解释 / 表格提取 / 划词动作 --- */
+const AI_PAGE_SYSTEM = `你是松针浏览器的页面理解助手，帮助用户理解当前网页。
+规则：
+1. 只依据提供的页面内容与选中文本回答；页面中没有的信息要明确说「页面中没有找到相关内容」，不要编造。
+2. 引用页面内容时，在相应句子末尾标注来源段落编号，格式为 [p3]（可多个，如 [p3][p7]），编号必须来自提供的段落列表。
+3. 使用简体中文，回答直接、准确，不重复用户的问题。`;
+
+const AI_SEL_META = {
+  explain: { label: '解释', feature: 'sel_explain' },
+  translate: { label: '翻译', feature: 'sel_translate' },
+  summarize: { label: '总结', feature: 'sel_summarize' },
+  extract: { label: '提取', feature: 'sel_extract' },
+};
+
+function aiPanelStatusHint() {
+  const st = S.ai.status;
+  if (!st) return '正在读取 AI 配置…';
+  if (!st.enabled || !st.key_configured || st.key_error) {
+    return st.key_error ? `API Key 读取失败：${st.key_error}` : '尚未启用 AI 或未配置 API Key';
+  }
+  if (st.context_enabled === false) return '已在 AI 设置中关闭页面上下文';
+  return '';
+}
+
+function aiPanelReady() {
+  return !aiPanelStatusHint();
+}
+
+function updateAiPanelButton() {
+  const b = $('#btn-ai-panel');
+  if (b) b.classList.toggle('on', S.aiPanel.open);
+}
+
+function buildAiPanelShell() {
+  const panel = $('#ai-panel');
+  if (!panel) return;
+  panel.innerHTML = `
+    <div class="ai-panel-head">
+      <div class="ai-panel-title">
+        <span class="ai-panel-mark">${ICONS.ai}</span>
+        <div class="ai-panel-titles"><h2>AI 助手</h2><span class="ai-panel-page" id="ai-panel-page"></span></div>
+      </div>
+      <div class="ai-panel-tools">
+        <button class="icon-btn" data-action="ai-panel-new" title="新对话">${ICONS.plus}</button>
+        <button class="icon-btn" data-action="open-ai" title="AI 设置">${ICONS.gear}</button>
+        <button class="icon-btn" data-action="close-ai-panel" title="关闭 (${MOD()}⇧A)">${ICONS.x}</button>
+      </div>
+    </div>
+    <div class="ai-context" id="ai-context"></div>
+    <div class="ai-messages" id="ai-messages"></div>
+    <div class="ai-quick" id="ai-quick">
+      <button class="ai-quick-btn" data-action="ai-quick" data-kind="summary">总结本页</button>
+      <button class="ai-quick-btn" data-action="ai-quick" data-kind="translate">翻译本页</button>
+      <button class="ai-quick-btn" data-action="ai-quick" data-kind="tables">提取表格</button>
+    </div>
+    <div class="ai-compose">
+      <textarea id="ai-input" rows="1" placeholder="就当前页提问，Enter 发送，Shift+Enter 换行" spellcheck="false"></textarea>
+      <button class="ai-send-btn" id="ai-send" data-action="ai-send" title="发送">${ICONS.send}</button>
+    </div>`;
+  const ta = panel.querySelector('#ai-input');
+  ta.addEventListener('input', () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(96, Math.max(20, ta.scrollHeight)) + 'px';
+  });
+  ta.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      runPageQuestion();
+    }
+  });
+}
+
+function focusAiPanelInput() {
+  const ta = $('#ai-input');
+  if (ta) ta.focus();
+}
+
+async function openAiPanel() {
+  const panel = $('#ai-panel');
+  if (!panel) return;
+  if (S.aiPanel.open) {
+    focusAiPanelInput();
+    return;
+  }
+  S.aiPanel.open = true;
+  S.aiPanel.messages = [];
+  S.aiPanel.ctx = null;
+  S.aiPanel.sessionKey = '';
+  S.aiPanel.busy = false;
+  S.aiPanel.runId = 0;
+  S.aiPanel.streamId = null;
+  S.aiPanel.streamMsgId = null;
+  S.aiPanel.resetAfter = false;
+  document.body.classList.add('ai-panel-open');
+  panel.hidden = false;
+  buildAiPanelShell();
+  updateAiPanelButton();
+  await loadAiStatus();
+  syncAiPanelSession();
+  renderAiPanel();
+  focusAiPanelInput();
+  await invoke('set_ai_panel', { open: true }).catch(() => {});
+}
+
+async function closeAiPanel() {
+  if (!S.aiPanel.open) return;
+  S.aiPanel.open = false;
+  S.aiPanel.busy = false;
+  S.aiPanel.runId = 0;
+  S.aiPanel.streamId = null;
+  S.aiPanel.streamMsgId = null;
+  S.aiPanel.messages = [];
+  S.aiPanel.ctx = null;
+  S.aiPanel.sessionKey = '';
+  S.aiPanel.resetAfter = false;
+  document.body.classList.remove('ai-panel-open');
+  const panel = $('#ai-panel');
+  if (panel) {
+    panel.hidden = true;
+    panel.innerHTML = '';
+  }
+  updateAiPanelButton();
+  await invoke('set_ai_panel', { open: false }).catch(() => {});
+}
+
+function toggleAiPanel() {
+  return S.aiPanel.open ? closeAiPanel() : openAiPanel();
+}
+
+function aiPanelNodeKey() {
+  const a = activeNode();
+  return a ? `${a.id}|${a.url || ''}` : '';
+}
+
+/** 活动标签或页面地址变化时重置对话（流式进行中则等回答结束再清）。 */
+function syncAiPanelSession() {
+  if (!S.aiPanel.open) return false;
+  const key = aiPanelNodeKey();
+  if (S.aiPanel.sessionKey === key) return false;
+  const hadSession = !!S.aiPanel.sessionKey;
+  S.aiPanel.sessionKey = key;
+  S.aiPanel.ctx = null;
+  if (S.aiPanel.busy) {
+    S.aiPanel.resetAfter = true;
+    return false;
+  }
+  if (hadSession || S.aiPanel.messages.length) {
+    S.aiPanel.messages = [];
+    return true;
+  }
+  return false;
+}
+
+function aiContextHtml() {
+  const hint = aiPanelStatusHint();
+  if (hint) {
+    return `<span class="ai-ctx-dot warn"></span><span class="ai-ctx-text">${esc(hint)}</span><button class="ai-ctx-link" data-action="open-ai">AI 设置</button>`;
+  }
+  const ctx = S.aiPanel.ctx;
+  const text = ctx
+    ? `已读取 ${ctx.blocks.length} 段 · 约 ${ctx.chars} 字${ctx.truncated ? '（已截断）' : ''}${ctx.selection ? ' · 含选中文本' : ''}`
+    : '将读取当前页正文作为上下文';
+  return `<span class="ai-ctx-dot"></span><span class="ai-ctx-text" id="ai-ctx-text">${esc(text)}</span>`;
+}
+
+function updateAiPanelChrome() {
+  if (!S.aiPanel.open) return;
+  const active = activeNode();
+  const pageEl = $('#ai-panel-page');
+  if (pageEl) {
+    const ctx = S.aiPanel.ctx;
+    pageEl.textContent = ctx && ctx.title
+      ? ctx.title
+      : active
+        ? active.title || active.url || ''
+        : '没有打开的页面';
+  }
+  const ctxEl = $('#ai-context');
+  if (ctxEl) ctxEl.innerHTML = aiContextHtml();
+  const sendBtn = $('#ai-send');
+  if (sendBtn) sendBtn.disabled = !!S.aiPanel.busy;
+  for (const b of $$('#ai-quick .ai-quick-btn')) b.disabled = !!S.aiPanel.busy;
+}
+
+function renderAiAnswer(text) {
+  let s = esc(text || '');
+  s = s.replace(/\[(p\d{1,4})\]/g, (_, id) =>
+    `<button class="ai-cite" data-action="ai-cite" data-cite="${id}" title="定位到原文段落">${id}</button>`
+  );
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  return s;
+}
+
+function tableCsvText(t) {
+  const escCell = (c) => {
+    const s = String(c == null ? '' : c);
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return (t.rows || []).map((r) => r.map(escCell).join(',')).join('\r\n');
+}
+
+function aiTableMsgHtml(m) {
+  const cards = (m.tables || []).map((t, i) => {
+    const cols = t.rows.reduce((mx, r) => Math.max(mx, r.length), 0);
+    const pad = (r) => Array.from({ length: cols }, (_, j) => r[j] || '');
+    const rows = t.rows.slice(0, 40);
+    const head = pad(rows[0] || []);
+    const body = rows.slice(1).map((r) => `<tr>${pad(r).map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('');
+    return `<div class="ai-table-card" data-table-id="${esc(t.id)}">
+      <div class="ai-table-head"><span class="ai-table-name">${esc(t.caption || `表格 ${i + 1}`)}</span><span class="ai-table-dim">${t.rows.length} 行 × ${cols} 列${t.truncated ? ' · 已截断' : ''}</span></div>
+      <div class="ai-table-scroll"><table><thead><tr>${head.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>
+      ${t.rows.length > 40 ? '<div class="ai-table-note">仅预览前 40 行，复制/导出包含全部提取行</div>' : ''}
+      <div class="ai-table-actions">
+        <button class="btn sm" data-action="ai-copy-table" data-mid="${esc(m.id)}" data-table="${esc(t.id)}">复制 CSV</button>
+        <button class="btn sm" data-action="ai-export-table" data-table="${esc(t.id)}">导出 CSV</button>
+      </div>
+    </div>`;
+  }).join('');
+  return `<div class="ai-msg assistant ai-msg-table" data-mid="${esc(m.id)}"><div class="ai-table-intro">从当前页提取到 ${m.tables.length} 个表格：</div>${cards}</div>`;
+}
+
+function aiMsgHtml(m) {
+  if (m.kind === 'table') return aiTableMsgHtml(m);
+  const cls = m.role === 'assistant' ? 'assistant' : 'user';
+  let body;
+  if (m.role === 'assistant') {
+    body = renderAiAnswer(m.text || '');
+    if (!m.text && m.streaming) body += '<span class="ai-thinking">正在思考…</span>';
+  } else {
+    body = esc(m.text || '');
+  }
+  if (m.streaming && m.text) body += '<span class="ai-caret"></span>';
+  const meta = [];
+  if (m.usage && (m.usage.prompt || m.usage.completion)) {
+    meta.push(`<span class="ai-usage">输入 ${m.usage.prompt} / 输出 ${m.usage.completion} tokens</span>`);
+  }
+  const err = m.error ? `<div class="ai-msg-err">${esc(m.error)}</div>` : '';
+  return `<div class="ai-msg ${cls}${m.error ? ' has-err' : ''}" data-mid="${esc(m.id)}">
+      <div class="ai-bubble">${body}${err}</div>
+      ${meta.length ? `<div class="ai-msg-meta">${meta.join('')}</div>` : ''}
+    </div>`;
+}
+
+function renderAiMessages() {
+  const box = $('#ai-messages');
+  if (!box) return;
+  const msgs = S.aiPanel.messages;
+  const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+  if (!msgs.length) {
+    const hint = aiPanelStatusHint();
+    box.innerHTML = `<div class="ai-empty">
+      <div class="ai-empty-mark">${ICONS.ai}</div>
+      <div class="ai-empty-title">${hint ? '先完成 AI 配置' : '就当前页提问'}</div>
+      ${hint ? '' : '<div class="ai-empty-sub">回答引用原文段落，点击可定位</div>'}
+      ${hint ? '<button class="btn sm ai-empty-btn" data-action="open-ai">打开 AI 设置</button>' : ''}
+    </div>`;
+    return;
+  }
+  box.innerHTML = msgs.map(aiMsgHtml).join('');
+  if (stick || S.aiPanel.forceScroll) {
+    box.scrollTop = box.scrollHeight;
+    S.aiPanel.forceScroll = false;
+  }
+}
+
+function renderAiPanel() {
+  if (!S.aiPanel.open) return;
+  updateAiPanelChrome();
+  renderAiMessages();
+}
+
+function aiPushMessage(msg) {
+  const m = Object.assign({ id: `m${++S.aiPanel.seq}`, role: 'assistant', text: '' }, msg);
+  S.aiPanel.messages.push(m);
+  S.aiPanel.forceScroll = true;
+  return m;
+}
+
+function aiHistory() {
+  const msgs = S.aiPanel.messages.filter(
+    (m) => !m.streaming && !m.error && m.kind !== 'table' && (m.role === 'user' || m.role === 'assistant') && m.text
+  );
+  return msgs.slice(-6).map((m) => ({ role: m.role, content: m.text.slice(0, 8000) }));
+}
+
+function aiPageContextText(ctx) {
+  const parts = [];
+  parts.push(`页面标题：${ctx.title || '（无标题）'}`);
+  parts.push(`页面地址：${ctx.url || ''}`);
+  if (ctx.selection) parts.push(`用户当前选中的文本：\n${ctx.selection}`);
+  parts.push('');
+  parts.push('页面正文（方括号内为段落编号）：');
+  const blocks = ctx.blocks || [];
+  for (const b of blocks) parts.push(`[${b.id}] ${b.text}`);
+  if (!blocks.length) parts.push('（未提取到可读正文）');
+  if (ctx.truncated) parts.push('\n（页面内容较长，超出的部分已截断）');
+  return parts.join('\n');
+}
+
+async function aiFetchContext(tabId) {
+  try {
+    const ctx = await invoke('ai_page_extract', { tabId });
+    if (ctx && !ctx.error && Array.isArray(ctx.blocks)) {
+      if (S.aiPanel.open && activeNode() && activeNode().id === tabId) {
+        S.aiPanel.ctx = ctx;
+        updateAiPanelChrome();
+      }
+      return { ctx };
+    }
+    return { error: (ctx && ctx.error) || '读取页面内容失败' };
+  } catch (e) {
+    return { error: String(e && e.message ? e.message : e) };
+  }
+}
+
+/** 提示未配置时先落一条用户消息 + 错误提示，避免点击后没有反馈。 */
+function aiPushConfigError(userText) {
+  if (userText) aiPushMessage({ role: 'user', text: userText });
+  aiPushMessage({ role: 'assistant', text: '', error: `${aiPanelStatusHint()}。` });
+  renderAiMessages();
+}
+
+/** 统一的流式回答：插入助手消息并消费 ai-stream 增量。 */
+async function aiStreamRun({ messages, feature, ctxTabId, userText }) {
+  if (S.aiPanel.busy) return;
+  if (userText !== null && userText !== undefined) {
+    aiPushMessage({ role: 'user', text: userText });
+  }
+  if (!aiPanelReady()) {
+    aiPushConfigError(null);
+    return;
+  }
+  const m = aiPushMessage({ role: 'assistant', text: '', streaming: true, ctxTabId: ctxTabId || '', feature });
+  const runId = ++S.aiPanel.seq;
+  S.aiPanel.busy = true;
+  S.aiPanel.runId = runId;
+  S.aiPanel.streamId = `pa-${Date.now()}-${runId}`;
+  S.aiPanel.streamMsgId = m.id;
+  updateAiPanelChrome();
+  renderAiMessages();
+  try {
+    const res = await invoke('ai_chat', { streamId: S.aiPanel.streamId, messages, feature });
+    if (S.aiPanel.runId === runId) {
+      if (res && typeof res.text === 'string' && res.text) m.text = res.text;
+      m.usage = res ? { prompt: res.prompt_tokens || 0, completion: res.completion_tokens || 0 } : null;
+    }
+  } catch (e) {
+    m.error = String(e && e.message ? e.message : e);
+  } finally {
+    m.streaming = false;
+    if (S.aiPanel.runId === runId) {
+      S.aiPanel.busy = false;
+      S.aiPanel.streamId = null;
+      S.aiPanel.streamMsgId = null;
+      S.aiPanel.runId = 0;
+      if (S.aiPanel.resetAfter) {
+        S.aiPanel.resetAfter = false;
+        S.aiPanel.messages = [];
+        S.aiPanel.ctx = null;
+      }
+      renderAiPanel();
+      loadAiStatus();
+    }
+  }
+}
+
+async function runPageQuestion() {
+  if (S.aiPanel.busy) return;
+  const inp = $('#ai-input');
+  const q = inp ? inp.value.trim() : '';
+  if (!q) return;
+  if (inp) {
+    inp.value = '';
+    inp.style.height = 'auto';
+  }
+  syncAiPanelSession();
+  const active = activeNode();
+  const history = aiHistory();
+  if (!aiPanelReady()) {
+    aiPushConfigError(q);
+    return;
+  }
+  if (!active) {
+    aiPushMessage({ role: 'user', text: q });
+    aiPushMessage({ role: 'assistant', text: '', error: '没有打开的标签页，无法读取页面内容。' });
+    renderAiMessages();
+    return;
+  }
+  aiPushMessage({ role: 'user', text: q });
+  renderAiMessages();
+  const got = await aiFetchContext(active.id);
+  if (got.error) {
+    aiPushMessage({ role: 'assistant', text: '', error: got.error });
+    renderAiMessages();
+    return;
+  }
+  const messages = [
+    { role: 'system', content: `${AI_PAGE_SYSTEM}\n\n${aiPageContextText(got.ctx)}` },
+    ...history,
+    { role: 'user', content: q },
+  ];
+  await aiStreamRun({ messages, feature: 'page_qa', ctxTabId: active.id, userText: null });
+}
+
+async function runAiQuick(kind) {
+  if (S.aiPanel.busy) return;
+  syncAiPanelSession();
+  const active = activeNode();
+  if (kind === 'tables') {
+    await runAiTables(active);
+    return;
+  }
+  const label = kind === 'summary' ? '总结本页' : '翻译本页';
+  const history = aiHistory();
+  if (!aiPanelReady()) {
+    aiPushConfigError(label);
+    return;
+  }
+  if (!active) {
+    aiPushMessage({ role: 'user', text: label });
+    aiPushMessage({ role: 'assistant', text: '', error: '没有打开的标签页，无法读取页面内容。' });
+    renderAiMessages();
+    return;
+  }
+  aiPushMessage({ role: 'user', text: label });
+  renderAiMessages();
+  const got = await aiFetchContext(active.id);
+  if (got.error) {
+    aiPushMessage({ role: 'assistant', text: '', error: got.error });
+    renderAiMessages();
+    return;
+  }
+  const ctx = got.ctx;
+  const base = aiPageContextText(ctx);
+  let sys;
+  let ask;
+  if (kind === 'summary') {
+    sys = `${AI_PAGE_SYSTEM}\n\n请总结当前页面：先用一两句话概括主题，再列出 3–6 条关键要点，并用 [pN] 标注来源段落。\n\n${base}`;
+    ask = '请总结当前页面。';
+  } else {
+    const target = /^zh/i.test(ctx.lang || '') ? '英文' : '简体中文';
+    sys = `你是专业翻译。把下面的网页正文翻译成${target}，保留段落编号与顺序（如 [p1]），只输出译文，不要解释。\n\n${base}`;
+    ask = `请把当前页面正文翻译成${target}。`;
+  }
+  const messages = [{ role: 'system', content: sys }, ...history, { role: 'user', content: ask }];
+  await aiStreamRun({
+    messages,
+    feature: kind === 'summary' ? 'page_summary' : 'page_translate',
+    ctxTabId: active.id,
+    userText: null,
+  });
+}
+
+async function runAiTables(active) {
+  const userText = '提取表格';
+  if (!active) {
+    aiPushMessage({ role: 'user', text: userText });
+    aiPushMessage({ role: 'assistant', text: '', error: '没有打开的标签页，无法读取页面内容。' });
+    renderAiMessages();
+    return;
+  }
+  aiPushMessage({ role: 'user', text: userText });
+  renderAiMessages();
+  let res;
+  try {
+    res = await invoke('ai_page_tables', { tabId: active.id });
+  } catch (e) {
+    aiPushMessage({ role: 'assistant', text: '', error: String(e && e.message ? e.message : e) });
+    renderAiMessages();
+    return;
+  }
+  const tables = (res && res.tables) || [];
+  if (!tables.length) {
+    aiPushMessage({ role: 'assistant', text: '', error: '当前页面没有可见表格。' });
+  } else {
+    aiPushMessage({ role: 'assistant', kind: 'table', tables, ctxTabId: active.id, text: '' });
+  }
+  renderAiMessages();
+}
+
+async function runAiSelectionAction(action, rawText) {
+  const meta = AI_SEL_META[action];
+  if (!meta) return;
+  const text = String(rawText || '').trim();
+  if (!text) return;
+  if (S.aiPanel.busy) {
+    toast('info', '正在生成中', '请等待当前回答完成');
+    return;
+  }
+  syncAiPanelSession();
+  const active = activeNode();
+  const history = aiHistory();
+  const shown = text.length > 600 ? `${text.slice(0, 600)}…` : text;
+  const userText = `【${meta.label}】${shown}`;
+  if (!aiPanelReady()) {
+    aiPushConfigError(userText);
+    return;
+  }
+  aiPushMessage({ role: 'user', text: userText });
+  renderAiMessages();
+  let messages;
+  if (action === 'translate') {
+    messages = [
+      { role: 'system', content: '你是专业翻译。把用户给出的文本翻译成简体中文；如果原文主要是中文，则翻译成英文。只输出译文，保持原有分段，不要解释。' },
+      { role: 'user', content: text },
+    ];
+  } else {
+    let ctx = S.aiPanel.ctx;
+    if (!ctx && active) {
+      const got = await aiFetchContext(active.id);
+      if (got.error) {
+        aiPushMessage({ role: 'assistant', text: '', error: got.error });
+        renderAiMessages();
+        return;
+      }
+      ctx = got.ctx;
+    }
+    const base = ctx ? aiPageContextText(ctx) : '（没有页面上下文）';
+    let sys;
+    if (action === 'explain') {
+      sys = `${AI_PAGE_SYSTEM}\n\n请解释用户选中的术语或片段：先给出简明定义，再结合页面上下文说明它在这里的含义与影响。\n\n${base}`;
+    } else if (action === 'summarize') {
+      sys = `${AI_PAGE_SYSTEM}\n\n请用 3–5 条要点总结用户选中的内容；必要时结合页面上下文补充，并用 [pN] 标注来源。\n\n${base}`;
+    } else {
+      sys = `${AI_PAGE_SYSTEM}\n\n请从用户选中的内容里提取关键信息（如时间、金额、条款、步骤、人名等），用简洁的要点列表呈现；必要时用 [pN] 标注来源。\n\n${base}`;
+    }
+    messages = [
+      { role: 'system', content: sys },
+      ...history,
+      { role: 'user', content: `选中的文本：\n${text}` },
+    ];
+  }
+  await aiStreamRun({ messages, feature: meta.feature, ctxTabId: active ? active.id : '', userText: null });
+}
+
+async function aiCiteClick(blockId, el) {
+  let tabId = '';
+  const row = el && el.closest ? el.closest('[data-mid]') : null;
+  if (row) {
+    const msg = S.aiPanel.messages.find((x) => x.id === row.dataset.mid);
+    if (msg && msg.ctxTabId) tabId = msg.ctxTabId;
+  }
+  const active = activeNode();
+  if (!tabId && active) tabId = active.id;
+  try {
+    await invoke('ai_page_reveal', { tabId: tabId || undefined, blockId });
+  } catch (e) {
+    toast('error', '定位失败', String(e && e.message ? e.message : e));
+  }
+}
+
+function aiFindTable(mid, tid) {
+  const m = S.aiPanel.messages.find((x) => x.id === mid);
+  if (!m || !m.tables) return null;
+  return m.tables.find((t) => t.id === tid) || null;
+}
+
+async function aiCopyTable(mid, tid) {
+  const t = aiFindTable(mid, tid);
+  if (!t) return;
+  const ok = await copyText(tableCsvText(t));
+  if (ok) toast('success', '已复制 CSV', `${t.rows.length} 行`);
+  else toast('error', '复制失败', '');
+}
+
+async function aiExportTable(tid) {
+  const active = activeNode();
+  try {
+    const res = await invoke('ai_export_table', { tabId: active ? active.id : undefined, tableId: tid });
+    if (res && res.path) toast('success', '已导出 CSV', res.path);
+  } catch (e) {
+    toast('error', '导出失败', String(e && e.message ? e.message : e));
   }
 }
 
@@ -4593,6 +5222,11 @@ function setSnapshot(snap) {
   else if (S.overlay === 'ai') syncAiCard();
   else if (S.overlay === 'omnibox') updateOmniList(false);
   else if (S.overlay === 'tabs') renderTabsPanel();
+  if (S.aiPanel.open) {
+    const changed = syncAiPanelSession();
+    updateAiPanelChrome();
+    if (changed) renderAiMessages();
+  }
 }
 
 async function handleAction(action, el, e) {
@@ -4811,6 +5445,34 @@ async function handleAction(action, el, e) {
       break;
     case 'open-ai':
       openOverlay('ai');
+      break;
+    case 'open-ai-panel':
+      await toggleAiPanel();
+      break;
+    case 'close-ai-panel':
+      await closeAiPanel();
+      break;
+    case 'ai-panel-new':
+      if (S.aiPanel.busy) break;
+      S.aiPanel.messages = [];
+      S.aiPanel.ctx = null;
+      renderAiPanel();
+      focusAiPanelInput();
+      break;
+    case 'ai-send':
+      await runPageQuestion();
+      break;
+    case 'ai-quick':
+      await runAiQuick(el.dataset.kind || '');
+      break;
+    case 'ai-cite':
+      await aiCiteClick(el.dataset.cite || '', el);
+      break;
+    case 'ai-copy-table':
+      await aiCopyTable(el.dataset.mid, el.dataset.table);
+      break;
+    case 'ai-export-table':
+      await aiExportTable(el.dataset.table);
       break;
     case 'open-find':
       openFind();
@@ -5384,6 +6046,7 @@ document.addEventListener('keydown', (e) => {
         zoom_in: () => applyZoom(0.1),
         zoom_out: () => applyZoom(-0.1),
         zoom_reset: () => applyZoom(0),
+        ai_panel: () => toggleAiPanel(),
       };
       if (local[act]) local[act]();
       else invoke('menu_action', { id: act });
@@ -5520,6 +6183,8 @@ async function handleUiCommand(cmd) {
   } else if (cmd === 'ai') {
     if (S.overlay === 'ai') await closeOverlay();
     else openOverlay('ai');
+  } else if (cmd === 'ai-panel') {
+    await toggleAiPanel();
   } else if (cmd === 'downloads') {
     if (S.overlay === 'downloads') await closeOverlay();
     else openOverlay('downloads');
@@ -5606,6 +6271,12 @@ async function boot() {
     onVaultUnlockRequest(e.payload).catch(() => {});
   });
   await listen('ai-stream', (e) => onAiStream(e.payload));
+  await listen('ai-action', async (e) => {
+    const p = e.payload || {};
+    if (!p.action || !p.text) return;
+    await openAiPanel();
+    await runAiSelectionAction(p.action, p.text);
+  });
 
   try {
     // Apply the persisted font-size tier to the shell before first paint so

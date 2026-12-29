@@ -49,6 +49,7 @@
       if (code('KeyR') || key('r')) return 'hard_reload';
       if (code('KeyF') || key('f')) return 'toggle_fullscreen';
       if (code('KeyM') || key('m')) return 'budget';
+      if (code('KeyA') || key('a')) return 'ai_panel';
       if (code('BracketRight') || key('}', ']')) return 'next_tab';
       if (code('BracketLeft') || key('{', '[')) return 'prev_tab';
       return null;
