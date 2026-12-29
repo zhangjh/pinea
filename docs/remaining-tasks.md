@@ -182,11 +182,11 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 ## P1 — M4 AI 通道与任务代理（核心差异化）
 
 ### P1-1 AI 接入双通道（BYOK 先行，订阅额度随 P1-5）
-- [x] OpenAI 兼容单通道接入（流式 SSE）；API Key 存系统密钥存储（macOS Keychain / Windows DPAPI 密文存 `settings.secret.ai_api_key`），不进同步数据与日志。实现：`src/rust/ai.rs`、`src/rust/secret.rs`、`db.rs` `ai_usage` 表、`ipc.rs` 五条命令、设置页「AI 助手」卡片（配置与测试连接）。
-- [x] token 用量统计（近 30 天滚动窗口，跨平台无时区依赖）：只取服务商返回的 `usage`，未上报记 0，不做字符估算；设置页显示近 30 天调用次数与输入/输出 tokens。**不做费用估算与预算熔断**（2026-12-29 范围变更：BYOK 用自己的 Key，按手填单价折算的花费不是真实账单，忽略缓存折扣/推理 token/分段计价等，松针无义务复现；花费以服务商账单为准，订阅通道额度由服务端计量与封顶）。
+- [x] OpenAI 兼容单通道接入（流式 SSE）；API Key 存系统密钥存储（macOS Keychain / Windows DPAPI 密文存 `settings.secret.ai_api_key`），不进同步数据与日志。实现：`src/rust/ai.rs`、`src/rust/secret.rs`、`db.rs` `ai_usage` 表、`ipc.rs` 五条命令、顶栏 AI 入口的独立「AI 助手」配置浮层（与设置、资源预算同级，配置与测试连接；不再占设置页）。
+- [x] token 用量统计（近 30 天滚动窗口，跨平台无时区依赖）：只取服务商返回的 `usage`，未上报记 0，不做字符估算；AI 配置浮层显示近 30 天调用次数与输入/输出 tokens。**不做费用估算与预算熔断**（2026-12-29 范围变更：BYOK 用自己的 Key，按手填单价折算的花费不是真实账单，忽略缓存折扣/推理 token/分段计价等，松针无义务复现；花费以服务商账单为准，订阅通道额度由服务端计量与封顶）。
 - [x] 通道抽象预留订阅额度：`BillingSource::{Byok, Subscription}` 与 `ai_usage.billing` 列；当前只走 `Byok`，订阅分支待 P1-5。
 - 平台注意：`ai_chat` 在 IPC blocking 线程池执行，流式增量经 `ai-stream` 事件回推；Linux 无钥匙串 API 返回明确错误。
-- 验证：Rust 单测 8 项、Playwright `tests/ui/ai.spec.js` 9 项、Windows 实机 `scripts/verify-ai.py` 20/20（本地 SSE mock，含 `ai_usage` 无费用/估算列断言）；改动待提交，macOS 未实机验证。
+- 验证：Rust 单测 8 项、Playwright `tests/ui/ai.spec.js` 12 项 + `tests/ui/quick-find.spec.js` 7 项、Windows 实机 `scripts/verify-ai.py` 20/20（本地 SSE mock，含填 Key 后直接测试连接自动保存、toast 浮层上方与 `ai_usage` 无费用/估算列断言）；改动待提交，macOS 未实机验证。
 
 ### P1-2 任务代理 Task Agent（AI 主打，design.md §9.3-1）
 - [ ] 单标签任务引擎：结构化页面快照（元素引用编号）+ 点击/输入/
@@ -276,6 +276,7 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 
 **B. AI 主线（核心差异化，按 P1）**
 7. [x] P1-1 AI 接入双通道：OpenAI 兼容接入 + BYOK Key 安全存储（macOS Keychain / Windows DPAPI）、token 用量统计（只取服务商 usage，不做费用估算与预算熔断；订阅额度抽象预留）。（2026-12-29 完成；改动待提交）
+   - 2026-12-29 入口调整：AI 配置改为顶栏 AI 按钮打开的独立浮层，与设置、资源预算同级，不随 P1-3 收进对话面板（对话面板齿轮只作同一浮层的快捷入口）；原命令面板移除，`Mod+K` 改为清空并聚焦地址栏的快速查找。
 8. [ ] P1-3 页面理解最小版（紧接 P1-1）：当前页带定位问答、翻译、术语解释、表格提取、划词动作——对「扩展场景」最直接的兑现。
 9. [ ] P1-2 任务代理最小闭环：结构化页面快照 + 动作集、观察-规划-执行-校验循环、执行可视化与人机接力、权限分级（只读自动/写入确认/支付提交删除人工拍板）+ 提示注入隔离。
 10. [ ] P1-4 哨兵 / 个人记忆 / 数据工坊；P1-5 订阅额度服务与 Pro 预售页（预售页排在 P1-3 之后）。

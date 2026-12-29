@@ -33,7 +33,7 @@ const ICONS = {
   sidebar: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/>'),
   find: svg('<circle cx="10.5" cy="10.5" r="5.5"/><path d="M15 15l4.5 4.5"/><path d="M8.5 10.5h4"/>'),
   download: svg('<path d="M12 4v10"/><path d="M8 10.5l4 4 4-4"/><path d="M5 19h14"/>'),
-  command: svg('<path d="M9 6.5a2.5 2.5 0 10-2.5 2.5H9V6.5zM15 6.5a2.5 2.5 0 112.5 2.5H15V6.5zM9 17.5A2.5 2.5 0 116.5 15H9v2.5zM15 17.5a2.5 2.5 0 102.5-2.5H15v2.5z"/><rect x="9" y="9" width="6" height="6" rx="1"/>'),
+  ai: svg('<path d="M11 4l1.9 5.1L18 11l-5.1 1.9L11 18l-1.9-5.1L4 11l5.1-1.9L11 4z"/><path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z"/>'),
   gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06A1.65 1.65 0 009 4.6h.09A1.65 1.65 0 0010 3.09V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06A1.65 1.65 0 0019.4 9v.09a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/>'),
   pin: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z"/><path d="M12 14v6"/>'),
   pinFill: svg('<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5z" fill="currentColor"/><path d="M12 14v6"/>'),
@@ -155,7 +155,7 @@ document.addEventListener(
 /* ------------------------------------------------------------------ */
 const S = {
   snap: null,
-  overlay: null, // 'omnibox' | 'palette' | 'budget' | 'settings' | 'downloads' | 'history' | 'confirm' | 'tabs' | 'permission'
+  overlay: null, // 'omnibox' | 'budget' | 'settings' | 'ai' | 'downloads' | 'history' | 'confirm' | 'tabs' | 'permission' | 'vault'
   wsMenuOpen: false,
   wsCreating: false,
   renamingGroup: null,
@@ -171,11 +171,6 @@ const S = {
   omniItems: [],
   omniItemsFor: '', // trimmed query S.omniItems was built for
   omniSel: 0,
-  palQuery: '',
-  palItems: [],
-  palItemsFor: null, // trimmed query S.palItems was built for; null = stale
-  palPendingDelta: 0, // arrow keys pressed while the list is stale
-  palSel: 0,
   tabSections: [],
   tabItems: [],
   tabSel: 0,
@@ -221,6 +216,8 @@ const S = {
     timer: null,
     pendingSave: null, // 解锁后要保存的凭据 token（页面右上角保存提示触发）
   },
+  // AI 全局配置浮层状态（P1-1）：status 来自 ai_status，流式输出经 ai-stream 事件累积。
+  ai: { status: null, streaming: false, streamId: null, seq: 0, output: '' },
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
   update: null,
   updateReadyToasted: false,
@@ -592,8 +589,8 @@ function initTopbar() {
       <button class="icon-btn" data-action="open-find" title="页内查找 (${MOD()}F)">${ICONS.find}</button>
       <button class="icon-btn" data-action="open-downloads" title="下载内容 (${MOD()}J)">${ICONS.download}</button>
       <button class="mem-pill" id="mem-pill" data-action="open-budget" title="资源与预算 (${MOD()}⇧M)"><span class="pip"></span><span class="mem-text">— MB</span></button>
+      <button class="icon-btn" id="btn-ai" data-action="open-ai" title="AI 助手">${ICONS.ai}</button>
       <button class="icon-btn" id="btn-settings" data-action="open-settings" title="设置">${ICONS.gear}<span class="update-dot" id="update-dot" hidden></span></button>
-      <button class="icon-btn" data-action="open-palette" title="命令面板 (${MOD()}K)">${ICONS.command}</button>
     </div>
     ${IS_MAC ? '' : `<div class="win-ctrls" id="win-ctrls">
       <button class="win-btn" data-win="minimize" title="最小化">${ICONS.winMin}</button>
@@ -889,7 +886,7 @@ function renderStartPage() {
     [`新建标签页`, `${MOD()} T`],
     [`无痕工作区`, `${MOD()} ⇧ N`],
     [`收藏当前标签`, `${MOD()} D`],
-    [`命令面板`, `${MOD()} K`],
+    [`快速查找`, `${MOD()} K`],
     [`聚焦地址栏`, `${MOD()} L`],
     [`页内查找`, `${MOD()} F`],
     [`强制刷新`, `⇧${MOD()} R`],
@@ -916,7 +913,7 @@ function renderStartPage() {
         ? `<h1 class="sp-greet">无痕工作区<span class="accent">。</span></h1>
       <p class="sp-sub">这里的浏览不记历史、不留登录态，关闭工作区后全部销毁。但它不隐藏你的 IP：网站、网络运营方仍能看到访问，登录账号后网站也知道你是谁。下载的文件会保留在磁盘上。</p>`
         : `<h1 class="sp-greet">${greet}<span class="accent">。</span></h1>
-      <p class="sp-sub">收放有度，针针有数。输入网址、搜索，或按 ${MOD()} K 在标签与历史里找东西。</p>`}
+      <p class="sp-sub">收放有度，针针有数。输入网址、搜索，或按 ${MOD()} K 快速查找标签、历史与命令。</p>`}
       <button class="sp-search" data-action="focus-omnibox">
         <span class="ico">${ICONS.search}</span>
         <span class="ph">搜索或输入网址…</span>
@@ -948,8 +945,9 @@ const COMMANDS = [
   { id: 'incognito', title: '打开无痕工作区', sub: '不记历史、不留登录态，关闭后销毁', kbd: () => `${MOD()}⇧N`, icon: 'eyeOff', keywords: 'incognito private wuhen yinsi 无痕 隐私', run: async () => { await closeOverlayThen(() => invoke('open_incognito', {})); } },
   { id: 'close-incognito', title: '关闭无痕工作区', sub: '销毁无痕会话的全部标签与登录态', icon: 'eyeOff', keywords: 'incognito close wuhen guanbi 无痕 关闭', run: async () => { await closeOverlay(); confirmCloseIncognito(); } },
   { id: 'new-tab', title: '新建标签页', sub: '回到起始页，开始新的浏览', kbd: () => `${MOD()}T`, icon: 'plus', keywords: 'new tab xinjian xinbiaoqian', run: async () => { await closeOverlayThen(() => invoke('new_tab')); } },
+  { id: 'ai', title: 'AI 助手', sub: '配置模型、API Key 与查看用量', icon: 'ai', keywords: 'ai llm openai key api moxing 模型 密钥 配置', run: async () => { await openOverlay('ai'); } },
   { id: 'budget', title: '资源与预算', sub: '查看内存、已加载标签与回收策略', kbd: () => `${MOD()}⇧M`, icon: 'gauge', keywords: 'budget memory yusuan neicun ziyuan', run: async () => { await openOverlay('budget'); } },
-  { id: 'settings', title: '设置', sub: '字号、搜索引擎、历史与默认浏览器', icon: 'gear', keywords: 'settings shezhi zihao ziti font search engine sousuo lishi moren liulanqi', run: async () => { await openOverlay('settings'); } },
+  { id: 'settings', title: '设置', sub: '字号、搜索引擎、同步与默认浏览器', icon: 'gear', keywords: 'settings shezhi zihao ziti font search engine sousuo lishi moren liulanqi', run: async () => { await openOverlay('settings'); } },
   { id: 'downloads', title: '下载内容', sub: '查看最近下载的文件', kbd: () => `${MOD()}J`, icon: 'download', keywords: 'download xiazai', run: async () => { await openOverlay('downloads'); } },
   { id: 'history', title: '历史记录', sub: '按天浏览访问历史，可搜索、删除', kbd: () => HIST_KEY(), icon: 'clock', keywords: 'history lishi lishijilu fangwen jilu', run: async () => { await openHistory(); } },
   { id: 'find', title: '页内查找', sub: '在当前页面中查找文字', kbd: () => `${MOD()}F`, icon: 'find', keywords: 'find chazhao', run: async () => { await closeOverlay(); openFind(); } },
@@ -1199,7 +1197,7 @@ function itemHtml(it, idx, selected) {
   } else if (it.type === 'history') {
     ico = `<span class="li-ico">${ICONS.clock}</span>`;
   } else {
-    ico = `<span class="li-ico">${ICONS[it.icon] || ICONS.command}</span>`;
+    ico = `<span class="li-ico">${ICONS[it.icon] || ICONS.ai}</span>`;
   }
   const meta =
     it.type === 'tab'
@@ -1209,7 +1207,7 @@ function itemHtml(it, idx, selected) {
       : it.kbd
       ? `<span class="li-kbd">${esc(it.kbd)}</span>`
       : '';
-  const q = S.overlay === 'palette' ? S.palQuery.trim() : S.omniQuery.trim();
+  const q = S.omniQuery.trim();
   return `<div class="list-item ${selected ? 'sel' : ''}" data-item-idx="${idx}">
     ${ico}
     <div class="li-main">
@@ -1252,6 +1250,9 @@ async function executeItem(it) {
     rememberPendingAddr(it.url);
     await closeOverlayThen(() => invoke('navigate', { input: it.url }));
   } else if (it.type === 'command') {
+    // 从地址栏快速查找执行命令时先收起地址栏：命令自己会打开目标浮层
+    // （设置 / 预算 / AI…），若地址栏仍保持焦点，输入会被地址栏吃掉。
+    if (S.overlay === 'omnibox') await closeOverlay();
     await it.run();
   }
 }
@@ -1291,6 +1292,7 @@ async function closeOverlay() {
   const ob = $('#omnibox');
   if (ob) ob.classList.remove('focus');
   overlayRoot.innerHTML = '';
+  renderToasts();
   if (wasOmni) {
     const addr = $('#addr');
     if (document.activeElement === addr) addr.blur();
@@ -1310,6 +1312,7 @@ async function closeOverlayThen(fn) {
   const ob = $('#omnibox');
   if (ob) ob.classList.remove('focus');
   overlayRoot.innerHTML = '';
+  renderToasts();
   const addr = $('#addr');
   if (addr && document.activeElement === addr) addr.blur();
   let res;
@@ -1327,18 +1330,20 @@ async function closeOverlayThen(fn) {
 function renderOverlay() {
   if (!S.overlay) {
     overlayRoot.innerHTML = '';
+    renderToasts();
     return;
   }
   if (S.overlay === 'omnibox') renderOmniPanel();
-  else if (S.overlay === 'palette') renderPalette();
   else if (S.overlay === 'budget') renderBudget(true);
   else if (S.overlay === 'settings') renderSettings();
+  else if (S.overlay === 'ai') renderAiConfig();
   else if (S.overlay === 'downloads') renderDownloads();
   else if (S.overlay === 'history') renderHistory();
   else if (S.overlay === 'confirm') renderConfirm();
   else if (S.overlay === 'tabs') renderTabsPanel();
   else if (S.overlay === 'permission') renderPermission();
   else if (S.overlay === 'vault') renderVault();
+  renderToasts();
 }
 
 /* --- omnibox --- */
@@ -1477,146 +1482,10 @@ function focusOmni(empty = false) {
   addr.focus();
   addr.select();
   if (S.overlay !== 'omnibox') openOmni();
-}
-
-/* --- palette --- */
-let palTimer = null;
-let palSeq = 0;
-
-function openPalette() {
-  S.palQuery = '';
-  S.palSel = 0;
-  S.palItems = [];
-  S.palItemsFor = null;
-  S.palPendingDelta = 0;
-  if (S.overlay === 'palette') {
-    const inp = $('#pal-input');
-    if (inp) {
-      inp.value = '';
-      inp.focus();
-    }
-    refreshPalette();
-    return;
-  }
-  openOverlay('palette').then(() => {
-    const inp = $('#pal-input');
-    if (inp) {
-      inp.value = '';
-      inp.focus();
-    }
-    refreshPalette();
-  });
-}
-
-function renderPalette() {
-  if (!overlayRoot.querySelector('.palette')) {
-    overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
-      <div class="palette">
-        <div class="pal-head">
-          <span class="lead">${ICONS.command}</span>
-          <input id="pal-input" type="text" placeholder="搜索标签、历史，或输入命令…" spellcheck="false" autocomplete="off" />
-          <kbd>esc</kbd>
-        </div>
-        <div class="list-scroll pal-list" id="pal-list"></div>
-        <div class="panel-foot">
-          <span class="hint"><kbd>↑↓</kbd> 选择</span>
-          <span class="hint"><kbd>↵</kbd> 打开</span>
-          <span class="hint"><kbd>esc</kbd> 关闭</span>
-          <span class="grow"></span>
-          <span>按意思找冷标签（语义搜索）将在接入 AI 通道后启用</span>
-        </div>
-      </div>`;
-    const inp = $('#pal-input');
-    inp.addEventListener('input', () => {
-      S.palQuery = inp.value;
-      S.palSel = 0;
-      S.palPendingDelta = 0;
-      // Invalidate any in-flight rebuild and drop the previous query's
-      // list immediately: arrow keys / Enter must never act on stale
-      // items while the debounced rebuild is pending.
-      palSeq += 1;
-      S.palItemsFor = null;
-      const q = S.palQuery.trim();
-      S.palItems = q ? [goItem(q)] : [];
-      updatePalList(false);
-      clearTimeout(palTimer);
-      palTimer = setTimeout(refreshPalette, 70);
-    });
-    inp.addEventListener('keydown', onPalKey);
-    const list = $('#pal-list');
-    list.addEventListener('click', (e) => {
-      const row = e.target.closest('[data-item-idx]');
-      if (row) executeItem(S.palItems[+row.dataset.itemIdx]);
-    });
-    list.addEventListener('mousemove', (e) => {
-      const row = e.target.closest('[data-item-idx]');
-      if (row && +row.dataset.itemIdx !== S.palSel) {
-        S.palSel = +row.dataset.itemIdx;
-        updatePalList(false);
-      }
-    });
-  }
-  updatePalList();
-}
-
-async function refreshPalette() {
-  const seq = ++palSeq;
-  const q = S.palQuery;
-  const items = await buildItems(q);
-  if (seq !== palSeq) return;
-  S.palItems = items;
-  S.palItemsFor = q.trim();
-  if (items.length && S.palPendingDelta) {
-    S.palSel = ((S.palPendingDelta % items.length) + items.length) % items.length;
-  } else if (S.palSel >= items.length) {
-    S.palSel = Math.max(0, items.length - 1);
-  }
-  S.palPendingDelta = 0;
-  if (S.overlay === 'palette') updatePalList();
-}
-
-function updatePalList(scroll = true) {
-  const list = $('#pal-list');
-  if (!list) return;
-  list.innerHTML = listHtml(S.palItems, S.palSel);
-  if (scroll) {
-    const sel = list.querySelector('.list-item.sel');
-    if (sel) sel.scrollIntoView({ block: 'nearest' });
-  }
-}
-
-async function onPalKey(e) {
-  if (e.isComposing || e.keyCode === 229) return;
-  const stale = S.palItemsFor !== S.palQuery.trim();
-  const n = S.palItems.length;
-  if (e.key === 'ArrowDown') {
-    e.preventDefault();
-    if (stale) {
-      S.palPendingDelta += 1;
-    } else if (n) {
-      S.palSel = (S.palSel + 1) % n;
-      updatePalList();
-    }
-  } else if (e.key === 'ArrowUp') {
-    e.preventDefault();
-    if (stale) {
-      S.palPendingDelta -= 1;
-    } else if (n) {
-      S.palSel = (S.palSel - 1 + n) % n;
-      updatePalList();
-    }
-  } else if (e.key === 'Enter') {
-    e.preventDefault();
-    if (stale) {
-      clearTimeout(palTimer);
-      await refreshPalette();
-    }
-    const item = S.palItems[S.palSel];
-    if (item) executeItem(item);
-    else if (S.palQuery.trim()) executeItem({ type: 'go', value: S.palQuery.trim() });
-  } else if (e.key === 'Escape') {
-    e.preventDefault();
-    closeOverlay();
+  else if (empty) {
+    S.omniQuery = '';
+    S.omniSel = 0;
+    refreshOmni();
   }
 }
 
@@ -1992,6 +1861,236 @@ function downloadCardHtml() {
 async function pickDownloadDir() {
   const res = await runCmd('pick_download_dir');
   if (res && S.overlay === 'settings') syncSettingsUi();
+}
+
+/* --- AI 助手（P1-1：BYOK OpenAI 兼容通道，流式 SSE） --- */
+/** 全局 AI 配置浮层：与设置、资源与预算同级，独立于将来的对话面板。 */
+function renderAiConfig() {
+  overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
+    <aside class="sheet" id="ai-sheet">
+      <div class="sheet-head">
+        <h2>AI 助手</h2>
+        <span class="sub">BYOK · OpenAI 兼容</span>
+        <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
+      </div>
+      <div class="sheet-body" id="ai-body">
+        <div class="b-card" id="s-ai-card"></div>
+      </div>
+    </aside>`;
+  $('#s-ai-card').innerHTML = aiCardHtml();
+  refreshAiStatus(true);
+}
+
+function aiBackendLabel(backend) {
+  if (backend === 'keychain') return '系统钥匙串';
+  if (backend === 'dpapi') return 'Windows DPAPI 加密存储';
+  return '当前平台不支持系统钥匙串';
+}
+
+function aiStatusHtml() {
+  const st = S.ai.status;
+  if (!st) return `<div class="ai-status">正在读取 AI 配置…</div>`;
+  const keyLine = st.key_configured
+    ? `API Key 已保存（${aiBackendLabel(st.key_backend)}）`
+    : st.key_error
+      ? `读取 API Key 失败：${st.key_error}`
+      : st.key_backend
+        ? 'API Key 未配置'
+        : '当前平台不支持系统钥匙串，无法保存 API Key';
+  const usage = `近 ${st.window_days} 天：${st.calls} 次调用 · 输入 ${st.prompt_tokens} / 输出 ${st.completion_tokens} tokens`;
+  return `<div class="ai-status${st.key_error && !st.key_configured ? ' err' : ''}" id="ai-key-state">${esc(keyLine)}</div>
+    <div class="ai-usage" id="ai-usage">${esc(usage)}</div>`;
+}
+
+function aiCardHtml() {
+  const st = S.ai.status || {};
+  const enabled = st.enabled !== undefined ? !!st.enabled : false;
+  const baseUrl = st.base_url !== undefined ? st.base_url : 'https://api.openai.com/v1';
+  const model = st.model !== undefined ? st.model : 'gpt-4o-mini';
+  const streaming = !!S.ai.streaming;
+  const backendHint =
+    st.key_backend === 'keychain'
+      ? '系统钥匙串'
+      : st.key_backend === 'dpapi'
+        ? ' Windows DPAPI 加密存储'
+        : st.key_backend === ''
+          ? '本机（当前平台不支持系统钥匙串）'
+          : '本机系统凭据';
+  return `<div class="b-set-row">
+      <div><div class="sl">启用 AI 助手</div><div class="sd">关闭后不发起任何 AI 请求；Key 与配置只保存在本机，不进入同步</div></div>
+      <select class="sel" id="set-ai-enabled">
+        <option value="1" ${enabled ? 'selected' : ''}>开启</option>
+        <option value="0" ${enabled ? '' : 'selected'}>关闭</option>
+      </select>
+    </div>
+    <div class="b-set-row stack">
+      <div><div class="sl">接口地址与模型</div><div class="sd">OpenAI 兼容端点（OpenAI、DeepSeek、通义等）；填 Base URL，路径自动补 /chat/completions</div></div>
+      <input class="sel ai-input" id="set-ai-base-url" type="text" value="${esc(baseUrl)}" placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off" />
+      <input class="sel ai-input" id="set-ai-model" type="text" value="${esc(model)}" placeholder="gpt-4o-mini" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="b-set-row stack">
+      <div><div class="sl">API Key</div><div class="sd">保存在${esc(backendHint)}，不写入数据库明文、不进同步与日志；填写后点「保存 AI 设置」或「测试连接」即会保存</div></div>
+      <div class="ai-key-row">
+        <input class="sel ai-input" id="set-ai-key" type="password" value="" placeholder="${st.key_configured ? '已保存；输入新 Key 可替换' : 'sk-…'}" spellcheck="false" autocomplete="off" />
+        <button class="btn" data-action="ai-clear-key" id="ai-clear-key" ${st.key_configured ? '' : 'hidden'}>清除</button>
+      </div>
+    </div>
+    <div class="ai-actions">
+      <button class="btn primary" data-action="ai-save-config">保存 AI 设置</button>
+      <button class="btn" data-action="ai-test" id="ai-test-btn" ${streaming ? 'disabled' : ''}>${streaming ? '连接中…' : '测试连接'}</button>
+    </div>
+    <div class="ai-status-box" id="ai-status-box">${aiStatusHtml()}</div>
+    <div class="ai-output" id="ai-test-output" ${S.ai.output ? '' : 'hidden'}>${esc(S.ai.output)}</div>
+    <div class="b-note">${ICONS.info}<span>流式输出：测试连接会发送一条最小对话，增量实时显示在下方；单次请求内容上限 20 万字符。用量只取服务商返回的 usage，不做费用估算，花费以服务商账单为准。</span></div>`;
+}
+
+/** 回填表单值（打开 AI 配置浮层 / 保存配置后）；不用于状态刷新，避免打断输入。 */
+function fillAiForm() {
+  const st = S.ai.status;
+  if (!st) return;
+  const set = (sel, v) => {
+    const el = $(sel);
+    if (el) el.value = v;
+  };
+  set('#set-ai-enabled', st.enabled ? '1' : '0');
+  set('#set-ai-base-url', st.base_url || '');
+  set('#set-ai-model', st.model || '');
+}
+
+/** 刷新状态区与流式输出区，不重填表单输入。 */
+function syncAiCard() {
+  if (S.overlay !== 'ai') return;
+  const box = $('#ai-status-box');
+  if (box) box.innerHTML = aiStatusHtml();
+  const clear = $('#ai-clear-key');
+  if (clear) clear.hidden = !(S.ai.status && S.ai.status.key_configured);
+  const btn = $('#ai-test-btn');
+  if (btn) {
+    btn.disabled = !!S.ai.streaming;
+    btn.textContent = S.ai.streaming ? '连接中…' : '测试连接';
+  }
+  const out = $('#ai-test-output');
+  if (out) {
+    out.hidden = !S.ai.output;
+    out.textContent = S.ai.output;
+    if (S.ai.output) out.scrollTop = out.scrollHeight;
+  }
+}
+
+async function refreshAiStatus(fillForm = false) {
+  try {
+    S.ai.status = await invoke('ai_status');
+  } catch (e) {
+    S.ai.status = null;
+  }
+  if (S.overlay !== 'ai') return;
+  if (fillForm) fillAiForm();
+  syncAiCard();
+}
+
+function onAiStream(p) {
+  if (!p || !S.ai.streaming || p.stream_id !== S.ai.streamId) return;
+  S.ai.output += p.delta || '';
+  const out = $('#ai-test-output');
+  if (out) {
+    out.hidden = false;
+    out.textContent = S.ai.output;
+    out.scrollTop = out.scrollHeight;
+  }
+}
+
+/** 密钥输入框里有内容就先保存；没有待保存密钥或保存成功返回 true。 */
+async function savePendingAiKey() {
+  const inp = $('#set-ai-key');
+  const key = inp ? inp.value.trim() : '';
+  if (!key) return true;
+  try {
+    S.ai.status = await invoke('ai_save_key', { key });
+    if (inp) inp.value = '';
+    return true;
+  } catch (e) {
+    toast('error', '保存密钥失败', String(e && e.message ? e.message : e));
+    return false;
+  }
+}
+
+async function saveAiConfig() {
+  const val = (sel) => {
+    const el = $(sel);
+    return el ? el.value : '';
+  };
+  if (!(await savePendingAiKey())) return;
+  try {
+    S.ai.status = await invoke('ai_save_config', {
+      patch: {
+        enabled: val('#set-ai-enabled') === '1',
+        baseUrl: val('#set-ai-base-url').trim(),
+        model: val('#set-ai-model').trim(),
+      },
+    });
+    fillAiForm();
+    syncAiCard();
+    toast('success', 'AI 设置已保存', '');
+  } catch (e) {
+    toast('error', '保存失败', String(e && e.message ? e.message : e));
+  }
+}
+
+async function clearAiKey() {
+  try {
+    S.ai.status = await invoke('ai_clear_key');
+    syncAiCard();
+    toast('success', 'API Key 已清除', '');
+  } catch (e) {
+    toast('error', '清除失败', String(e && e.message ? e.message : e));
+  }
+}
+
+async function testAiConnection() {
+  if (S.ai.streaming) return;
+  // 输入框里填了新 Key 就先保存再测，避免「填了 Key 却报未配置」。
+  if (!(await savePendingAiKey())) return;
+  if (!S.ai.status || !S.ai.status.key_configured) {
+    syncAiCard();
+    toast('info', '请先填写 API Key', '填写后点「测试连接」会自动保存并测试');
+    return;
+  }
+  const id = `ai-${Date.now()}-${++S.ai.seq}`;
+  S.ai.streaming = true;
+  S.ai.streamId = id;
+  S.ai.output = '';
+  syncAiCard();
+  try {
+    const res = await invoke('ai_chat', {
+      streamId: id,
+      messages: [{ role: 'user', content: '请用一句话回复「连接正常」。' }],
+      feature: 'test',
+    });
+    if (S.ai.streamId === id && res) {
+      if (res.text) S.ai.output = res.text;
+      syncAiCard();
+      const tokens = res.prompt_tokens || res.completion_tokens;
+      toast(
+        'success',
+        'AI 连接正常',
+        tokens
+          ? `输入 ${res.prompt_tokens} / 输出 ${res.completion_tokens} tokens`
+          : '服务商未返回用量'
+      );
+    }
+  } catch (e) {
+    if (S.ai.streamId === id) {
+      syncAiCard();
+      toast('error', 'AI 连接失败', String(e && e.message ? e.message : e));
+    }
+  } finally {
+    if (S.ai.streamId === id) {
+      S.ai.streaming = false;
+      S.ai.streamId = null;
+      syncAiCard();
+      refreshAiStatus();
+    }
+  }
 }
 
 function isMacShell() {
@@ -4413,19 +4512,28 @@ function toastActionsHtml(t) {
     .join('')}</div>`;
 }
 
-function renderToasts() {
-  const box = $('#toasts');
-  if (box) {
-    box.innerHTML = S.toasts
-      .map(
-        (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
+function toastListHtml() {
+  return S.toasts
+    .map(
+      (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
         <span class="toast-ico">${t.kind === 'success' ? ICONS.check : t.kind === 'error' || t.kind === 'warn' ? ICONS.alert : ICONS.info}</span>
         <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div>${toastActionsHtml(t)}</div>
         ${t.actions && t.actions.length ? `<button class="toast-close" data-action="toast-close" data-tid="${t.id}" title="关闭">${ICONS.x}</button>` : ''}
       </div>`
-      )
-      .join('');
-  }
+    )
+    .join('');
+}
+
+function renderToasts() {
+  // 浮层打开时遮罩（z-index 1000）会盖住侧栏里的 toast，此时改挂到
+  // #toast-layer（z-index 高于遮罩），保证提示始终清晰可见；同一时刻只渲染一份，
+  // 避免选择器命中重复节点。
+  const inOverlay = !!S.overlay;
+  const html = toastListHtml();
+  const box = $('#toasts');
+  if (box) box.innerHTML = inOverlay ? '' : html;
+  const layer = $('#toast-layer');
+  if (layer) layer.innerHTML = inOverlay ? html : '';
   const tt = $('#top-toast');
   if (tt) {
     const last = S.toasts[S.toasts.length - 1];
@@ -4461,7 +4569,7 @@ function setSnapshot(snap) {
   if (S.overlay === 'budget') renderBudget(false);
   else if (S.overlay === 'settings') syncSettingsUi();
   else if (S.overlay === 'downloads') renderDownloads();
-  else if (S.overlay === 'palette') updatePalList(false);
+  else if (S.overlay === 'ai') syncAiCard();
   else if (S.overlay === 'omnibox') updateOmniList(false);
   else if (S.overlay === 'tabs') renderTabsPanel();
 }
@@ -4558,6 +4666,15 @@ async function handleAction(action, el, e) {
       break;
     case 'open-settings':
       openOverlay('settings');
+      break;
+    case 'ai-save-config':
+      await saveAiConfig();
+      break;
+    case 'ai-clear-key':
+      await clearAiKey();
+      break;
+    case 'ai-test':
+      await testAiConnection();
       break;
     case 'set-font-size':
       if (S.snap && S.snap.settings.font_size !== el.dataset.value) {
@@ -4668,8 +4785,8 @@ async function handleAction(action, el, e) {
         }
       );
       break;
-    case 'open-palette':
-      openPalette();
+    case 'open-ai':
+      openOverlay('ai');
       break;
     case 'open-find':
       openFind();
@@ -5230,7 +5347,7 @@ document.addEventListener('keydown', (e) => {
         new_incognito: () => runCmd('open_incognito', {}),
         close_tab: () => (active ? closeTab(active.id) : null),
         focus_address: () => focusOmni(false),
-        palette: () => openPalette(),
+        quick_find: () => focusOmni(true),
         find: () => openFind(),
         downloads: () => openOverlay('downloads'),
         history: () => (S.overlay === 'history' ? closeOverlay() : openHistory()),
@@ -5266,7 +5383,7 @@ document.addEventListener('keydown', (e) => {
     runCmd('open_incognito', {});
   } else if (mod && key === 'k') {
     e.preventDefault();
-    openPalette();
+    focusOmni(true);
   } else if (mod && key === 'l') {
     e.preventDefault();
     focusOmni(true);
@@ -5367,14 +5484,18 @@ async function handleUiCommand(cmd) {
   if (cmd === 'focus-address') {
     if (S.overlay && S.overlay !== 'omnibox') await closeOverlay();
     focusOmni(false);
-  } else if (cmd === 'palette') {
-    openPalette();
+  } else if (cmd === 'quick-find') {
+    if (S.overlay && S.overlay !== 'omnibox') await closeOverlay();
+    focusOmni(true);
   } else if (cmd === 'find') {
     if (S.overlay) await closeOverlay();
     openFind();
   } else if (cmd === 'budget') {
     if (S.overlay === 'budget') await closeOverlay();
     else openOverlay('budget');
+  } else if (cmd === 'ai') {
+    if (S.overlay === 'ai') await closeOverlay();
+    else openOverlay('ai');
   } else if (cmd === 'downloads') {
     if (S.overlay === 'downloads') await closeOverlay();
     else openOverlay('downloads');
@@ -5460,6 +5581,7 @@ async function boot() {
   await listen('vault-unlock-request', (e) => {
     onVaultUnlockRequest(e.payload).catch(() => {});
   });
+  await listen('ai-stream', (e) => onAiStream(e.payload));
 
   try {
     // Apply the persisted font-size tier to the shell before first paint so

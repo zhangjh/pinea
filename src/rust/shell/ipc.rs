@@ -402,6 +402,28 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         "sync_set_history" => {
             json(crate::sync::cmd_set_history(shell, arg(a, "enabled")?))
         }
+        // ---- AI 通道（P1-1）：BYOK OpenAI 兼容，流式 SSE ----
+        "ai_status" => json(crate::ai::status(shell)),
+        "ai_save_config" => {
+            let patch: crate::ai::AiConfigPatch = arg(a, "patch")?;
+            json(crate::ai::save_config(shell, patch)?)
+        }
+        "ai_save_key" => {
+            let key: String = arg(a, "key")?;
+            json(crate::ai::save_key(shell, &key)?)
+        }
+        "ai_clear_key" => json(crate::ai::clear_key(shell)?),
+        "ai_chat" => {
+            let stream_id: String = arg(a, "streamId")?;
+            let messages: Vec<crate::ai::ChatMessage> = arg(a, "messages")?;
+            let feature: Option<String> = opt_arg(a, &["feature"])?;
+            json(crate::ai::chat(
+                shell,
+                &stream_id,
+                messages,
+                feature.as_deref().unwrap_or("chat"),
+            )?)
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }

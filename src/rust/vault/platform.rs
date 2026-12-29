@@ -290,7 +290,8 @@ mod imp {
         "dpapi"
     }
 
-    fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    /// DPAPI（CurrentUser）加密任意字节；供保险库与通用密钥模块（secret.rs）共用。
+    pub fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
         unsafe {
             let mut input = CRYPT_INTEGER_BLOB {
                 cbData: data.len() as u32,
@@ -321,7 +322,8 @@ mod imp {
         }
     }
 
-    fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    /// DPAPI（CurrentUser）解密；与 `dpapi_protect` 成对使用。
+    pub fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         unsafe {
             let mut input = CRYPT_INTEGER_BLOB {
                 cbData: data.len() as u32,
@@ -487,3 +489,7 @@ pub use imp::{
     delete_local_key, delete_sync_key, idle_seconds, load_local_key, load_sync_key, os_backend,
     screen_locked, store_local_key, store_sync_key,
 };
+
+/// 通用密钥模块（secret.rs）在 Windows 上复用同一套 DPAPI 加解密。
+#[cfg(windows)]
+pub use imp::{dpapi_protect, dpapi_unprotect};

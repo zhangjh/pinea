@@ -113,7 +113,7 @@ test.describe('后端事件推送', () => {
     await expect(page.locator('body')).not.toHaveClass(/fullscreen/);
   });
 
-  test('ui-command 驱动地址栏、命令面板、查找、预算、下载、历史开关', async ({ page }) => {
+  test('ui-command 驱动地址栏、快速查找、AI 配置、查找、预算、下载、历史开关', async ({ page }) => {
     await boot(page, makeSnapshot(), { history: [] });
 
     await emit(page, 'ui-command', 'focus-address');
@@ -121,9 +121,16 @@ test.describe('后端事件推送', () => {
     await expect(page.locator('#addr')).toBeFocused();
     await page.keyboard.press('Escape');
 
-    await emit(page, 'ui-command', 'palette');
-    await expect(page.locator('.palette')).toBeVisible();
+    await emit(page, 'ui-command', 'quick-find');
+    await expect(page.locator('#omni-panel')).toBeVisible();
+    await expect(page.locator('#addr')).toBeFocused();
+    await expect(page.locator('#addr')).toHaveValue('');
     await page.keyboard.press('Escape');
+
+    await emit(page, 'ui-command', 'ai');
+    await expect(page.locator('#ai-sheet')).toBeVisible();
+    await emit(page, 'ui-command', 'ai');
+    await expect(page.locator('#ai-sheet')).toHaveCount(0);
 
     await emit(page, 'ui-command', 'find');
     await expect(page.locator('#topbar')).toHaveClass(/finding/);

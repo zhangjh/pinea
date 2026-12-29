@@ -56,7 +56,7 @@ npm run test:ui        # Playwright 驱动真实 src/ui/（mock window.__PINEA__
 npm test               # test:unit + test:ui
 ```
 
-- UI 功能测试直接加载 `src/ui/` 的真实 `index.html`/`app.js`/`app.css`，在页面里注入模拟的 `window.__PINEA__` 记录 `invoke` 调用与事件推送，覆盖地址栏、命令面板、标签切换、设置页、资源与预算、历史、下载、页内查找、站点权限、起始页与快捷键。
+- UI 功能测试直接加载 `src/ui/` 的真实 `index.html`/`app.js`/`app.css`，在页面里注入模拟的 `window.__PINEA__` 记录 `invoke` 调用与事件推送，覆盖地址栏与快速查找、AI 配置浮层、标签切换、设置页、资源与预算、历史、下载、页内查找、站点权限、起始页与快捷键。
 - 浏览器使用系统安装的 Google Chrome（Playwright `channel: 'chrome'`），不下载 Playwright 自带浏览器；本机与 GitHub Actions 的 `ubuntu-latest` 均已预装。
 - CI（`.github/workflows/ci.yml`）在 push 到 `master` 与 PR 时运行：Rust 单测在 ubuntu / windows / macos 三平台执行，前端单测与 UI 功能测试在 ubuntu 执行。
 - 实机回归：debug 构建支持 `PINEA_E2E=<脚本路径>` 的脚本驱动（`js` / `evalq` / `open` / `newtab` / `snapshot` / `summary` / `pageeval` / `tabeval` / `menu` / `pagekey` / `ctxdump` / `fullscreen` / `cold` 等命令），脚本语法见 `src/rust/e2e.rs`。

@@ -53,11 +53,11 @@ test.describe('标签切换面板', () => {
     await expect(page.locator('#cap-title')).toHaveText('维基百科');
   });
 
-  test('展开态可通过命令面板「切换标签页」打开面板', async ({ page }) => {
+  test('展开态可通过地址栏快速查找「切换标签页」打开面板', async ({ page }) => {
     await boot(page);
     await page.keyboard.press('Control+k');
-    await page.locator('#pal-input').fill('切换标签');
-    await page.locator('#pal-list .list-item', { hasText: '从列表选择要切换的标签' }).click();
+    await page.locator('#addr').fill('切换标签');
+    await page.locator('#omni-list .list-item', { hasText: '从列表选择要切换的标签' }).click();
 
     await expect(page.locator('#tabs-panel')).toBeVisible();
     await expect(page.locator('#tabs-panel .tab-pick')).toHaveCount(5);

@@ -89,8 +89,8 @@ pub fn open(shell: &Shell, ms: &mut MainState, label: &str) {
     }
 }
 
-/// Close the inspector for `label` (main thread). Used by the menu/palette
-/// toggle and whenever a tab is hidden, switched away from, or its webview
+/// Close the inspector for `label` (main thread). Used by the menu / address-bar
+/// quick-find toggle and whenever a tab is hidden, switched away from, or its webview
 /// is about to be dropped.
 pub fn close(shell: &Shell, ms: &mut MainState, label: &str) {
     #[cfg(target_os = "windows")]
@@ -149,7 +149,7 @@ pub fn layout_with(shell: &Shell, sidebar_w: f64, ui_zoom: f64) {
 /// F12: toggle between the embedded panel and WebView2's native separate
 /// window. WebView2 disables browser accelerators (`with_browser_accelerator_keys(false)`),
 /// so its own F12 / Ctrl+Shift+I never fire; the shared shortcut table routes
-/// F12 here instead. No palette / menu entry: DevTools is a low-frequency
+/// F12 here instead. No menu / quick-find entry: DevTools is a low-frequency
 /// feature and the default stays embedded.
 pub fn toggle_separate(shell: &Shell, ms: &mut MainState, label: &str) {
     #[cfg(target_os = "windows")]
@@ -1056,7 +1056,7 @@ mod win {
     }
 
     /// F12: docked panel -> native window; native window -> docked panel;
-    /// neither -> native window. Default entry points (Alt+I / palette / menu)
+    /// neither -> native window. Default entry points (Alt+I / quick-find / menu)
     /// still open the embedded panel, so "embedded by default" is unchanged.
     pub fn toggle_separate(shell: &Shell, ms: &mut MainState, label: &str) {
         clear_dead_native();
