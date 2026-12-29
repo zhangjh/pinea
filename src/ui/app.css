@@ -517,6 +517,16 @@ body.mac .side-head { padding-left: 82px; }
 .tab-row.state-cold .fav-wrap { filter: grayscale(0.75); opacity: 0.7; }
 .tab-row.state-archived { color: var(--muted); opacity: 0.78; }
 .tab-row.state-archived .fav-wrap { filter: grayscale(0.9); opacity: 0.6; }
+/* 收藏夹里的条目是用户主动保存的书签，不是“未打开待清理的标签”，
+   不套用归档置灰，保持可读、可点击的常规观感。 */
+.group.kind-bookmarks .tab-row.state-archived:not(.folder) { color: var(--ink-2); opacity: 1; }
+.group.kind-bookmarks .tab-row.state-archived:not(.folder) .fav-wrap { filter: none; opacity: 1; }
+.group.kind-bookmarks .tab-row.state-archived:not(.folder) .state-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--amber);
+  box-shadow: 0 0 0 2.5px rgba(176, 119, 28, 0.14);
+}
 /* 归档组里的书签目录节点：可折叠的容器，不参与加载状态。 */
 .tab-row.folder { color: var(--ink); opacity: 1; }
 .tab-row.folder .tab-title { font-weight: 500; }
