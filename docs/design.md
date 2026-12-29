@@ -448,7 +448,13 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
     底部的裁剪容器 `PineaDevtoolsDock`（去掉 popup/caption 样式，`WS_CHILD`）；
     Chromium 自绘标题栏去除 `WS_CAPTION` 不会消失，故按 DevTools 的
     `Chrome_RenderWidgetHostHWND` 实测 inset 把窗口整体上移/左移、由容器裁掉
-    标题栏与不可见 resize 边框。页面 webview 通过 `bounds_for` 扣掉面板高度
+    标题栏与不可见 resize 边框。被裁掉的标题栏同时带走了 Chromium 自带的关闭
+    按钮，因此面板顶部留出 `DOCK_BAR_H`（28 CSS px）的标题条：由壳 UI webview
+    的 `#devtools-bar` 绘制（标题 + 关闭按钮，`close_devtools` 命令关闭），
+    位置由 Rust 通过 `window.__pineaDockBar` 精确同步；裁剪容器从标题条下方
+    开始。不用 Pinea 自绘 GDI 子窗口，是因为 WebView2 的 DirectComposition
+    画面会盖住同进程 GDI 子窗口，标题条会不可见也点不到。页面 webview 通过
+    `bounds_for` 扣掉面板高度
     （`DOCK_RATIO = 0.45`，按物理像素量化使 Win32 与 wry 边界一致），与面板
     上下分栏。窗口 resize / 侧栏折叠 / UI 缩放走 `apply_layout` →
     `devtools::layout_with` 重新锚定；切换标签、新建标签、关闭标签/webview

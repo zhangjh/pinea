@@ -172,6 +172,13 @@ pub(crate) fn toggle_devtools(shell: &Shell, tab_id: Option<&str>) {
     show_devtools(shell, &label, false);
 }
 
+/// Close Web Inspector for the active tab (or the shell UI when no tab is
+/// active). Used by the docked panel's title-bar close button.
+pub(crate) fn close_devtools(shell: &Shell, tab_id: Option<&str>) {
+    let label = devtools_label(shell, tab_id);
+    shell.close_devtools(&label);
+}
+
 /// Dispatch the same action ids used by native menu items, invoked from the
 /// shell UI / injected page key handler on platforms without a native key monitor.
 pub(crate) fn handle_menu(shell: &Shell, id: &str) {

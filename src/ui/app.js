@@ -71,6 +71,27 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+/* Docked DevTools title bar (Windows): Rust positions the overlay via
+ * window.__pineaDockBar(rect | null). It lives in the shell webview because
+ * WebView2's DirectComposition surface covers Pinea-owned GDI windows. */
+window.__pineaDockBar = (g) => {
+  const el = document.getElementById('devtools-bar');
+  if (!el) return;
+  if (!g) {
+    el.hidden = true;
+    return;
+  }
+  if (!el.firstChild) {
+    el.innerHTML = `<span class="devtools-bar-title">开发者工具</span>` +
+      `<button class="devtools-bar-close" data-action="close-devtools" title="关闭开发者工具" aria-label="关闭开发者工具">${ICONS.x}</button>`;
+  }
+  el.hidden = false;
+  el.style.left = `${g.left}px`;
+  el.style.top = `${g.top}px`;
+  el.style.width = `${g.width}px`;
+  el.style.height = `${g.height}px`;
+};
+
 const STATE_LABEL = { live: '活跃', warm: '温存', cold: '冷存', archived: '归档' };
 const ENGINE_LABEL = { bing: '必应', google: 'Google', duckduckgo: 'DuckDuckGo', baidu: '百度' };
 // Font-size tiers; must match db::normalize_font_size / font_px_of. The Rust
@@ -4666,6 +4687,9 @@ async function handleAction(action, el, e) {
       break;
     case 'open-settings':
       openOverlay('settings');
+      break;
+    case 'close-devtools':
+      invoke('close_devtools').catch(() => {});
       break;
     case 'ai-save-config':
       await saveAiConfig();

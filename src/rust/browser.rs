@@ -3914,6 +3914,10 @@ pub fn toggle_devtools(shell: &Shell) {
     crate::toggle_devtools(shell, None);
 }
 
+pub fn close_devtools(shell: &Shell) {
+    crate::close_devtools(shell, None);
+}
+
 pub fn open_console(shell: &Shell) {
     crate::open_console(shell, None);
 }

@@ -174,6 +174,10 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
             browser::toggle_devtools(shell);
             json(())
         }
+        "close_devtools" => {
+            browser::close_devtools(shell);
+            json(())
+        }
         "open_console" => {
             browser::open_console(shell);
             json(())

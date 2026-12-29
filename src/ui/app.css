@@ -955,6 +955,42 @@ body.collapsed .top-toast.show { display: flex; animation: fadeIn 0.16s ease; }
 .win-btn svg { width: 13px; height: 13px; }
 .win-btn.close:hover { background: var(--danger); color: #fff; }
 
+/* Docked DevTools title bar (Windows). Rust positions it with
+ * window.__pineaDockBar(rect | null) so it lines up with the dock frame below;
+ * it lives in the shell webview because WebView2's DirectComposition surface
+ * covers Pinea-owned GDI windows. */
+.devtools-bar {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+  padding-left: 12px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.devtools-bar[hidden] { display: none; }
+.devtools-bar-title { font-weight: 500; letter-spacing: 0.01em; }
+.devtools-bar-close {
+  width: 40px;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.devtools-bar-close svg { width: 12px; height: 12px; }
+.devtools-bar-close:hover { background: rgba(180, 69, 58, 0.12); color: var(--danger); }
+.devtools-bar-close:active { background: var(--danger); color: #fff; }
+
 .progress {
   position: absolute;
   left: 0;

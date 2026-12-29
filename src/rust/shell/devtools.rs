@@ -27,6 +27,15 @@
 //! fallback, so a WebView2 update that changes the frame metrics still lines
 //! up.
 //!
+//! Because that also crops Chromium's own close button, the dock gets a
+//! Pinea-drawn title bar with a clickable close button (`DOCK_BAR_H` CSS px
+//! at the top of the dock). It is rendered by the shell UI webview
+//! (`#devtools-bar`, positioned from Rust via `window.__pineaDockBar`), not
+//! as a GDI child window: WebView2's DirectComposition surface covers
+//! Pinea-owned GDI siblings, so a native-drawn strip would be invisible and
+//! unclickable. The clip frame starts below the bar; clicking the bar's close
+//! button calls the `close_devtools` IPC command.
+//!
 //!   4. installs an out-of-context `EVENT_OBJECT_DESTROY` WinEvent hook on the
 //!      DevTools window's process: closing DevTools from its own close
 //!      button / Ctrl+W destroys only that window, so without the hook the
@@ -53,6 +62,15 @@ use super::{MainState, Shell};
 /// Docked panel height as a fraction of the content area (the region below
 /// the top bar). Bottom-docked, like Edge's default DevTools layout.
 pub const DOCK_RATIO: f64 = 0.45;
+
+/// Height (CSS px) of the dock title bar drawn by the shell UI at the top of
+/// the docked panel. Chromium's own caption — which carries its close button —
+/// is cropped away with the rest of the native frame (see `win::compute_geom`),
+/// and a Pinea-owned GDI child window cannot paint above WebView2's
+/// DirectComposition surface, so the bar + close button live in the shell UI
+/// webview (`#devtools-bar`) and are positioned from Rust with the exact dock
+/// rect (`window.__pineaDockBar`). The DevTools clip frame starts below it.
+pub const DOCK_BAR_H: f64 = 28.0;
 
 /// Description shared with worker threads (`browser::bounds_for`) so page
 /// bounds leave room for the docked panel.
@@ -300,6 +318,10 @@ mod win {
         /// Shell handle for the WinEvent hook callback, which has no user
         /// data pointer. Set while a panel is docked, cleared in `teardown`.
         static HOOK_SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+
+        /// Last geometry payload sent to the shell UI's `__pineaDockBar`
+        /// (`"null"` hides it), so resize passes don't spam JS evaluation.
+        static LAST_BAR: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     /// Out-of-context WinEvent hook callback (runs on the thread that
@@ -358,6 +380,7 @@ mod win {
         }
         HOOK_SHELL.with(|s| *s.borrow_mut() = None);
         shell.set_devtools_dock(None);
+        emit_bar(shell, None);
         crate::browser::apply_layout(shell);
     }
 
@@ -591,10 +614,26 @@ mod win {
         h: i32,
     }
 
-    /// Frame rect (physical pixels) inside the main window's client area:
-    /// bottom-docked over the page content area (right of the sidebar, below
-    /// the top bar).
-    fn compute_geom(main: Hwnd, sidebar_w: f64, ui_zoom: f64, scale: f64) -> Option<FrameGeom> {
+    /// Title-bar rect (physical px, main window client coords) handed to the
+    /// shell UI overlay `#devtools-bar`.
+    struct BarGeom {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    }
+
+    /// Frame + title-bar rects (physical pixels) inside the main window's
+    /// client area: bottom-docked over the page content area (right of the
+    /// sidebar, below the top bar). The top `DOCK_BAR_H` logical px of the
+    /// dock belongs to the shell-UI title bar; the clip frame (which hosts the
+    /// DevTools window) starts below it so Chromium's caption stays cropped.
+    fn compute_geom(
+        main: Hwnd,
+        sidebar_w: f64,
+        ui_zoom: f64,
+        scale: f64,
+    ) -> Option<(FrameGeom, BarGeom)> {
         let mut rc = zero_rect();
         if unsafe { GetClientRect(main, &mut rc) } == 0 {
             return None;
@@ -609,8 +648,16 @@ mod win {
         let content_w = (cw - x).max(120);
         let content_h = (ch - top_px).max(120);
         let dock_h = ((content_h as f64 * DOCK_RATIO).round() as i32).max(1);
-        let y = top_px + content_h - dock_h;
-        Some(FrameGeom { x, y, w: content_w, h: dock_h })
+        let dock_top = top_px + content_h - dock_h;
+        let bar_h = ((DOCK_BAR_H * ui_zoom * scale).round() as i32).clamp(0, dock_h);
+        let frame = FrameGeom {
+            x,
+            y: dock_top + bar_h,
+            w: content_w,
+            h: (dock_h - bar_h).max(1),
+        };
+        let bar = BarGeom { x, y: dock_top, w: content_w, h: bar_h };
+        Some((frame, bar))
     }
 
     /// Size and position the DevTools window inside the frame so that
@@ -676,13 +723,48 @@ mod win {
         (core.sidebar_w, core.ui_zoom)
     }
 
+    /// Position (or hide) the shell UI's `#devtools-bar` overlay. Coordinates
+    /// are converted from physical pixels to the shell webview's CSS pixels
+    /// (divide by DPI scale and UI zoom) so the bar aligns exactly with the
+    /// dock frame below it.
+    fn emit_bar(shell: &Shell, bar: Option<(&BarGeom, f64)>) {
+        let payload = match bar {
+            None => "null".to_string(),
+            Some((b, denom)) => {
+                let d = if denom > 0.0 { denom } else { 1.0 };
+                let round3 = |v: f64| (v * 1000.0).round() / 1000.0;
+                format!(
+                    "{{\"left\":{},\"top\":{},\"width\":{},\"height\":{}}}",
+                    round3(b.x as f64 / d),
+                    round3(b.y as f64 / d),
+                    round3(b.w as f64 / d),
+                    round3(b.h as f64 / d),
+                )
+            }
+        };
+        let changed = LAST_BAR.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.as_deref() == Some(payload.as_str()) {
+                false
+            } else {
+                *c = Some(payload.clone());
+                true
+            }
+        });
+        if changed {
+            let js = format!("window.__pineaDockBar&&window.__pineaDockBar({payload})");
+            shell.eval("main", &js);
+        }
+    }
+
     /// Re-anchor frame + DevTools window to the current window/sidebar size
     /// (main thread only). Also re-measures the caption/border insets when the
-    /// DPI scale changed (window moved to another monitor).
+    /// DPI scale changed (window moved to another monitor), and keeps the
+    /// shell UI title bar in sync (hidden whenever no panel is docked).
     pub(super) fn layout(shell: &Shell, sidebar_w: f64, ui_zoom: f64) {
         let info = shell.window_info();
         let scale = if info.scale > 0.0 { info.scale } else { 1.0 };
-        let Some((frame, dev, insets, g)) = STATE.with(|s| {
+        let Some((frame, dev, insets, g, bar)) = STATE.with(|s| {
             let mut b = s.borrow_mut();
             let State::Docked(p) = &mut *b else {
                 return None;
@@ -697,9 +779,10 @@ mod win {
                 p.insets = measure_insets(p.dev, scale);
                 p.scale = scale;
             }
-            let g = compute_geom(p.main, sidebar_w, ui_zoom, scale)?;
-            Some((p.frame, p.dev, p.insets, g))
+            let (g, bar) = compute_geom(p.main, sidebar_w, ui_zoom, scale)?;
+            Some((p.frame, p.dev, p.insets, g, bar))
         }) else {
+            emit_bar(shell, None);
             return;
         };
         unsafe {
@@ -716,6 +799,7 @@ mod win {
             );
         }
         place_dev_inside(dev, &insets, g.w, g.h);
+        emit_bar(shell, Some((&bar, scale * ui_zoom)));
     }
 
     /// Dock `dev` (the freshly created DevTools window) for the tab webview
@@ -730,7 +814,7 @@ mod win {
         let (sidebar_w, ui_zoom) = sidebar_zoom(shell);
         let info = shell.window_info();
         let scale = if info.scale > 0.0 { info.scale } else { 1.0 };
-        let geom = compute_geom(main, sidebar_w, ui_zoom, scale).ok_or("no client rect")?;
+        let (geom, _bar) = compute_geom(main, sidebar_w, ui_zoom, scale).ok_or("no client rect")?;
         let orig_rect = WinRect::of(dev);
         let insets = measure_insets(dev, scale);
 
@@ -856,6 +940,7 @@ mod win {
                         }
                     });
                     shell.set_devtools_dock(None);
+                    emit_bar(shell, None);
                     crate::browser::apply_layout(shell);
                 }
             }
@@ -1046,6 +1131,7 @@ mod win {
         }
         HOOK_SHELL.with(|s| *s.borrow_mut() = None);
         shell.set_devtools_dock(None);
+        emit_bar(shell, None);
         STATE.with(|s| {
             *s.borrow_mut() = State::Native {
                 label: p.label.clone(),
@@ -1147,6 +1233,7 @@ mod win {
             State::Native { dev, .. } => close_native(dev),
             _ => {}
         }
+        emit_bar(shell, None);
     }
 
     /// Close whatever docked panel / native window / pending open exists and
@@ -1195,6 +1282,7 @@ mod win {
                     teardown(&p);
                 }
                 shell.set_devtools_dock(None);
+                emit_bar(shell, None);
                 if apply {
                     crate::browser::apply_layout(shell);
                 }
@@ -1204,6 +1292,7 @@ mod win {
                 STATE.with(|s| *s.borrow_mut() = State::Idle);
                 // The page was never shrunk for a native window: no layout.
                 close_native(dev);
+                emit_bar(shell, None);
                 true
             }
         }
