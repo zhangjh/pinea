@@ -8,7 +8,7 @@
 - 已落地：标签 GC 与预算面板、两级标签树（工作区/标签组/收藏/历史）、无痕工作区、
   广告与追踪拦截、内置加密密码保险库、Chrome 书签与历史导入、WebDAV 端到端加密
   同步（免费，数据存用户自备云盘/WebDAV）、内置更新与三平台发布链路
-- 开发中：内置 BYOK AI 助手（独立配置浮层与通道已落地）与页面理解最小版（当前页带定位问答、翻译、表格提取、划词动作）；规划中：任务代理、统一工具层与本地 MCP Server（见 `docs/design.md` §9）
+- 开发中：内置 BYOK AI 助手（独立配置浮层与通道已落地）、页面理解最小版（当前页带定位问答、翻译、表格提取、划词动作）与任务代理最小闭环（结构化快照与动作集、步骤可视化、人工确认、审计日志）；规划中：多标签任务、统一工具层与本地 MCP Server（见 `docs/design.md` §9）
 - 平台：Windows + macOS，双平台同一套方案（均已真机验证）
 - 引擎：tao 0.38 + wry 0.58 + muda 0.22 自建薄壳 + 系统 WebView（Windows WebView2 / macOS WKWebView），不内置 Chromium，框架层不向页面注入运行时
 - 设计文档：[docs/design.md](docs/design.md)；迁移记录：[docs/migration-wry.md](docs/migration-wry.md)；任务与现状：[docs/remaining-tasks.md](docs/remaining-tasks.md)
@@ -56,7 +56,7 @@ npm run test:ui        # Playwright 驱动真实 src/ui/（mock window.__PINEA__
 npm test               # test:unit + test:ui
 ```
 
-- UI 功能测试直接加载 `src/ui/` 的真实 `index.html`/`app.js`/`app.css`，在页面里注入模拟的 `window.__PINEA__` 记录 `invoke` 调用与事件推送，覆盖地址栏与快速查找、AI 配置浮层与右侧对话面板（页面问答/引用定位/表格/划词）、标签切换、设置页、资源与预算、历史、下载、页内查找、站点权限、起始页与快捷键。
+- UI 功能测试直接加载 `src/ui/` 的真实 `index.html`/`app.js`/`app.css`，在页面里注入模拟的 `window.__PINEA__` 记录 `invoke` 调用与事件推送，覆盖地址栏与快速查找、AI 配置浮层与右侧对话面板（页面问答/引用定位/表格/划词/任务代理步骤与确认）、标签切换、设置页、资源与预算、历史、下载、页内查找、站点权限、起始页与快捷键。
 - 浏览器使用系统安装的 Google Chrome（Playwright `channel: 'chrome'`），不下载 Playwright 自带浏览器；本机与 GitHub Actions 的 `ubuntu-latest` 均已预装。
 - CI（`.github/workflows/ci.yml`）在 push 到 `master` 与 PR 时运行：Rust 单测在 ubuntu / windows / macos 三平台执行，前端单测与 UI 功能测试在 ubuntu 执行。
 - 实机回归：debug 构建支持 `PINEA_E2E=<脚本路径>` 的脚本驱动（`js` / `evalq` / `open` / `newtab` / `snapshot` / `summary` / `pageeval` / `tabeval` / `menu` / `pagekey` / `ctxdump` / `fullscreen` / `cold` 等命令），脚本语法见 `src/rust/e2e.rs`。
@@ -84,4 +84,4 @@ Secret `PINEA_SITE_TOKEN`（对 `zhangjh/pinea-site` 有写权限的 GitHub toke
 
 覆盖已有版本重新发布：`npm run release:update`（把本地 tag 移动到当前提交并强制推送；工作流会更新 pinea-site 中已有的 Release 并替换同名产物）。等价于脚本参数 `-u`：bash/zsh 下也可写 `npm run release -- -u`，但 `--` 的参数转发在不同终端 / npm 组合下并不可靠，优先使用不依赖参数转发的 `npm run release:update`。
 
-状态：当前版本 v1.1.1。桌面壳为 tao + wry + muda 自建薄壳（Tauri 已移除，见 docs/migration-wry.md）；Windows 与 macOS 均已实机验证（macOS 基础浏览体验人工对标见 docs/mac-bench-checklist.md，双平台资源基准见 docs/resource-bench-report.md）。AI 相关功能（P1-1 通道与配置浮层、P1-3 页面理解最小版）已完成开发但尚未随正式版本发布。
+状态：当前版本 v1.1.1。桌面壳为 tao + wry + muda 自建薄壳（Tauri 已移除，见 docs/migration-wry.md）；Windows 与 macOS 均已实机验证（macOS 基础浏览体验人工对标见 docs/mac-bench-checklist.md，双平台资源基准见 docs/resource-bench-report.md）。AI 相关功能（P1-1 通道与配置浮层、P1-3 页面理解最小版、P1-2 任务代理最小闭环）已完成开发但尚未随正式版本发布。

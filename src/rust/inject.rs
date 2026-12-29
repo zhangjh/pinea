@@ -716,6 +716,260 @@ pub const PAGE_AI_JS: &str = r##"
   });
   window.addEventListener('scroll', hideSel, true);
   window.addEventListener('resize', hideSel, true);
+
+  // ---- 任务代理（P1-2）：结构化快照 + 动作集 ----
+  // 只暴露四个动作（click/type/scroll/extract），导航与脚本执行不在工具集内；
+  // 元素引用 `eN` 只在同一次快照内有效，页面变化后旧引用会失效。
+  const AGENT_SEL = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="switch"],[contenteditable=""],[contenteditable="true"]';
+  const AGENT_MAX = 160;
+  q._agentEls = [];
+  const agentRole = (el) => {
+    const tag = String(el.tagName || '').toLowerCase();
+    const kind = String(el.type || '').toLowerCase();
+    let role = '';
+    try { role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase(); } catch (e) {}
+    if (role) return role;
+    if (tag === 'a') return 'link';
+    if (tag === 'button' || tag === 'summary') return 'button';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'select') return 'select';
+    if (tag === 'input') {
+      if (kind === 'submit' || kind === 'button' || kind === 'image' || kind === 'reset') return 'button';
+      if (kind === 'checkbox' || kind === 'radio') return kind;
+      if (kind === 'search') return 'searchbox';
+      return 'textbox';
+    }
+    if (el.isContentEditable) return 'textbox';
+    return 'generic';
+  };
+  const agentName = (el) => {
+    let aria = '';
+    let ph = '';
+    let alt = '';
+    try {
+      if (el.getAttribute) {
+        aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || '');
+        ph = String(el.getAttribute('placeholder') || '');
+        alt = String(el.getAttribute('alt') || '');
+      }
+    } catch (e) {}
+    const txt = clean(el.innerText || el.textContent || '');
+    const kind = String(el.type || '').toLowerCase();
+    const val = (el.tagName === 'INPUT' && (kind === 'submit' || kind === 'button')) ? String(el.value || '') : '';
+    return (aria || txt || val || ph || alt || '').slice(0, 120);
+  };
+  q.agentSnapshot = () => {
+    try {
+      const out = [];
+      const els = [];
+      const vh = window.innerHeight || 0;
+      const all = document.querySelectorAll(AGENT_SEL);
+      let truncated = false;
+      for (const el of all) {
+        if (out.length >= AGENT_MAX) { truncated = true; break; }
+        try {
+          if (!el.getClientRects || !el.getClientRects().length) continue;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+          if (el.closest && el.closest('[aria-hidden="true"]')) continue;
+          const r = el.getBoundingClientRect();
+          const kind = String(el.type || '').toLowerCase();
+          const role = agentRole(el);
+          const item = {
+            ref: 'e' + (els.length + 1),
+            role,
+            name: agentName(el),
+            tag: String(el.tagName || '').toLowerCase(),
+            type: kind,
+            value: '',
+            href: '',
+            checked: el.checked === true,
+            disabled: !!el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true'),
+            offscreen: !(r.bottom > -240 && r.top < vh + 480)
+          };
+          if (kind === 'password') item.value = '••••••';
+          else if (el.tagName === 'SELECT' || role === 'textbox' || el.tagName === 'TEXTAREA') {
+            item.value = String(el.value || '').slice(0, 120);
+          }
+          if (el.tagName === 'A' && el.href) item.href = String(el.href).slice(0, 300);
+          els.push(el);
+          out.push(item);
+        } catch (e) {}
+      }
+      q._agentEls = els;
+      let scrollH = vh;
+      try {
+        const de = document.documentElement;
+        const bd = document.body;
+        scrollH = Math.max(de ? de.scrollHeight : 0, bd ? bd.scrollHeight : 0, vh);
+      } catch (e) {}
+      return JSON.stringify({
+        url: location.href || '',
+        title: document.title || '',
+        scrollY: Math.round(window.scrollY || 0),
+        scrollH: Math.round(scrollH),
+        viewportH: Math.round(vh),
+        elements: out,
+        truncated
+      });
+    } catch (e) {
+      return JSON.stringify({ error: String(e && e.message ? e.message : e) });
+    }
+  };
+  const agentEl = (ref) => {
+    const m = /^e(\d{1,4})$/.exec(String(ref || ''));
+    const el = m ? (q._agentEls || [])[parseInt(m[1], 10) - 1] : null;
+    return el && el.isConnected ? el : null;
+  };
+  const agentSetValue = (el, value) => {
+    try {
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(el, value);
+      else el.value = value;
+    } catch (e) {
+      try { el.value = value; } catch (e2) {}
+    }
+  };
+  const agentScrollTo = (el) => {
+    try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
+  };
+  const agentText = (s) => String(s == null ? '' : s)
+    .replace(/\r/g, '')
+    .replace(/[ \t\u00a0]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const agentScrollable = (node) => {
+    if (!node || node.nodeType !== 1) return null;
+    let cs;
+    try { cs = getComputedStyle(node); } catch (e) { return null; }
+    if (!/auto|scroll|overlay/.test(String(cs.overflowY || ''))) return null;
+    if (node.scrollHeight <= node.clientHeight + 4) return null;
+    const r = node.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40) return null;
+    return node;
+  };
+  // 整页滚不动时找内部可滚动容器：优先视口中心元素的可滚动祖先，其次面积最大者。
+  const agentScroller = () => {
+    let node = null;
+    try {
+      node = document.elementFromPoint((window.innerWidth || 0) / 2, (window.innerHeight || 0) / 2);
+    } catch (e) {}
+    while (node && node !== document.body && node !== document.documentElement) {
+      const hit = agentScrollable(node);
+      if (hit) return hit;
+      node = node.parentElement;
+    }
+    let best = null;
+    let bestArea = 0;
+    let all = [];
+    try { all = document.querySelectorAll('div,main,section,form,article,aside,ul,ol'); } catch (e) {}
+    for (const cand of all) {
+      const hit = agentScrollable(cand);
+      if (!hit) continue;
+      const r = hit.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = hit;
+      }
+    }
+    return best;
+  };
+  q.agentAct = (cmd) => {
+    try {
+      const action = String((cmd && cmd.action) || '');
+      const ref = String((cmd && cmd.ref) || '');
+      const el = agentEl(ref);
+      const needEl = () => {
+        if (!el) throw new Error('元素不存在或页面已变化，请重新快照');
+        if (el.disabled) throw new Error('元素被禁用');
+        return el;
+      };
+      if (action === 'click') {
+        const target = needEl();
+        agentScrollTo(target);
+        try { target.focus({ preventScroll: true }); } catch (e) {}
+        target.click();
+        return JSON.stringify({ ok: true, detail: 'clicked' });
+      }
+      if (action === 'type') {
+        const target = needEl();
+        const text = String((cmd && cmd.text) || '').slice(0, 2000);
+        agentScrollTo(target);
+        try { target.focus({ preventScroll: true }); } catch (e) {}
+        if (target.isContentEditable) {
+          target.textContent = text;
+        } else if (target.tagName === 'SELECT') {
+          target.value = text;
+        } else {
+          agentSetValue(target, text);
+        }
+        try { target.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+        try { target.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+        if (cmd && cmd.enter) {
+          try {
+            const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true });
+            target.dispatchEvent(kd);
+          } catch (e) {}
+        }
+        return JSON.stringify({ ok: true, detail: 'typed' });
+      }
+      if (action === 'scroll') {
+        if (el) {
+          agentScrollTo(el);
+          return JSON.stringify({ ok: true, moved: 1, detail: '已滚动到元素' });
+        }
+        let dy = parseInt((cmd && cmd.dy) || 600, 10);
+        if (!isFinite(dy)) dy = 600;
+        dy = Math.max(-2400, Math.min(2400, dy));
+        const beforeWin = Math.round(window.scrollY || 0);
+        try { window.scrollBy(0, dy); } catch (e) {}
+        const afterWin = Math.round(window.scrollY || 0);
+        let where = '页面';
+        let moved = afterWin - beforeWin;
+        if (moved === 0) {
+          // 整页不可滚动时（常见于表单/弹层内部滚动），改滚视口中心的可滚动容器。
+          const sc = agentScroller();
+          if (sc) {
+            const before = Math.round(sc.scrollTop || 0);
+            sc.scrollTop = before + dy;
+            const after = Math.round(sc.scrollTop || 0);
+            moved = after - before;
+            where = '内部容器' + (sc.id ? '#' + sc.id : '');
+          }
+        }
+        if (moved === 0) {
+          return JSON.stringify({
+            ok: true,
+            moved: 0,
+            detail: '已到顶/到底或不可滚动；请直接读取元素而不是继续滚动'
+          });
+        }
+        return JSON.stringify({ ok: true, moved: moved, detail: '滚动 ' + moved + 'px（' + where + '）' });
+      }
+      if (action === 'extract') {
+        const src = el || document.body || document.documentElement;
+        let text = agentText(src.innerText || src.textContent || '');
+        const total = text.length;
+        const cap = 12000;
+        const cut = total > cap;
+        if (cut) text = text.slice(0, cap);
+        const note = (el ? '已读取所选区域' : '已读取页面可见文本') + ' ' + Math.min(total, cap) + '/' + total + ' 字';
+        return JSON.stringify({
+          ok: true,
+          text: text,
+          totalChars: total,
+          truncated: cut,
+          detail: cut ? note + '（超出单次上限，可用 ref 读取具体区块）' : note
+        });
+      }
+      return JSON.stringify({ ok: false, error: '不支持的动作：' + action });
+    } catch (e) {
+      return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
+    }
+  };
 })();
 "##;
 

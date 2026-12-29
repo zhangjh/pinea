@@ -55,7 +55,9 @@ pub struct AiConfigPatch {
 impl AiConfig {
     pub fn load(db: &Connection) -> AiConfig {
         AiConfig {
-            enabled: get_setting(db, "ai_enabled").map(|v| v == "1").unwrap_or(false),
+            enabled: get_setting(db, "ai_enabled")
+                .map(|v| v == "1")
+                .unwrap_or(false),
             base_url: get_setting(db, "ai_base_url")
                 .map(|v| v.trim().trim_end_matches('/').to_string())
                 .filter(|v| !v.is_empty())
@@ -85,7 +87,11 @@ impl AiConfig {
         set_setting(db, "ai_enabled", if enabled { "1" } else { "0" })?;
         set_setting(db, "ai_base_url", &base_url)?;
         set_setting(db, "ai_model", &model)?;
-        set_setting(db, "ai_context_enabled", if context_enabled { "1" } else { "0" })?;
+        set_setting(
+            db,
+            "ai_context_enabled",
+            if context_enabled { "1" } else { "0" },
+        )?;
         Ok(AiConfig {
             enabled,
             base_url,
@@ -218,12 +224,7 @@ pub struct AiStatus {
     pub calls: i64,
 }
 
-fn build_status(
-    db: &Connection,
-    cfg: &AiConfig,
-    key: Option<&str>,
-    key_error: &str,
-) -> AiStatus {
+fn build_status(db: &Connection, cfg: &AiConfig, key: Option<&str>, key_error: &str) -> AiStatus {
     let sum = usage_summary(db);
     AiStatus {
         enabled: cfg.enabled,
@@ -354,9 +355,7 @@ pub fn protocol_for(base_url: &str) -> Protocol {
     let gemini_host = url::Url::parse(b)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .map(|h| {
-            h == "generativelanguage.googleapis.com" || h == "aiplatform.googleapis.com"
-        })
+        .map(|h| h == "generativelanguage.googleapis.com" || h == "aiplatform.googleapis.com")
         .unwrap_or(false);
     if gemini_host {
         Protocol::Gemini
@@ -482,7 +481,10 @@ pub fn parse_sse_line(line: &str) -> Vec<SseEvent> {
     }
     if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
         let p = u.get("prompt_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
-        let c = u.get("completion_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+        let c = u
+            .get("completion_tokens")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
         if p > 0 || c > 0 {
             out.push(SseEvent::Usage {
                 prompt_tokens: p,
@@ -508,10 +510,7 @@ fn error_text_from_value(err: &serde_json::Value) -> String {
 /// `total_output_tokens`（`total_thought_tokens` 单列，不并入输出，保持服务端
 /// 上报口径）；`[DONE]` 结束。`event:` 行本身忽略，一切以数据里的
 /// `event_type` 为准。
-pub fn parse_gemini_sse_line(
-    line: &str,
-    step_types: &mut HashMap<i64, String>,
-) -> Vec<SseEvent> {
+pub fn parse_gemini_sse_line(line: &str, step_types: &mut HashMap<i64, String>) -> Vec<SseEvent> {
     let mut out = Vec::new();
     let trimmed = line.trim();
     let Some(rest) = trimmed.strip_prefix("data:") else {
@@ -627,7 +626,9 @@ fn extract_error_message(body: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     // Google API 的出错响应有时是数组包裹：[{ "error": { ... } }]。
     let root = match v.as_array() {
-        Some(items) => items.iter().find(|x| x.get("error").is_some_and(|e| !e.is_null()))?,
+        Some(items) => items
+            .iter()
+            .find(|x| x.get("error").is_some_and(|e| !e.is_null()))?,
         None => &v,
     };
     let e = root.get("error").filter(|e| !e.is_null())?;
@@ -673,6 +674,12 @@ fn emit_delta(shell: &Shell, stream_id: &str, pending: &mut String) {
 struct StreamOutcome {
     text: String,
     usage: Option<(i64, i64)>,
+}
+
+/// 传输层瞬时故障判定：连接被重置/中断/超时。HTTP 状态错误（401/429 等）
+/// 与模型返回的业务错误不重试，避免把无效 Key、限流当成网络抖动反复打。
+fn is_transient_transport(msg: &str) -> bool {
+    msg.starts_with("请求失败") || msg.starts_with("读取流式响应中断")
 }
 
 /// 发送流式请求并逐行解析 SSE。HTTP 层与协议层解耦：`parse_line` 决定如何把
@@ -768,7 +775,15 @@ pub fn chat(
     let key = key
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| "尚未配置 API Key，请先在设置中填写".to_string())?;
-    stream_chat(shell, stream_id, &messages, &feature, &cfg.base_url, &cfg.model, &key)
+    stream_chat(
+        shell,
+        stream_id,
+        &messages,
+        &feature,
+        &cfg.base_url,
+        &cfg.model,
+        &key,
+    )
 }
 
 /// 测试连接：用表单当前值发一条测试消息并记用量，但**不保存**任何设置或 Key。
@@ -840,28 +855,47 @@ fn stream_chat(
     };
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
 
-    let mut pending = String::new();
-    let mut last_flush = Instant::now();
-    let mut gemini_steps: HashMap<i64, String> = HashMap::new();
-    let res = post_stream(
-        &url,
-        auth_name,
-        &auth_value,
-        &body_str,
-        |line| match proto {
-            Protocol::OpenAi => parse_sse_line(line),
-            Protocol::Gemini => parse_gemini_sse_line(line, &mut gemini_steps),
-        },
-        |d| {
-            pending.push_str(d);
-            if pending.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(80) {
-                emit_delta(shell, stream_id, &mut pending);
-                last_flush = Instant::now();
+    // 连接被重置（如 Windows 10054、代理断开空闲连接）属于瞬时故障：还没有
+    // 任何增量下发时重试两次，避免把一次网络抖动直接抛给对话/任务代理。
+    // 一旦已有增量输出就不再重试，避免重复内容与重复计费。
+    let mut streamed = false;
+    let mut attempt = 0u32;
+    let outcome = loop {
+        attempt += 1;
+        let mut pending = String::new();
+        let mut last_flush = Instant::now();
+        let mut gemini_steps: HashMap<i64, String> = HashMap::new();
+        let res = post_stream(
+            &url,
+            auth_name,
+            &auth_value,
+            &body_str,
+            |line| match proto {
+                Protocol::OpenAi => parse_sse_line(line),
+                Protocol::Gemini => parse_gemini_sse_line(line, &mut gemini_steps),
+            },
+            |d| {
+                pending.push_str(d);
+                if pending.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(80) {
+                    streamed = true;
+                    emit_delta(shell, stream_id, &mut pending);
+                    last_flush = Instant::now();
+                }
+            },
+        );
+        if !pending.is_empty() {
+            streamed = true;
+            emit_delta(shell, stream_id, &mut pending);
+        }
+        match res {
+            Ok(o) => break o,
+            Err(e) if attempt < 3 && !streamed && is_transient_transport(&e) => {
+                eprintln!("pinea: ai transport retry {attempt}: {e}");
+                std::thread::sleep(Duration::from_millis(300 * u64::from(attempt)));
             }
-        },
-    );
-    emit_delta(shell, stream_id, &mut pending);
-    let outcome = res?;
+            Err(e) => return Err(e),
+        }
+    };
 
     // 只认服务端 usage；未上报时记 0，不做字符估算。
     let (prompt_tokens, completion_tokens) = outcome.usage.unwrap_or((0, 0));
@@ -1077,7 +1111,9 @@ mod tests {
             vec![]
         );
         assert_eq!(
-            parse_sse_line(r#"data: {"choices":[{"delta":{"content":null},"finish_reason":"stop"}]}"#),
+            parse_sse_line(
+                r#"data: {"choices":[{"delta":{"content":null},"finish_reason":"stop"}]}"#
+            ),
             vec![]
         );
         assert_eq!(
@@ -1140,9 +1176,25 @@ mod tests {
     }
 
     #[test]
+    fn transient_transport_detection_skips_business_errors() {
+        assert!(is_transient_transport(
+            "请求失败：io: 远程主机强迫关闭了一个现有的连接。 (os error 10054)"
+        ));
+        assert!(is_transient_transport("读取流式响应中断：connection reset"));
+        assert!(!is_transient_transport("模型返回错误：invalid request"));
+        assert!(!is_transient_transport(
+            "API Key 无效或已过期（401）：bad key"
+        ));
+        assert!(!is_transient_transport(
+            "请求被限流或额度不足（429）：quota"
+        ));
+    }
+
+    #[test]
     fn http_error_message_maps_common_statuses() {
-        assert!(http_error_message(401, r#"{"error":{"message":"bad key"}}"#)
-            .contains("API Key 无效"));
+        assert!(
+            http_error_message(401, r#"{"error":{"message":"bad key"}}"#).contains("API Key 无效")
+        );
         assert!(http_error_message(429, r#"{"error":{"message":"quota"}}"#).contains("限流"));
         assert!(http_error_message(500, "oops").contains("500"));
         assert!(http_error_message(502, "").contains("响应为空"));
@@ -1183,7 +1235,10 @@ mod tests {
             endpoint("https://generativelanguage.googleapis.com"),
             "https://generativelanguage.googleapis.com/v1beta/interactions"
         );
-        assert_eq!(protocol_for("https://generativelanguage.googleapis.com/v1beta"), Gemini);
+        assert_eq!(
+            protocol_for("https://generativelanguage.googleapis.com/v1beta"),
+            Gemini
+        );
         // 自定义网关只要路径以 /interactions 结尾即走 Gemini 原生协议。
         assert_eq!(
             protocol_for("https://gw.example.com/api/google/v1beta/interactions"),
@@ -1248,7 +1303,10 @@ mod tests {
     #[test]
     fn gemini_sse_parser_handles_steps_thought_and_usage() {
         let mut steps: HashMap<i64, String> = HashMap::new();
-        assert_eq!(parse_gemini_sse_line("event: step.start", &mut steps), vec![]);
+        assert_eq!(
+            parse_gemini_sse_line("event: step.start", &mut steps),
+            vec![]
+        );
         assert_eq!(
             parse_gemini_sse_line(
                 r#"data: {"interaction":{"id":"v1_1","status":"in_progress"},"event_type":"interaction.created"}"#,
@@ -1300,10 +1358,7 @@ mod tests {
             vec![]
         );
         assert_eq!(
-            parse_gemini_sse_line(
-                r#"data: {"index":1,"event_type":"step.stop"}"#,
-                &mut steps
-            ),
+            parse_gemini_sse_line(r#"data: {"index":1,"event_type":"step.stop"}"#, &mut steps),
             vec![]
         );
         assert_eq!(

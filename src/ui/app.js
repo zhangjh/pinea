@@ -255,6 +255,20 @@ const S = {
     resetAfter: false,
     forceScroll: false,
   },
+  // 任务代理（P1-2）：面板「任务」模式的目标、步骤时间线与人机确认状态。
+  agent: {
+    mode: 'chat',
+    goal: '',
+    taskId: '',
+    tabId: '',
+    running: false,
+    waiting: false,
+    steps: [],
+    confirm: null,
+    status: '',
+    summary: '',
+    error: '',
+  },
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
   update: null,
   updateReadyToasted: false,
@@ -2214,17 +2228,24 @@ function buildAiPanelShell() {
         <button class="icon-btn" data-action="close-ai-panel" title="关闭 (${MOD()}⇧A)">${ICONS.x}</button>
       </div>
     </div>
-    <div class="ai-context" id="ai-context"></div>
-    <div class="ai-messages" id="ai-messages"></div>
-    <div class="ai-quick" id="ai-quick">
-      <button class="ai-quick-btn" data-action="ai-quick" data-kind="summary">总结本页</button>
-      <button class="ai-quick-btn" data-action="ai-quick" data-kind="translate">翻译本页</button>
-      <button class="ai-quick-btn" data-action="ai-quick" data-kind="tables">提取表格</button>
+    <div class="ai-mode" id="ai-mode">
+      <button class="ai-mode-btn" data-action="ai-mode" data-mode="chat">问答</button>
+      <button class="ai-mode-btn" data-action="ai-mode" data-mode="task">任务</button>
     </div>
-    <div class="ai-compose">
-      <textarea id="ai-input" rows="1" placeholder="就当前页提问，Enter 发送，Shift+Enter 换行" spellcheck="false"></textarea>
-      <button class="ai-send-btn" id="ai-send" data-action="ai-send" title="发送">${ICONS.send}</button>
-    </div>`;
+    <div class="ai-chat-body" id="ai-chat-body">
+      <div class="ai-context" id="ai-context"></div>
+      <div class="ai-messages" id="ai-messages"></div>
+      <div class="ai-quick" id="ai-quick">
+        <button class="ai-quick-btn" data-action="ai-quick" data-kind="summary">总结本页</button>
+        <button class="ai-quick-btn" data-action="ai-quick" data-kind="translate">翻译本页</button>
+        <button class="ai-quick-btn" data-action="ai-quick" data-kind="tables">提取表格</button>
+      </div>
+      <div class="ai-compose">
+        <textarea id="ai-input" rows="1" placeholder="就当前页提问，Enter 发送，Shift+Enter 换行" spellcheck="false"></textarea>
+        <button class="ai-send-btn" id="ai-send" data-action="ai-send" title="发送">${ICONS.send}</button>
+      </div>
+    </div>
+    <div class="ai-agent-body" id="ai-agent-body" hidden></div>`;
   const ta = panel.querySelector('#ai-input');
   ta.addEventListener('input', () => {
     ta.style.height = 'auto';
@@ -2267,12 +2288,15 @@ async function openAiPanel() {
   await loadAiStatus();
   syncAiPanelSession();
   renderAiPanel();
-  focusAiPanelInput();
+  if (S.agent.mode !== 'task') focusAiPanelInput();
   await invoke('set_ai_panel', { open: true }).catch(() => {});
 }
 
 async function closeAiPanel() {
   if (!S.aiPanel.open) return;
+  // 关闭面板等于放弃人机接力：正在跑的任务直接熔断，避免确认超时悬空。
+  if (S.agent.running || S.agent.taskId) await stopAgentTask();
+  agentReset();
   S.aiPanel.open = false;
   S.aiPanel.busy = false;
   S.aiPanel.runId = 0;
@@ -2309,6 +2333,11 @@ function syncAiPanelSession() {
   const hadSession = !!S.aiPanel.sessionKey;
   S.aiPanel.sessionKey = key;
   S.aiPanel.ctx = null;
+  // 任务代理绑定单标签：只有切换标签才熔断；任务内页面跳转（url 变化）继续执行。
+  if ((S.agent.running || S.agent.taskId) && S.agent.tabId) {
+    const now = activeNode();
+    if (!now || now.id !== S.agent.tabId) stopAgentTask();
+  }
   if (S.aiPanel.busy) {
     S.aiPanel.resetAfter = true;
     return false;
@@ -2436,7 +2465,253 @@ function renderAiMessages() {
 function renderAiPanel() {
   if (!S.aiPanel.open) return;
   updateAiPanelChrome();
-  renderAiMessages();
+  renderAiPanelMode();
+}
+
+/* --- 任务代理（P1-2）：问答 / 任务两种面板模式 --- */
+
+const AGENT_ACTION_LABEL = {
+  click: '点击',
+  type: '填写',
+  scroll: '滚动',
+  extract: '读取',
+  ask: '需要你处理',
+  done: '完成',
+  fail: '失败',
+};
+
+function renderAiPanelMode() {
+  const mode = S.agent.mode === 'task' ? 'task' : 'chat';
+  const chat = $('#ai-chat-body');
+  const task = $('#ai-agent-body');
+  if (chat) chat.hidden = mode !== 'chat';
+  if (task) task.hidden = mode !== 'task';
+  for (const b of $$('#ai-mode .ai-mode-btn')) b.classList.toggle('on', b.dataset.mode === mode);
+  if (mode === 'task') renderAgentView();
+  else renderAiMessages();
+}
+
+function agentStepStatusClass(s) {
+  const st = String(s.status || '');
+  if (st === 'ok') return 'ok';
+  if (st === 'denied') return 'denied';
+  if (st === 'ask') return 'ask';
+  if (st === 'fail') return 'fail';
+  return 'error';
+}
+
+function agentStepHtml(s) {
+  const label = AGENT_ACTION_LABEL[s.action] || s.action || '';
+  const target = s.name ? `「${esc(s.name)}」` : s.ref ? `[${esc(s.ref)}]` : '';
+  const badge = s.permission === 'confirm' ? '<span class="ai-agent-badge">已确认</span>' : '';
+  return `<div class="ai-agent-step ${agentStepStatusClass(s)}">
+    <span class="ai-agent-n">${s.step || 0}</span>
+    <div class="ai-agent-step-main">
+      <div class="ai-agent-line"><b>${esc(label)}</b>${target ? ` ${target}` : ''}${badge}</div>
+      ${s.thought ? `<div class="ai-agent-thought">${esc(s.thought)}</div>` : ''}
+      ${s.detail ? `<div class="ai-agent-detail">${esc(s.detail)}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function agentConfirmHtml(c) {
+  const label = AGENT_ACTION_LABEL[c.action] || c.action || '';
+  const target = c.name ? `「${esc(c.name)}」` : c.ref ? `[${esc(c.ref)}]` : '';
+  const text = c.text ? `<div class="ai-agent-detail">输入内容：${esc(String(c.text).slice(0, 200))}</div>` : '';
+  return `<div class="ai-agent-confirm">
+    <div class="ai-agent-confirm-title">需要你确认这一步</div>
+    <div class="ai-agent-line"><b>${esc(label)}</b>${target ? ` ${target}` : ''}</div>
+    ${text}
+    <div class="ai-agent-detail">${esc(c.reason || '')}</div>
+    <div class="ai-agent-confirm-actions">
+      <button class="btn sm" data-action="ai-agent-deny">拒绝</button>
+      <button class="btn sm primary" data-action="ai-agent-approve">允许</button>
+    </div>
+  </div>`;
+}
+
+function renderAgentView() {
+  const body = $('#ai-agent-body');
+  if (!body || S.agent.mode !== 'task') return;
+  const A = S.agent;
+  const hint = aiPanelStatusHint();
+  const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  body.innerHTML = `
+    <div class="ai-agent-goal">
+      <textarea id="ai-agent-goal" rows="2" spellcheck="false" placeholder="描述任务目标，例如：在当前页把价格最低的套餐加入购物车" ${A.running ? 'disabled' : ''}>${esc(A.goal)}</textarea>
+      <div class="ai-agent-row">
+        <span class="ai-agent-note">${esc(hint || '单标签执行 · 付款/提交/删除前会停下确认')}</span>
+        ${A.running
+          ? '<button class="btn sm" data-action="ai-agent-stop">停止</button>'
+          : `<button class="btn sm primary" data-action="ai-agent-run" ${hint ? 'disabled' : ''}>开始执行</button>`}
+      </div>
+    </div>
+    ${A.error ? `<div class="ai-agent-err">${esc(A.error)}</div>` : ''}
+    ${A.status ? `<div class="ai-agent-status">${esc(A.status)}</div>` : ''}
+    ${A.confirm ? agentConfirmHtml(A.confirm) : ''}
+    <div class="ai-agent-steps">${A.steps.map(agentStepHtml).join('')}</div>
+    ${A.summary ? `<div class="ai-agent-summary">${esc(A.summary)}</div>` : ''}
+  `;
+  const ta = body.querySelector('#ai-agent-goal');
+  if (ta) {
+    ta.addEventListener('input', () => {
+      S.agent.goal = ta.value;
+    });
+    ta.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        runAgentTask();
+      }
+    });
+  }
+  if (stick) body.scrollTop = body.scrollHeight;
+}
+
+function setAiPanelMode(mode) {
+  const next = mode === 'task' ? 'task' : 'chat';
+  if (S.agent.mode === next) return;
+  S.agent.mode = next;
+  renderAiPanelMode();
+  if (next === 'chat') focusAiPanelInput();
+}
+
+function agentReset() {
+  S.agent.taskId = '';
+  S.agent.tabId = '';
+  S.agent.steps = [];
+  S.agent.confirm = null;
+  S.agent.running = false;
+  S.agent.waiting = false;
+  S.agent.status = '';
+  S.agent.summary = '';
+  S.agent.error = '';
+}
+
+function agentStatusText(state, step) {
+  switch (state) {
+    case 'running':
+      return step ? `正在执行第 ${step} 步…` : '正在读取页面并规划…';
+    case 'waiting':
+      return '等待你确认';
+    case 'done':
+      return '任务完成';
+    case 'failed':
+      return '任务失败';
+    case 'denied':
+      return '已按你的拒绝结束任务';
+    case 'cancelled':
+      return '任务已停止';
+    case 'ask':
+      return '需要你接管当前页面';
+    default:
+      return '';
+  }
+}
+
+function onAgentStep(p) {
+  if (!p || (S.agent.taskId && p.taskId !== S.agent.taskId)) return;
+  if (!S.agent.taskId) S.agent.taskId = p.taskId || '';
+  const i = S.agent.steps.findIndex((s) => s.step === p.step);
+  if (i >= 0) S.agent.steps[i] = p;
+  else S.agent.steps.push(p);
+  S.agent.confirm = null;
+  S.agent.waiting = false;
+  renderAgentView();
+}
+
+function onAgentConfirm(p) {
+  if (!p) return;
+  if (!S.agent.taskId) S.agent.taskId = p.taskId || '';
+  if (p.taskId !== S.agent.taskId) return;
+  S.agent.confirm = p;
+  S.agent.waiting = true;
+  S.agent.status = agentStatusText('waiting', p.step);
+  renderAgentView();
+}
+
+function onAgentState(p) {
+  if (!p) return;
+  if (!S.agent.taskId) S.agent.taskId = p.taskId || '';
+  if (p.taskId !== S.agent.taskId) return;
+  const state = String(p.state || '');
+  const terminal = ['done', 'failed', 'cancelled', 'denied', 'ask'].includes(state);
+  if (terminal) {
+    S.agent.running = false;
+    S.agent.waiting = false;
+    S.agent.confirm = null;
+    S.agent.summary = p.summary || '';
+    if (p.error) S.agent.error = p.error;
+    S.agent.status = agentStatusText(state, p.step);
+    loadAiStatus();
+  } else {
+    S.agent.status = agentStatusText(state, p.step);
+  }
+  renderAgentView();
+}
+
+async function runAgentTask() {
+  if (S.agent.running) return;
+  const goal = String(S.agent.goal || '').trim();
+  if (!goal) {
+    S.agent.error = '请先输入任务目标';
+    renderAgentView();
+    return;
+  }
+  if (!aiPanelReady()) {
+    S.agent.error = aiPanelStatusHint();
+    renderAgentView();
+    return;
+  }
+  const active = activeNode();
+  if (!active) {
+    S.agent.error = '没有打开的标签页，无法执行任务';
+    renderAgentView();
+    return;
+  }
+  agentReset();
+  S.agent.goal = goal;
+  S.agent.tabId = active.id;
+  S.agent.running = true;
+  S.agent.status = agentStatusText('running', 0);
+  renderAgentView();
+  try {
+    const res = await invoke('ai_agent_start', { goal, tabId: active.id });
+    S.agent.taskId = (res && res.taskId) || '';
+  } catch (e) {
+    S.agent.running = false;
+    S.agent.error = String(e && e.message ? e.message : e);
+  }
+  renderAgentView();
+}
+
+async function answerAgentConfirm(allow) {
+  const c = S.agent.confirm;
+  if (!c) return;
+  S.agent.confirm = null;
+  S.agent.waiting = false;
+  S.agent.status = allow ? '已允许，继续执行…' : '已拒绝，任务结束';
+  renderAgentView();
+  try {
+    await invoke('ai_agent_confirm', { taskId: c.taskId, decision: allow ? 'approve' : 'deny' });
+  } catch (e) {
+    S.agent.error = String(e && e.message ? e.message : e);
+    renderAgentView();
+  }
+}
+
+async function stopAgentTask() {
+  if (!S.agent.running && !S.agent.taskId) return;
+  S.agent.status = '正在停止…';
+  S.agent.confirm = null;
+  S.agent.waiting = false;
+  renderAgentView();
+  try {
+    await invoke('ai_agent_cancel', { taskId: S.agent.taskId });
+  } catch (e) {
+    S.agent.error = String(e && e.message ? e.message : e);
+    renderAgentView();
+  }
 }
 
 function aiPushMessage(msg) {
@@ -5474,6 +5749,21 @@ async function handleAction(action, el, e) {
     case 'ai-export-table':
       await aiExportTable(el.dataset.table);
       break;
+    case 'ai-mode':
+      setAiPanelMode(el.dataset.mode || 'chat');
+      break;
+    case 'ai-agent-run':
+      await runAgentTask();
+      break;
+    case 'ai-agent-stop':
+      await stopAgentTask();
+      break;
+    case 'ai-agent-approve':
+      await answerAgentConfirm(true);
+      break;
+    case 'ai-agent-deny':
+      await answerAgentConfirm(false);
+      break;
     case 'open-find':
       openFind();
       break;
@@ -6271,6 +6561,9 @@ async function boot() {
     onVaultUnlockRequest(e.payload).catch(() => {});
   });
   await listen('ai-stream', (e) => onAiStream(e.payload));
+  await listen('agent-step', (e) => onAgentStep(e.payload));
+  await listen('agent-confirm', (e) => onAgentConfirm(e.payload));
+  await listen('agent-state', (e) => onAgentState(e.payload));
   await listen('ai-action', async (e) => {
     const p = e.payload || {};
     if (!p.action || !p.text) return;

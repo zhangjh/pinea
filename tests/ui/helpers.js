@@ -102,6 +102,7 @@ function installMock(page, snapshot, opts = {}) {
         aiChunks: clone(opts.aiChunks || ['连接', '正常', '。']),
         aiUsage: clone(opts.aiUsage || { prompt_tokens: 12, completion_tokens: 5 }),
         aiError: opts.aiError || '',
+        aiAgentError: opts.aiAgentError || '',
         seq: 0,
         normalSnapshot: null,
       };
@@ -826,6 +827,22 @@ function installMock(page, snapshot, opts = {}) {
             completion_tokens: state.aiUsage.completion_tokens,
             model: m,
           };
+        },
+        // ---- 任务代理（P1-2） ----
+        ai_agent_start: ({ goal, tabId }) => {
+          if (state.aiAgentError) throw new Error(state.aiAgentError);
+          if (!state.ai.enabled) throw new Error('AI 助手未启用，请先在 AI 设置中开启');
+          if (!state.ai.key_configured) throw new Error('尚未配置 API Key，请先在 AI 设置中填写');
+          state.lastAgentStart = { goal, tabId };
+          return { taskId: 't-test', tabId: tabId || (activeNode() || {}).id || '' };
+        },
+        ai_agent_confirm: ({ taskId, decision }) => {
+          state.lastAgentConfirm = { taskId, decision };
+          return null;
+        },
+        ai_agent_cancel: ({ taskId }) => {
+          state.lastAgentCancel = { taskId };
+          return null;
         },
       };
 
