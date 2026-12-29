@@ -1898,6 +1898,7 @@ function renderSettings() {
         <div class="b-card" id="s-appearance-card"></div>
         <div class="b-card" id="s-search-card"></div>
         <div class="b-card" id="s-adblock-card"></div>
+        <div class="b-card" id="s-download-card"></div>
         <div class="b-card" id="s-vault-card"></div>
         <div class="b-card" id="s-sync-card"></div>
         <div class="b-card" id="s-import-card"></div>
@@ -1908,6 +1909,7 @@ function renderSettings() {
   $('#s-appearance-card').innerHTML = appearanceCardHtml();
   $('#s-search-card').innerHTML = searchCardHtml();
   $('#s-adblock-card').innerHTML = adblockCardHtml();
+  $('#s-download-card').innerHTML = downloadCardHtml();
   $('#s-vault-card').innerHTML = vaultCardHtml();
   $('#s-sync-card').innerHTML = syncCardHtml();
   S.chromeImport = null;
@@ -1963,6 +1965,33 @@ function adblockCardHtml() {
       <div><div class="sl">放行站点</div><div class="sd">这些站点不拦截（每行一个域名），改动对新打开的标签生效</div></div>
       <textarea class="sel" id="set-adblock-allow" rows="3" spellcheck="false" placeholder="example.com">${esc(list.join('\n'))}</textarea>
     </div>`;
+}
+
+function downloadCardHtml() {
+  const st = S.snap.settings;
+  const dir = st.download_dir || '';
+  const custom = !!st.download_dir_custom;
+  const ask = !!st.download_ask;
+  return `<div class="b-card-title">下载</div>
+    <div class="b-set-row stack">
+      <div><div class="sl">保存位置</div><div class="sd dl-dir-path" id="set-download-dir" title="${esc(dir)}">${esc(dir)}</div></div>
+      <div class="dl-dir-actions">
+        <button class="btn" data-action="pick-download-dir">更改…</button>
+        <button class="btn" data-action="reset-download-dir" id="reset-download-dir" ${custom ? '' : 'hidden'}>恢复默认</button>
+      </div>
+    </div>
+    <div class="b-set-row">
+      <div class="sl">每次下载前询问保存位置</div>
+      <select class="sel" id="set-download-ask">
+        <option value="0" ${ask ? '' : 'selected'}>关闭</option>
+        <option value="1" ${ask ? 'selected' : ''}>开启</option>
+      </select>
+    </div>`;
+}
+
+async function pickDownloadDir() {
+  const res = await runCmd('pick_download_dir');
+  if (res && S.overlay === 'settings') syncSettingsUi();
 }
 
 function isMacShell() {
@@ -2267,6 +2296,15 @@ function syncSettingsUi() {
   if (hd) hd.value = String(st.history_days);
   const ab = $('#set-adblock');
   if (ab) ab.value = st.adblock_enabled === false ? '0' : '1';
+  const dd = $('#set-download-dir');
+  if (dd) {
+    dd.textContent = st.download_dir || '';
+    dd.title = st.download_dir || '';
+  }
+  const reset = $('#reset-download-dir');
+  if (reset) reset.hidden = !st.download_dir_custom;
+  const ask = $('#set-download-ask');
+  if (ask) ask.value = st.download_ask ? '1' : '0';
 }
 
 function wlCardHtml() {
@@ -2482,24 +2520,32 @@ function renderDownloads() {
           const risk = d.risk
             ? `<div class="dl-risk ${d.risk}">${ICONS.alert}<span>${esc(d.risk_reason || '打开前请确认来源')}</span></div>`
             : '';
+          const actions =
+            d.state === 'done' && d.path
+              ? `<span class="dl-actions">
+                  <button class="btn dl-act" data-action="open-download" data-path="${esc(d.path)}">打开文件</button>
+                  <button class="btn dl-act" data-action="reveal-download" data-path="${esc(d.path)}">所在文件夹</button>
+                </span>`
+              : '';
           return `<div class="dl-row">
             <span class="dl-ico ${d.state}">${ico}</span>
             <div class="dl-main">
               <div class="dl-name">${esc(d.filename)}</div>
-              <div class="dl-sub">${esc(d.path)}</div>
+              <div class="dl-sub" title="${esc(d.path)}">${esc(d.path)}</div>
               ${risk}
             </div>
+            ${actions}
             <span class="dl-state ${d.state}">${label}</span>
           </div>`;
         })
         .join('')
-    : `<div class="modal-empty">还没有下载记录。<br/>下载会保存到 下载/Pinea 目录，完成后在这里与侧栏提示。</div>`;
+    : `<div class="modal-empty">还没有下载记录</div>`;
   overlayRoot.innerHTML = `<div class="overlay-backdrop" data-close-overlay></div>
     <div class="modal">
       <div class="modal-head">
         <span style="color:var(--pine);display:grid;place-items:center">${ICONS.download}</span>
         <h2>下载内容</h2>
-        <span class="sub" style="font-size:11.5px;color:var(--muted)">保存至 下载/Pinea</span>
+        <span class="sub dl-head-dir" title="${esc(s.settings.download_dir || '')}">保存至 ${esc(s.settings.download_dir || '下载/Pinea')}</span>
         <button class="icon-btn" data-close-overlay title="关闭 (esc)">${ICONS.x}</button>
       </div>
       <div class="modal-body">${incognitoNote}${rows}</div>
@@ -3485,7 +3531,7 @@ function vaultTransferHtml() {
   </div>
   <div class="vault-card">
     <div class="vault-card-title">导出加密备份</div>
-    <div class="vault-card-sub">导出为口令加密的 JSON 文件（Argon2id + XChaCha20-Poly1305），保存到系统下载目录；忘记口令将无法恢复。</div>
+    <div class="vault-card-sub">导出为口令加密的 JSON 文件（Argon2id + XChaCha20-Poly1305），保存到下载目录；忘记口令无法恢复。</div>
     ${v.exportPath ? `<div class="vault-export-done"><span>已导出：<code>${esc(v.exportPath)}</code></span><button class="btn" data-action="vault-copy-export-path">复制路径</button></div>` : ''}
     <input class="sel vault-input" id="vault-export-pass" type="password" placeholder="设置备份口令（至少 8 个字符）" autocomplete="new-password" spellcheck="false">
     <input class="sel vault-input" id="vault-export-pass2" type="password" placeholder="再输入一次备份口令" data-enter="vault-export" autocomplete="new-password" spellcheck="false">
@@ -4330,20 +4376,41 @@ function showHoverCard(id) {
 /* ------------------------------------------------------------------ */
 /* Toasts                                                              */
 /* ------------------------------------------------------------------ */
-function toast(kind, title, text) {
+function toast(kind, title, text, actions) {
   const id = ++S.toastSeq;
-  S.toasts.push({ id, kind, title, text });
+  const acts = Array.isArray(actions) ? actions.filter((a) => a && a.id && a.label) : [];
+  S.toasts.push({ id, kind, title, text, actions: acts });
   renderToasts();
-  setTimeout(() => {
-    const el = document.querySelector(`.toast[data-tid="${id}"]`);
-    if (el) {
-      el.classList.add('out');
-      setTimeout(() => {
-        S.toasts = S.toasts.filter((t) => t.id !== id);
-        renderToasts();
-      }, 200);
-    }
-  }, 4200);
+  // Action toasts (download finished: 打开文件 / 打开所在文件夹) stay up
+  // long enough to click; plain toasts keep the short dwell.
+  setTimeout(
+    () => dismissToast(id),
+    acts.length ? 15000 : 4200
+  );
+}
+
+function dismissToast(id) {
+  const el = document.querySelector(`.toast[data-tid="${id}"]`);
+  if (el) {
+    el.classList.add('out');
+    setTimeout(() => {
+      S.toasts = S.toasts.filter((t) => t.id !== id);
+      renderToasts();
+    }, 200);
+  } else {
+    S.toasts = S.toasts.filter((t) => t.id !== id);
+    renderToasts();
+  }
+}
+
+function toastActionsHtml(t) {
+  if (!t.actions || !t.actions.length) return '';
+  return `<div class="toast-actions">${t.actions
+    .map(
+      (a) =>
+        `<button class="btn toast-act" data-action="${esc(a.id)}" data-path="${esc(a.path || '')}" data-tid="${t.id}">${esc(a.label)}</button>`
+    )
+    .join('')}</div>`;
 }
 
 function renderToasts() {
@@ -4353,7 +4420,8 @@ function renderToasts() {
       .map(
         (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
         <span class="toast-ico">${t.kind === 'success' ? ICONS.check : t.kind === 'error' || t.kind === 'warn' ? ICONS.alert : ICONS.info}</span>
-        <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div></div>
+        <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div>${toastActionsHtml(t)}</div>
+        ${t.actions && t.actions.length ? `<button class="toast-close" data-action="toast-close" data-tid="${t.id}" title="关闭">${ICONS.x}</button>` : ''}
       </div>`
       )
       .join('');
@@ -4363,7 +4431,7 @@ function renderToasts() {
     const last = S.toasts[S.toasts.length - 1];
     if (last) {
       tt.className = `top-toast show ${last.kind}`;
-      tt.innerHTML = `<span class="toast-ico">${last.kind === 'success' ? ICONS.check : last.kind === 'error' || last.kind === 'warn' ? ICONS.alert : ICONS.info}</span><span class="tt-title">${esc(last.title)}</span><span class="tt-text">${esc(last.text)}</span>`;
+      tt.innerHTML = `<span class="toast-ico">${last.kind === 'success' ? ICONS.check : last.kind === 'error' || last.kind === 'warn' ? ICONS.alert : ICONS.info}</span><span class="tt-title">${esc(last.title)}</span><span class="tt-text">${esc(last.text)}</span>${toastActionsHtml(last)}`;
     } else {
       tt.className = 'top-toast';
       tt.innerHTML = '';
@@ -4498,6 +4566,27 @@ async function handleAction(action, el, e) {
       break;
     case 'set-default-browser':
       await setDefaultBrowser();
+      break;
+    case 'pick-download-dir':
+      await pickDownloadDir();
+      break;
+    case 'reset-download-dir':
+      await updateSettings({ downloadDir: '' });
+      break;
+    case 'open-download':
+    case 'reveal-download': {
+      if (el.dataset.tid) dismissToast(+el.dataset.tid);
+      try {
+        await invoke(action === 'open-download' ? 'open_download' : 'reveal_download', {
+          path: el.dataset.path || '',
+        });
+      } catch (e) {
+        toast('error', '打开失败', String(e && e.message ? e.message : e));
+      }
+      break;
+    }
+    case 'toast-close':
+      dismissToast(+el.dataset.tid);
       break;
     case 'chrome-import':
       await importChromeData();
@@ -5026,6 +5115,7 @@ document.addEventListener('change', (e) => {
       .then(() => refreshSyncStatus())
       .catch(() => {});
   } else if (t.id === 'set-adblock') updateSettings({ adblockEnabled: t.value === '1' });
+  else if (t.id === 'set-download-ask') updateSettings({ downloadAsk: t.value === '1' });
   else if (t.id === 'set-adblock-allow') {
     updateSettings({ adblockAllowlist: t.value.split(/\s+/).map((x) => x.trim()).filter(Boolean) });
   }
@@ -5349,7 +5439,7 @@ async function boot() {
   await listen('fullscreen-changed', (e) => document.body.classList.toggle('fullscreen', !!e.payload));
   await listen('toast', (e) => {
     const p = e.payload || {};
-    toast(p.kind || 'info', p.title || '', p.text || '');
+    toast(p.kind || 'info', p.title || '', p.text || '', p.actions);
   });
   await listen('update-status', (e) => setUpdateState(e.payload));
   await listen('permission-request', (e) => enqueuePermission(e.payload));

@@ -240,6 +240,16 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
             crate::update::apply_and_restart(shell)?;
             json(())
         }
+        // 下载：选保存目录（原生文件夹对话框）、打开已下载文件 / 定位所在文件夹。
+        "pick_download_dir" => json(browser::pick_download_dir(shell)?),
+        "open_download" => {
+            browser::open_download_path(&arg::<String>(a, "path")?, false)?;
+            json(())
+        }
+        "reveal_download" => {
+            browser::open_download_path(&arg::<String>(a, "path")?, true)?;
+            json(())
+        }
         "add_whitelist" => json(browser::add_whitelist(shell, arg(a, "domain")?)?),
         "remove_whitelist" => json(browser::remove_whitelist(shell, arg(a, "domain")?)?),
         "set_sidebar" => json(browser::set_sidebar(shell, arg(a, "collapsed")?)?),

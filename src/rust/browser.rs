@@ -557,6 +557,24 @@ pub fn emit_toast(shell: &Shell, kind: &str, title: &str, text: &str) {
     );
 }
 
+/// Download-finished toast with actions: the UI renders 打开文件 /
+/// 打开所在文件夹 buttons that call back into `open_download_path`.
+/// Action toasts stay up longer than plain ones (see app.js `toast`).
+pub fn emit_download_toast(shell: &Shell, filename: &str, path: &str) {
+    let _ = shell.emit(
+        "toast",
+        serde_json::json!({
+            "kind": "success",
+            "title": "下载完成",
+            "text": filename,
+            "actions": [
+                { "id": "open-download", "label": "打开文件", "path": path },
+                { "id": "reveal-download", "label": "打开所在文件夹", "path": path },
+            ],
+        }),
+    );
+}
+
 pub fn build_snapshot(core: &Core) -> Snapshot {
     let in_incognito = core.in_incognito();
     let mut workspaces: Vec<Workspace> = {
@@ -820,13 +838,20 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         rows.filter_map(|r| r.ok()).collect()
     };
 
+    // The UI shows the effective download directory; the stored setting
+    // keeps "" for "platform default" (see SettingsView::download_dir).
+    let mut settings = load_settings(&core.db);
+    settings.download_dir = effective_download_dir(&settings.download_dir)
+        .to_string_lossy()
+        .to_string();
+
     Snapshot {
         workspaces,
         active_workspace: core.workspace.clone(),
         groups,
         pinned,
         active_tab: core.active_id(),
-        settings: load_settings(&core.db),
+        settings,
         budget: gc::build_budget(core),
         downloads,
         closed_tabs,
@@ -3283,8 +3308,122 @@ fn delete_workspace_internal(shell: &Shell, id: &str) -> Result<(), String> {
 // Downloads
 // ---------------------------------------------------------------------------
 
-pub(crate) fn downloads_dir(_shell: &Shell) -> PathBuf {
-    default_download_dir().join("Pinea")
+/// Effective download directory for a stored setting value: the user's
+/// custom absolute path, or `<platform Downloads>/Pinea` when unset.
+pub(crate) fn effective_download_dir(custom: &str) -> PathBuf {
+    let custom = custom.trim();
+    if !custom.is_empty() && std::path::Path::new(custom).is_absolute() {
+        PathBuf::from(custom)
+    } else {
+        default_download_dir().join("Pinea")
+    }
+}
+
+pub(crate) fn downloads_dir(shell: &Shell) -> PathBuf {
+    let st = shell.state();
+    let core = st.0.lock().unwrap();
+    effective_download_dir(&load_settings(&core.db).download_dir)
+}
+
+/// Native folder picker for 设置 → 下载 → 保存位置. Runs the dialog on the
+/// main thread (AppKit/GTK require it) while the IPC worker waits; a
+/// cancelled dialog leaves the setting untouched.
+pub fn pick_download_dir(shell: &Shell) -> Result<Snapshot, String> {
+    let current = downloads_dir(shell);
+    let picked = shell
+        .run_on_main_blocking(move |_ms| {
+            rfd::FileDialog::new()
+                .set_title("选择下载保存位置")
+                .set_directory(&current)
+                .pick_folder()
+        })
+        .flatten();
+    if let Some(dir) = picked {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        set_setting(&core.db, "download_dir", &dir.to_string_lossy())?;
+    }
+    emit_state(shell);
+    Ok(snapshot_now(shell))
+}
+
+/// Open a downloaded file with the OS default app (`reveal == false`), or
+/// show it selected in its folder (`reveal == true`). The path comes from
+/// a download record / toast action in the trusted shell UI; we still
+/// require it to be an existing file so a stale record errors cleanly
+/// instead of launching whatever now sits at that path's parent.
+pub fn open_download_path(path: &str, reveal: bool) -> Result<(), String> {
+    let path = std::path::Path::new(path);
+    if !path.is_file() {
+        return Err("文件不存在".into());
+    }
+    open_path_os(path, reveal)
+}
+
+#[cfg(target_os = "macos")]
+fn open_path_os(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("open");
+    if reveal {
+        cmd.arg("-R");
+    }
+    cmd.arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开失败：{e}"))
+}
+
+#[cfg(target_os = "windows")]
+fn open_path_os(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+    if reveal {
+        // explorer /select,<path> opens the folder with the file selected.
+        // The whole switch+path is one argument; explorer parses it itself.
+        return std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.to_string_lossy()))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开失败：{e}"));
+    }
+    // ShellExecuteW with the "open" verb = double-click semantics, without
+    // going through cmd.exe (whose quoting would mangle & ^ % in names).
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let verb = wide(std::ffi::OsStr::new("open"));
+    let file = wide(path.as_os_str());
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Per docs, a return value > 32 means success.
+    if rc as isize > 32 {
+        Ok(())
+    } else {
+        Err("打开失败：系统没有可打开此文件的应用".into())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn open_path_os(path: &std::path::Path, reveal: bool) -> Result<(), String> {
+    // No portable "select in file manager" on Linux; open the folder.
+    let target = if reveal {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    std::process::Command::new("xdg-open")
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开失败：{e}"))
 }
 
 /// Platform default download directory (dirs::download_dir /
@@ -3431,10 +3570,6 @@ pub(crate) fn prepare_download(
     url: &str,
     suggested: Option<&str>,
 ) -> Option<PathBuf> {
-    let dir = downloads_dir(shell);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
     // Prefer the server/WebView suggested name (Content-Disposition), fall back to URL path.
     let raw_name = suggested
         .map(|s| s.trim().to_string())
@@ -3447,15 +3582,85 @@ pub(crate) fn prepare_download(
             })
         })
         .unwrap_or_else(|| "download".into());
-    let filename = sanitize_filename(&raw_name);
-    let path = unique_path(&dir, &filename);
+    let mut filename = sanitize_filename(&raw_name);
+
+    // Read settings and verify the tab is still alive before any dialog:
+    // a late callback from a closed tab/session must neither pop a save
+    // dialog nor fall through to a persisted normal download record.
+    let (custom_dir, ask) = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        if !core.tabs.contains_key(tab_id) {
+            return None;
+        }
+        let settings = load_settings(&core.db);
+        (settings.download_dir, settings.download_ask)
+    };
+    let dir = effective_download_dir(&custom_dir);
+
+    let path = if ask {
+        // 每次下载前询问保存位置：原生另存为对话框，取消即取消下载。
+        // The wry download-started handler runs on the UI thread on
+        // macOS/Windows/Linux, so the modal dialog can run inline; if a
+        // future engine calls from elsewhere, hop to the main thread.
+        let start_dir = if dir.is_dir() {
+            dir.clone()
+        } else {
+            default_download_dir()
+        };
+        let dialog_name = filename.clone();
+        let dialog = move || {
+            rfd::FileDialog::new()
+                .set_title("保存下载文件")
+                .set_directory(&start_dir)
+                .set_file_name(&dialog_name)
+                .save_file()
+        };
+        let picked = if shell.is_main_thread() {
+            dialog()
+        } else {
+            shell.run_on_main_blocking(move |_ms| dialog()).flatten()
+        };
+        let picked = picked?;
+        // The user may have renamed the file in the dialog.
+        if let Some(name) = picked.file_name().and_then(|n| n.to_str()) {
+            if !name.is_empty() {
+                filename = name.to_string();
+            }
+        }
+        picked
+    } else {
+        let dir = match std::fs::create_dir_all(&dir) {
+            Ok(()) => dir,
+            Err(_) if !custom_dir.is_empty() => {
+                // Custom directory vanished / not writable (unplugged
+                // drive, permission): fall back to the default instead of
+                // silently dropping the download, and say so.
+                let fallback = default_download_dir().join("Pinea");
+                if std::fs::create_dir_all(&fallback).is_err() {
+                    return None;
+                }
+                emit_toast(
+                    shell,
+                    "warn",
+                    "下载目录不可用",
+                    &format!(
+                        "{} 无法写入，已改存到 {}",
+                        dir.to_string_lossy(),
+                        fallback.to_string_lossy()
+                    ),
+                );
+                fallback
+            }
+            Err(_) => return None,
+        };
+        unique_path(&dir, &filename)
+    };
     let now = now_ms();
     {
         let st = shell.state();
         let mut core = st.0.lock().unwrap();
         if !core.tabs.contains_key(tab_id) {
-            // Late callback from a closed tab/session: never fall through
-            // to a persisted normal download record.
             return None;
         }
         if core.is_incognito_tab(tab_id) {
@@ -3502,6 +3707,7 @@ pub(crate) fn prepare_download(
 
 pub(crate) fn finish_download(shell: &Shell, tab_id: &str, url: &str, success: bool) {
     let filename: String;
+    let mut filepath = String::new();
     let mut incognito_download = false;
     {
         let st = shell.state();
@@ -3533,6 +3739,7 @@ pub(crate) fn finish_download(shell: &Shell, tab_id: &str, url: &str, success: b
                 core.closed_incognito_downloads.remove(pos);
             }
             let mut name = "文件".to_string();
+            let mut fpath = String::new();
             if let Some(session) = core.incognito.as_mut() {
                 let download_tabs = session.download_tabs.clone();
                 if let Some(d) = session
@@ -3548,25 +3755,33 @@ pub(crate) fn finish_download(shell: &Shell, tab_id: &str, url: &str, success: b
                 {
                     d.state = state.to_string();
                     name = d.filename.clone();
+                    fpath = d.path.clone();
                 }
             }
             filename = name;
+            filepath = fpath;
         } else {
             let _ = core.db.execute(
                 "UPDATE downloads SET state = ?1 WHERE id = (SELECT id FROM downloads WHERE url = ?2 AND state = 'downloading' ORDER BY created_at DESC LIMIT 1)",
                 params![state, url],
             );
-            filename = core
+            let row: Option<(String, String)> = core
                 .db
                 .query_row(
-                    "SELECT filename FROM downloads WHERE url = ?1 ORDER BY created_at DESC LIMIT 1",
+                    "SELECT filename, path FROM downloads WHERE url = ?1 ORDER BY created_at DESC LIMIT 1",
                     params![url],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .ok()
-                .flatten()
-                .unwrap_or_else(|| "文件".into());
+                .flatten();
+            match row {
+                Some((name, fpath)) => {
+                    filename = name;
+                    filepath = fpath;
+                }
+                None => filename = "文件".into(),
+            }
         }
         if let Some(rt) = core.tabs.get_mut(tab_id) {
             rt.downloading = false;
@@ -3580,8 +3795,10 @@ pub(crate) fn finish_download(shell: &Shell, tab_id: &str, url: &str, success: b
         core.incognito.is_none()
     };
     if !session_gone {
-        if success {
-            emit_toast(shell, "success", "下载完成", &format!("{} 已保存到 下载/Pinea", filename));
+        if success && !filepath.is_empty() {
+            emit_download_toast(shell, &filename, &filepath);
+        } else if success {
+            emit_toast(shell, "success", "下载完成", &filename);
         } else {
             emit_toast(shell, "error", "下载失败", &filename);
         }
@@ -4021,9 +4238,18 @@ pub struct SettingsPatch {
     pub font_size: Option<String>,
     pub adblock_enabled: Option<bool>,
     pub adblock_allowlist: Option<Vec<String>>,
+    /// "" resets to the platform default directory; otherwise absolute.
+    pub download_dir: Option<String>,
+    pub download_ask: Option<bool>,
 }
 
 pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, String> {
+    if let Some(dir) = &patch.download_dir {
+        let dir = dir.trim();
+        if !dir.is_empty() && !std::path::Path::new(dir).is_absolute() {
+            return Err("下载目录必须是绝对路径".into());
+        }
+    }
     let font_changed;
     {
         let st = shell.state();
@@ -4053,6 +4279,12 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
         let _ = set_setting(&core.db, "font_size", &font_size);
         if let Some(on) = patch.adblock_enabled {
             let _ = set_setting(&core.db, "adblock_enabled", if on { "1" } else { "0" });
+        }
+        if let Some(dir) = &patch.download_dir {
+            let _ = set_setting(&core.db, "download_dir", dir.trim());
+        }
+        if let Some(ask) = patch.download_ask {
+            let _ = set_setting(&core.db, "download_ask", if ask { "1" } else { "0" });
         }
         if let Some(list) = &patch.adblock_allowlist {
             let cleaned: Vec<String> = list

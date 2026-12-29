@@ -51,6 +51,9 @@ data-encoding = "2"
 # WebDAV 方法，故自研 HTTP/1.1 客户端，TLS 用与 ureq 相同的 rustls/ring。
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+# 原生文件对话框：设置里选下载目录、下载时选保存位置（macOS NSOpen/NSSavePanel、
+# Windows IFileDialog、Linux GTK）。
+rfd = "0.15"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"

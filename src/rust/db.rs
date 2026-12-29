@@ -84,6 +84,17 @@ pub struct SettingsView {
     pub adblock_enabled: bool,
     /// Hosts exempt from ad blocking (exact host or subdomain match).
     pub adblock_allowlist: Vec<String>,
+    /// Custom download directory (absolute path). Empty means the platform
+    /// default (`<Downloads>/Pinea`). Device-local: never synced, because
+    /// the path rarely exists on another machine. In snapshots sent to the
+    /// UI this is replaced with the effective directory (see
+    /// `browser::build_snapshot`); `download_dir_custom` says whether the
+    /// user picked it.
+    pub download_dir: String,
+    pub download_dir_custom: bool,
+    /// Ask where to save before every download (native save dialog).
+    /// Cancelling the dialog cancels the download.
+    pub download_ask: bool,
 }
 
 /// Font-size tiers. "standard" is the default and maps to 16px body text
@@ -620,6 +631,16 @@ pub fn load_settings(conn: &Connection) -> SettingsView {
         adblock_allowlist: get_setting(conn, "adblock_allowlist")
             .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
             .unwrap_or_default(),
+        download_dir: get_setting(conn, "download_dir")
+            .map(|v| v.trim().to_string())
+            .filter(|v| std::path::Path::new(v).is_absolute())
+            .unwrap_or_default(),
+        download_dir_custom: get_setting(conn, "download_dir")
+            .map(|v| std::path::Path::new(v.trim()).is_absolute())
+            .unwrap_or(false),
+        download_ask: get_setting(conn, "download_ask")
+            .map(|v| v == "1")
+            .unwrap_or(false),
     }
 }
 
@@ -921,6 +942,9 @@ mod tests {
         assert!(!s.sidebar_collapsed);
         assert_eq!(s.history_days, 180);
         assert_eq!(s.font_size, "standard");
+        assert_eq!(s.download_dir, "");
+        assert!(!s.download_dir_custom);
+        assert!(!s.download_ask);
 
         set_setting(&conn, "loaded_cap", "999").unwrap();
         set_setting(&conn, "warm_min", "0").unwrap();
@@ -940,6 +964,20 @@ mod tests {
             s.whitelist,
             vec!["github.com".to_string(), "example.com".to_string()]
         );
+
+        // Download directory: only absolute paths stick (a relative or
+        // garbage value falls back to the platform default), ask flag is 1/0.
+        let dir = if cfg!(windows) { r"C:\Users\me\Files" } else { "/home/me/Files" };
+        set_setting(&conn, "download_dir", dir).unwrap();
+        set_setting(&conn, "download_ask", "1").unwrap();
+        let s = load_settings(&conn);
+        assert_eq!(s.download_dir, dir);
+        assert!(s.download_dir_custom);
+        assert!(s.download_ask);
+        set_setting(&conn, "download_dir", "relative/path").unwrap();
+        let s = load_settings(&conn);
+        assert_eq!(s.download_dir, "");
+        assert!(!s.download_dir_custom);
     }
 
     #[test]

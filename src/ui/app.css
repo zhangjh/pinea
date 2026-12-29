@@ -2018,3 +2018,17 @@ body.incognito .cap-chev { color: var(--incognito-bright); }
 .vault-form-actions .btn { display: inline-flex; align-items: center; gap: 5px; }
 .vault-card > .btn svg,
 .vault-form-actions .btn svg { width: 13px; height: 13px; }
+
+/* download directory settings + download actions */
+.dl-dir-path { word-break: break-all; font-variant-numeric: tabular-nums; }
+.dl-dir-actions { display: flex; gap: 7px; margin-top: 8px; }
+.dl-dir-actions .btn { height: 26px; padding: 0 10px; font-size: 11.5px; border-radius: 8px; }
+.dl-head-dir { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+.dl-actions { display: flex; gap: 6px; flex: none; }
+.dl-act { height: 24px; padding: 0 8px; font-size: 11px; border-radius: 7px; }
+.toast-actions { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+.toast-act { height: 24px; padding: 0 9px; font-size: 11px; border-radius: 7px; }
+.top-toast .toast-actions { margin-top: 0; flex-wrap: nowrap; }
+.toast-close { flex: none; width: 20px; height: 20px; margin: -2px -4px 0 0; border: none; border-radius: 6px; background: transparent; color: var(--muted); display: grid; place-items: center; cursor: pointer; }
+.toast-close svg { width: 12px; height: 12px; }
+.toast-close:hover { background: rgba(27, 33, 29, 0.07); color: var(--ink); }
