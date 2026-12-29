@@ -1,4 +1,5 @@
 mod adblock;
+mod ai;
 mod browser;
 mod cache;
 mod chrome_import;
@@ -10,6 +11,7 @@ mod engine;
 mod gc;
 mod inject;
 mod perm;
+mod secret;
 mod shell;
 mod shortcuts;
 mod sync;
@@ -215,14 +217,17 @@ pub(crate) fn handle_menu(shell: &Shell, id: &str) {
         "focus_address" => {
             shell.emit("ui-command", "focus-address");
         }
-        "palette" => {
-            shell.emit("ui-command", "palette");
+        "quick_find" => {
+            shell.emit("ui-command", "quick-find");
         }
         "find" => {
             shell.emit("ui-command", "find");
         }
         "budget" => {
             shell.emit("ui-command", "budget");
+        }
+        "ai" => {
+            shell.emit("ui-command", "ai");
         }
         "downloads" => {
             shell.emit("ui-command", "downloads");

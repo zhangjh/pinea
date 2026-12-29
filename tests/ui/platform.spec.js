@@ -40,16 +40,19 @@ test.describe('平台差异', () => {
     await expect(page.locator('body')).toHaveClass(/mac/);
     await expect(page.locator('#win-ctrls')).toHaveCount(0);
     await expect(page.locator('.rc-all')).toHaveAttribute('title', /⌘ Y/);
-    await expect(page.locator('[data-action="open-palette"]')).toHaveAttribute('title', /⌘K/);
+    await expect(page.locator('[data-action="open-ai"]')).toHaveAttribute('title', 'AI 助手');
+    await expect(page.locator('[data-action="open-palette"]')).toHaveCount(0);
   });
 
   test('macOS：⌘ 快捷键走外壳通用路径', async ({ page }) => {
     await boot(page, makeSnapshot(), { mac: true });
 
     await page.keyboard.press('Meta+k');
-    await expect(page.locator('.palette')).toBeVisible();
+    await expect(page.locator('#omni-panel')).toBeVisible();
+    await expect(page.locator('#addr')).toBeFocused();
+    await expect(page.locator('#addr')).toHaveValue('');
     await page.keyboard.press('Escape');
-    await expect(page.locator('.palette')).toHaveCount(0);
+    await expect(page.locator('#omni-panel')).toHaveCount(0);
 
     await page.keyboard.press('Meta+b');
     await expect(page.locator('body')).toHaveClass(/collapsed/);

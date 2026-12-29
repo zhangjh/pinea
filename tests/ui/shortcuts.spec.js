@@ -58,9 +58,11 @@ test.describe('外壳快捷键（Windows/Linux 路径）', () => {
     await expect(page.locator('#topbar')).not.toHaveClass(/finding/);
 
     await page.keyboard.press('Control+k');
-    await expect(page.locator('.palette')).toBeVisible();
+    await expect(page.locator('#omni-panel')).toBeVisible();
+    await expect(page.locator('#addr')).toBeFocused();
+    await expect(page.locator('#addr')).toHaveValue('');
     await page.keyboard.press('Escape');
-    await expect(page.locator('.palette')).toHaveCount(0);
+    await expect(page.locator('#omni-panel')).toHaveCount(0);
 
     await page.keyboard.press('Control+l');
     await expect(page.locator('#addr')).toBeFocused();

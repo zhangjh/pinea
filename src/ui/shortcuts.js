@@ -63,7 +63,7 @@
     if (code('KeyB') || key('b')) return 'toggle_sidebar';
     if (code('KeyJ') || key('j')) return 'downloads';
     if (code('KeyH') || key('h')) return 'history';
-    if (code('KeyK') || key('k')) return 'palette';
+    if (code('KeyK') || key('k')) return 'quick_find';
     if (code('KeyP') || key('p')) return 'print';
     if (code('BracketLeft') || key('[')) return 'back';
     if (code('BracketRight') || key(']')) return 'forward';

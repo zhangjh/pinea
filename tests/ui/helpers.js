@@ -63,6 +63,24 @@ function installMock(page, snapshot, opts = {}) {
           },
           clone(opts.sync || {})
         ),
+        ai: Object.assign(
+          {
+            enabled: false,
+            base_url: 'https://api.openai.com/v1',
+            model: 'gpt-4o-mini',
+            key_configured: false,
+            key_backend: 'dpapi',
+            key_error: '',
+            window_days: 30,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            calls: 0,
+          },
+          clone(opts.ai || {})
+        ),
+        aiChunks: clone(opts.aiChunks || ['连接', '正常', '。']),
+        aiUsage: clone(opts.aiUsage || { prompt_tokens: 12, completion_tokens: 5 }),
+        aiError: opts.aiError || '',
         seq: 0,
         normalSnapshot: null,
       };
@@ -683,6 +701,46 @@ function installMock(page, snapshot, opts = {}) {
           state.lastSaveAnswer = { token, action };
           if (action === 'save' && !state.vault.unlocked) throw new Error('保险库已锁定');
           return null;
+        },
+        ai_status: () => clone(state.ai),
+        ai_save_config: ({ patch }) => {
+          const p = patch || {};
+          if (p.enabled !== undefined) state.ai.enabled = !!p.enabled;
+          if (p.baseUrl !== undefined) state.ai.base_url = p.baseUrl;
+          if (p.model !== undefined) state.ai.model = p.model;
+          return clone(state.ai);
+        },
+        ai_save_key: ({ key }) => {
+          if (!String(key || '').trim()) throw new Error('API Key 不能为空');
+          state.lastAiKey = key;
+          state.ai.key_configured = true;
+          state.ai.key_error = '';
+          return clone(state.ai);
+        },
+        ai_clear_key: () => {
+          state.ai.key_configured = false;
+          state.ai.key_error = '';
+          return clone(state.ai);
+        },
+        ai_chat: ({ streamId, messages, feature }) => {
+          if (state.aiError) throw new Error(state.aiError);
+          if (!state.ai.key_configured) throw new Error('尚未配置 API Key，请先在设置中填写');
+          for (const delta of state.aiChunks) {
+            for (const cb of state.listeners['ai-stream'] || []) {
+              cb({ payload: { stream_id: streamId, delta } });
+            }
+          }
+          state.ai.calls += 1;
+          state.ai.prompt_tokens += state.aiUsage.prompt_tokens;
+          state.ai.completion_tokens += state.aiUsage.completion_tokens;
+          state.lastAiChat = { streamId, messages, feature };
+          return {
+            ok: true,
+            text: state.aiChunks.join(''),
+            prompt_tokens: state.aiUsage.prompt_tokens,
+            completion_tokens: state.aiUsage.completion_tokens,
+            model: state.ai.model,
+          };
         },
       };
 

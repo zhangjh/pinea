@@ -83,7 +83,7 @@ test('Ctrl 单键映射：标签、导航、面板、缩放与数字切标签', 
     ['KeyB', 'b', 'toggle_sidebar'],
     ['KeyJ', 'j', 'downloads'],
     ['KeyH', 'h', 'history'],
-    ['KeyK', 'k', 'palette'],
+    ['KeyK', 'k', 'quick_find'],
     ['KeyP', 'p', 'print'],
     ['BracketLeft', '[', 'back'],
     ['BracketRight', ']', 'forward'],
@@ -104,7 +104,7 @@ test('Ctrl 单键映射：标签、导航、面板、缩放与数字切标签', 
 
 test('缺少 code 时按键字符兜底匹配', () => {
   assert.equal(actionFor(ev({ ctrlKey: true, key: 't' })), 'new_tab');
-  assert.equal(actionFor(ev({ ctrlKey: true, key: 'K' })), 'palette');
+  assert.equal(actionFor(ev({ ctrlKey: true, key: 'K' })), 'quick_find');
   assert.equal(actionFor(ev({ ctrlKey: true, key: '9' })), 'tab_9');
   assert.equal(actionFor(ev({ ctrlKey: true, key: '[' })), 'back');
   assert.equal(actionFor(ev({ ctrlKey: true, key: '=' })), 'zoom_in');

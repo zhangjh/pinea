@@ -49,10 +49,11 @@ pub fn build_app_menu() -> Option<muda::Menu> {
         &item("bookmark", "收藏当前标签", Some("CmdOrCtrl+D")),
         &PredefinedMenuItem::separator(),
         &item("focus_address", "聚焦地址栏", Some("CmdOrCtrl+L")),
-        &item("palette", "命令面板", Some("CmdOrCtrl+K")),
+        &item("quick_find", "快速查找", Some("CmdOrCtrl+K")),
         &PredefinedMenuItem::separator(),
         &item("downloads", "下载内容", Some("CmdOrCtrl+J")),
         &item("budget", "资源与预算", Some("CmdOrCtrl+Shift+M")),
+        &item("ai", "AI 助手", None),
         &item("toggle_sidebar", "折叠 / 展开侧栏", Some("CmdOrCtrl+B")),
     ]);
 
