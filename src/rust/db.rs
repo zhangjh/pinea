@@ -471,6 +471,19 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             feature TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_ai_usage_ts ON ai_usage(ts);
+        CREATE TABLE IF NOT EXISTS ai_agent_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            step INTEGER NOT NULL DEFAULT 0,
+            url TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL DEFAULT '',
+            target TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT '',
+            permission TEXT NOT NULL DEFAULT 'auto',
+            outcome TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_agent_log_task ON ai_agent_log(task_id, step);
         "#,
     )
     .map_err(|e| e.to_string())?;

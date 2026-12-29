@@ -1,4 +1,5 @@
 mod adblock;
+mod agent;
 mod ai;
 mod browser;
 mod cache;

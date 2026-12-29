@@ -464,6 +464,23 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
             crate::page_ai::set_panel(shell, open);
             json(())
         }
+        // ---- 任务代理（P1-2）：单标签观察-规划-执行-校验循环 ----
+        "ai_agent_start" => {
+            let goal: String = arg(a, "goal")?;
+            let tab_id: Option<String> = opt_arg(a, &["tabId", "tab_id"])?;
+            json(crate::agent::start(shell, goal, tab_id)?)
+        }
+        "ai_agent_confirm" => {
+            let task_id: String = arg(a, "taskId")?;
+            let decision: String = arg(a, "decision")?;
+            crate::agent::confirm(shell, &task_id, &decision)?;
+            json(())
+        }
+        "ai_agent_cancel" => {
+            let task_id: Option<String> = opt_arg(a, &["taskId", "task_id"])?;
+            crate::agent::cancel(shell, task_id)?;
+            json(())
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }

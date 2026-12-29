@@ -83,7 +83,7 @@ struct BridgeAiMsg {
     t: String,
 }
 
-fn ensure_context_enabled(shell: &Shell) -> Result<(), String> {
+pub(crate) fn ensure_context_enabled(shell: &Shell) -> Result<(), String> {
     let st = shell.state();
     let core = st.0.lock().unwrap();
     if !AiConfig::load(&core.db).context_enabled {
@@ -93,7 +93,7 @@ fn ensure_context_enabled(shell: &Shell) -> Result<(), String> {
 }
 
 /// 解析标签页坐标：显式 `tab_id` 或当前活动标签。
-fn resolve_tab(shell: &Shell, tab_id: Option<&str>) -> Result<(String, String), String> {
+pub(crate) fn resolve_tab(shell: &Shell, tab_id: Option<&str>) -> Result<(String, String), String> {
     let st = shell.state();
     let core = st.0.lock().unwrap();
     let id = match tab_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -129,7 +129,7 @@ fn parse_js_json(raw: &str) -> Result<serde_json::Value, String> {
     }
 }
 
-fn eval_page_json(shell: &Shell, label: &str, js: &str) -> Result<serde_json::Value, String> {
+pub(crate) fn eval_page_json(shell: &Shell, label: &str, js: &str) -> Result<serde_json::Value, String> {
     let raw = shell
         .eval_sync(label, js, EVAL_TIMEOUT)
         .ok_or_else(|| "读取页面超时：页面无响应或尚未加载完成".to_string())?;
