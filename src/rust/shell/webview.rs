@@ -440,26 +440,33 @@ pub fn clear_browsing_data(
                     return false;
                 };
                 let mut types: Vec<&'static NSString> = Vec::new();
+                // SAFETY: WebKit exports these as immutable `NSString` statics.
                 if cache {
-                    types.extend_from_slice(&[
-                        WKWebsiteDataTypeDiskCache,
-                        WKWebsiteDataTypeMemoryCache,
-                        WKWebsiteDataTypeFetchCache,
-                        WKWebsiteDataTypeOfflineWebApplicationCache,
-                    ]);
+                    let cache_types = unsafe {
+                        [
+                            WKWebsiteDataTypeDiskCache,
+                            WKWebsiteDataTypeMemoryCache,
+                            WKWebsiteDataTypeFetchCache,
+                            WKWebsiteDataTypeOfflineWebApplicationCache,
+                        ]
+                    };
+                    types.extend_from_slice(&cache_types);
                 }
                 if site_data {
-                    types.extend_from_slice(&[
-                        WKWebsiteDataTypeCookies,
-                        WKWebsiteDataTypeLocalStorage,
-                        WKWebsiteDataTypeSessionStorage,
-                        WKWebsiteDataTypeIndexedDBDatabases,
-                        WKWebsiteDataTypeWebSQLDatabases,
-                        WKWebsiteDataTypeFileSystem,
-                        WKWebsiteDataTypeServiceWorkerRegistrations,
-                    ]);
+                    let site_types = unsafe {
+                        [
+                            WKWebsiteDataTypeCookies,
+                            WKWebsiteDataTypeLocalStorage,
+                            WKWebsiteDataTypeSessionStorage,
+                            WKWebsiteDataTypeIndexedDBDatabases,
+                            WKWebsiteDataTypeWebSQLDatabases,
+                            WKWebsiteDataTypeFileSystem,
+                            WKWebsiteDataTypeServiceWorkerRegistrations,
+                        ]
+                    };
+                    types.extend_from_slice(&site_types);
                 }
-                let set: Retained<NSSet<NSString>> = unsafe { NSSet::from_slice(&types) };
+                let set: Retained<NSSet<NSString>> = NSSet::from_slice(&types);
                 let since: Retained<NSDate> = match since_secs {
                     Some(s) => NSDate::dateWithTimeIntervalSince1970(s),
                     None => NSDate::distantPast(),
@@ -1433,6 +1440,34 @@ pub(crate) fn set_page_bounds_in(
             size: LogicalSize::new(w, h).into(),
         };
         let _ = wv.set_bounds(rect);
+    }
+}
+
+/// Show/hide a page webview together with its clipping container (macOS).
+///
+/// The container is a plain `NSView` that sits *above* the shell webview in the
+/// content area. Hiding only the inner `WKWebView` leaves the empty container
+/// as the hit-test target, so every pointer event over the page area is
+/// swallowed instead of reaching the shell — the tab-panel overlay then gets no
+/// `mousemove` (no hover highlight / close button) and only drags that started
+/// outside the container keep working.
+pub(crate) fn set_page_visible(wv: &WebView, visible: bool) {
+    let _ = wv.set_visible(visible);
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewExtMacOS;
+        // SAFETY: called on the tao main thread with a live webview.
+        unsafe {
+            let obj = &*wv.webview() as *const _ as *mut objc2::runtime::AnyObject;
+            if obj.is_null() {
+                return;
+            }
+            let container: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, superview];
+            if container.is_null() {
+                return;
+            }
+            let _: () = objc2::msg_send![container, setHidden: !visible];
+        }
     }
 }
 

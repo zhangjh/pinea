@@ -2352,7 +2352,7 @@ function buildAiPanelShell() {
 }
 
 function bindAiResizer(handle) {
-  handle.addEventListener('pointerdown', (e) => {
+  handle.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
     const root = document.documentElement;
@@ -2361,7 +2361,6 @@ function bindAiResizer(handle) {
     const startW = readW();
     const maxW = Math.min(760, Math.max(280, window.innerWidth - 320));
     let last = 0;
-    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
     document.body.classList.add('ai-resizing');
     const apply = (w) => {
       const next = Math.round(Math.max(280, Math.min(maxW, w)));
@@ -2373,17 +2372,18 @@ function bindAiResizer(handle) {
       }
     };
     const move = (ev) => apply(startW + (startX - ev.clientX));
-    const up = (ev) => {
-      handle.removeEventListener('pointermove', move);
-      handle.removeEventListener('pointerup', up);
-      handle.removeEventListener('pointercancel', up);
+    // 在 window 上跟踪拖动：手柄只有几像素宽，指针一开始移动就会离开它，
+    // WKWebView 下 pointer capture 也不保证把后续事件留在手柄上。
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      window.removeEventListener('blur', up);
       document.body.classList.remove('ai-resizing');
-      try { handle.releasePointerCapture(ev.pointerId); } catch (_) {}
       invoke('set_ai_panel', { open: true, width: readW() }).catch(() => {});
     };
-    handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', up);
-    handle.addEventListener('pointercancel', up);
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    window.addEventListener('blur', up);
   });
 }
 

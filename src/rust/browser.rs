@@ -951,7 +951,7 @@ fn create_webview(
             // Keep background-created (preload) and not-yet-painted tabs
             // hidden: the shell's skeleton stays visible instead of a blank
             // white page until the first document is ready.
-            let _ = wv.set_visible(false);
+            webview::set_page_visible(&wv, false);
         }
         webviews.insert(build_label, wv);
         Ok(())
@@ -1843,7 +1843,7 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
             // to a hidden webview.
             crate::shell::devtools::close(&dev_shell, ms, l);
             if let Some(wv) = ms.webviews.get(l) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         }
         if !overlay {
@@ -1854,7 +1854,7 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
                 // skeleton shows instead of a white rectangle; `reveal_tab`
                 // turns it visible from the load-finished hook.
                 if !loading {
-                    let _ = wv.set_visible(true);
+                    crate::shell::webview::set_page_visible(wv, true);
                     let _ = wv.focus();
                 }
             }
@@ -1920,7 +1920,7 @@ fn reveal_tab(shell: &Shell, id: &str) {
         crate::shell::webview::set_page_bounds_in(ms, &label, bx, by, bw, bh);
         if let Some(wv) = ms.webviews.get(&label) {
             let _ = wv.zoom(eff);
-            let _ = wv.set_visible(true);
+            crate::shell::webview::set_page_visible(wv, true);
             let _ = wv.focus();
         }
     });
@@ -2035,7 +2035,7 @@ pub fn new_tab_internal(shell: &Shell) -> Result<Snapshot, String> {
         shell.run_on_main(move |ms| {
             crate::shell::devtools::close(&dev_shell, ms, &l);
             if let Some(wv) = ms.webviews.get(&l) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         });
     }
@@ -2730,7 +2730,28 @@ pub fn set_overlay_internal(shell: &Shell, open: bool) {
     shell.run_on_main(move |ms| {
         if open {
             if let Some(wv) = ms.webviews.get(&label) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
+            }
+            // macOS：页面容器的隐藏交给 `set_page_visible` 一起处理——只隐藏内部
+            // WKWebView 会让外层容器（plain NSView）变成命中目标，把页区内的指针
+            // 事件全部吃掉，外壳的浮层（标签面板、设置、地址栏补全）就收不到
+            // mousemove，hover 与点击都失效。
+            // 浮层期间同时保持 acceptsMouseMovedEvents，并把焦点交给外壳 webview。
+            #[cfg(target_os = "macos")]
+            unsafe {
+                use tao::platform::macos::WindowExtMacOS;
+                if let Some(win) = ms.window.as_ref() {
+                    let ns_window = win.ns_window() as *mut objc2::runtime::AnyObject;
+                    if !ns_window.is_null() {
+                        let _: () = objc2::msg_send![
+                            ns_window,
+                            setAcceptsMouseMovedEvents: objc2::runtime::Bool::YES
+                        ];
+                    }
+                }
+                if let Some(ui) = ms.webviews.get("main") {
+                    let _ = ui.focus();
+                }
             }
         } else {
             crate::shell::webview::set_page_bounds_in(ms, &label, bx, by, bw, bh);
@@ -2738,7 +2759,7 @@ pub fn set_overlay_internal(shell: &Shell, open: bool) {
                 // Re-apply zoom when the webview becomes visible again: a zoom
                 // set while hidden may not have been painted.
                 let _ = wv.zoom(eff);
-                let _ = wv.set_visible(true);
+                crate::shell::webview::set_page_visible(wv, true);
                 let _ = wv.focus();
             }
         }
@@ -2786,7 +2807,7 @@ pub fn apply_layout(shell: &Shell) {
             // Bounds changes must keep the tab's persisted zoom in sync.
             let _ = wv.zoom(eff);
             if overlay {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         }
     });
@@ -3182,7 +3203,7 @@ fn hide_all_webviews(shell: &Shell) {
     shell.run_on_main(move |ms| {
         for l in labels {
             if let Some(wv) = ms.webviews.get(&l) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         }
     });

@@ -68,6 +68,20 @@ test.describe('标签切换面板', () => {
     await expect(page.locator('#tabs-sub')).toHaveText('4 个标签');
   });
 
+  test('鼠标移入标签行显示高亮与关闭按钮', async ({ page }) => {
+    await boot(page, collapsedSnapshot());
+    await page.locator('#tab-capsule').click();
+    const row = page.locator('#tabs-panel .tab-pick[data-id="n3"]');
+    await expect(row.locator('.tab-close')).toHaveCSS('opacity', '0');
+
+    await row.hover();
+    await expect(row.locator('.tab-close')).toHaveCSS('opacity', '1');
+    await expect(row.locator('.li-meta')).toBeHidden();
+
+    await page.mouse.move(900, 620);
+    await expect(row.locator('.tab-close')).toHaveCSS('opacity', '0');
+  });
+
   test('垂直面板支持右键菜单关闭标签', async ({ page }) => {
     await boot(page, collapsedSnapshot());
     await page.locator('#tab-capsule').click();

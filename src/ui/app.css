@@ -2112,9 +2112,11 @@ body.ai-panel-open #app { width: calc(100vw - var(--ai-panel-w)); }
   color: var(--ink);
 }
 .ai-panel[hidden] { display: none; }
+/* 手柄整块留在面板内：macOS 上页面 webview 正好在面板左边缘结束且盖在外壳之上，
+   伸出去的几像素收不到鼠标事件，拖动就会失效。 */
 .ai-resizer {
   position: absolute;
-  left: -3px;
+  left: 0;
   top: 0;
   bottom: 0;
   width: 7px;
@@ -2124,7 +2126,7 @@ body.ai-panel-open #app { width: calc(100vw - var(--ai-panel-w)); }
 .ai-resizer::after {
   content: '';
   position: absolute;
-  left: 3px;
+  left: 0;
   top: 0;
   bottom: 0;
   width: 2px;
