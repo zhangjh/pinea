@@ -11,7 +11,9 @@
 //!
 //! 运行模型：IPC 的 blocking 线程池里跑在 `runtime::spawn_blocking`；事件经
 //! `agent-step` / `agent-confirm` / `agent-state` 推回外壳 UI。会话是进程内
-//! 单例（同一时间只允许一个任务），确认走 mpsc 通道并带超时。
+//! 单例（同一时间只允许一个任务），确认走 mpsc 通道并带超时。任务绑定发起时的
+//! 标签，切换标签或收起 AI 面板不会中断；任务状态与步骤落 `ai_agent_task` /
+//! `ai_agent_log`，历史可查，但进程重启后不自动续跑（残留运行态标为 interrupted）。
 
 use crate::ai::{self, ChatMessage};
 use crate::db::now_ms;
@@ -228,7 +230,7 @@ pub const SYSTEM_PROMPT: &str = "你是松针浏览器里的任务代理，在�
 2. 只做完成用户目标所必需的操作，不复制、不上传、不向其他站点发送页面内容。
 3. 提交订单、支付、发送消息、删除数据等动作会自动转人工确认；你按正常流程提出动作即可，不要尝试绕过确认。
 4. 无法继续时（验证码、登录、支付密码、页面结构看不懂）用 ask 把决定交回用户。
-输出要求：每一步只输出一个 JSON 对象，不要输出 Markdown、代码块或额外解释。
+输出要求：每一步只输出一个 JSON 对象，不要输出代码块或 JSON 之外的文字；thought、summary、question 字段可用简洁 Markdown（标题、列表、粗体、行内代码），不要输出 HTML。
 字段：{\"thought\":\"一句话说明为什么\",\"action\":\"动作\",\"ref\":\"eN\",\"text\":\"输入内容\",\"dy\":600,\"summary\":\"完成说明\",\"reason\":\"失败原因\",\"question\":\"要用户处理的事\"}
 可用 action：
 - click：点击元素，ref 必填
@@ -445,7 +447,35 @@ fn record_step(
     );
 }
 
+fn save_task_state(
+    shell: &Shell,
+    task_id: &str,
+    state: &str,
+    step: usize,
+    summary: &str,
+    error: &str,
+) {
+    let st = shell.state();
+    let core = st.0.lock().unwrap();
+    let now = now_ms();
+    let terminal = matches!(state, "done" | "failed" | "cancelled" | "denied" | "ask");
+    let _ = core.db.execute(
+        "UPDATE ai_agent_task SET state = ?2, step = ?3, summary = ?4, error = ?5, \
+         updated_at = ?6, finished_at = ?7 WHERE task_id = ?1",
+        rusqlite::params![
+            task_id,
+            state,
+            step as i64,
+            summary,
+            error,
+            now,
+            if terminal { Some(now) } else { None::<i64> },
+        ],
+    );
+}
+
 fn emit_state(shell: &Shell, task_id: &str, state: &str, step: usize, summary: &str, error: &str) {
+    save_task_state(shell, task_id, state, step, summary, error);
     shell.emit(
         "agent-state",
         serde_json::json!({
@@ -850,6 +880,16 @@ pub fn start(shell: &Shell, goal: String, tab_id: Option<String>) -> Result<Agen
             confirm: Mutex::new(Some(tx)),
         });
     }
+    {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        let now = now_ms();
+        let _ = core.db.execute(
+            "INSERT INTO ai_agent_task (task_id, goal, tab_id, state, step, summary, error, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'running', 0, '', '', ?4, ?4)",
+            rusqlite::params![task_id, goal, tab, now],
+        );
+    }
     record_step(shell, &task_id, 0, "", "start", "", &goal, "auto", "start");
     let shell2 = shell.clone();
     let task2 = task_id.clone();
@@ -898,6 +938,122 @@ pub fn cancel(_shell: &Shell, task_id: Option<String>) -> Result<(), String> {
         let _ = tx.send("stop".to_string());
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 历史任务查询
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTaskItem {
+    pub task_id: String,
+    pub goal: String,
+    pub tab_id: String,
+    pub state: String,
+    pub step: i64,
+    pub summary: String,
+    pub error: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLogStep {
+    pub ts: i64,
+    pub step: i64,
+    pub url: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+    pub permission: String,
+    pub outcome: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTaskDetail {
+    pub task: Option<AgentTaskItem>,
+    pub steps: Vec<AgentLogStep>,
+}
+
+fn cap(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn read_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTaskItem> {
+    Ok(AgentTaskItem {
+        task_id: r.get(0)?,
+        goal: cap(&r.get::<_, String>(1)?, 200),
+        tab_id: r.get(2)?,
+        state: r.get(3)?,
+        step: r.get(4)?,
+        summary: cap(&r.get::<_, String>(5)?, 300),
+        error: cap(&r.get::<_, String>(6)?, 300),
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        finished_at: r.get(9)?,
+    })
+}
+
+const TASK_COLS: &str =
+    "task_id, goal, tab_id, state, step, summary, error, created_at, updated_at, finished_at";
+
+pub fn list_tasks(shell: &Shell, tab_id: Option<&str>) -> Result<Vec<AgentTaskItem>, String> {
+    let st = shell.state();
+    let core = st.0.lock().unwrap();
+    let by_tab = tab_id.filter(|t| !t.trim().is_empty());
+    let sql = format!(
+        "SELECT {TASK_COLS} FROM ai_agent_task {} ORDER BY created_at DESC, rowid DESC LIMIT {}",
+        if by_tab.is_some() { "WHERE tab_id = ?1" } else { "" },
+        if by_tab.is_some() { 20 } else { 30 }
+    );
+    let mut stmt = core.db.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = match by_tab {
+        Some(t) => stmt
+            .query_map(rusqlite::params![t], read_task)
+            .map_err(|e| e.to_string())?,
+        None => stmt.query_map([], read_task).map_err(|e| e.to_string())?,
+    };
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn task_detail(shell: &Shell, task_id: &str) -> Result<AgentTaskDetail, String> {
+    let st = shell.state();
+    let core = st.0.lock().unwrap();
+    let task = rusqlite::OptionalExtension::optional(core.db.query_row(
+        &format!("SELECT {TASK_COLS} FROM ai_agent_task WHERE task_id = ?1"),
+        rusqlite::params![task_id],
+        read_task,
+    ))
+    .map_err(|e| e.to_string())?;
+    let mut stmt = core
+        .db
+        .prepare(
+            "SELECT ts, step, url, action, target, detail, permission, outcome \
+             FROM ai_agent_log WHERE task_id = ?1 ORDER BY step, id LIMIT 400",
+        )
+        .map_err(|e| e.to_string())?;
+    let steps = stmt
+        .query_map(rusqlite::params![task_id], |r| {
+            Ok(AgentLogStep {
+                ts: r.get(0)?,
+                step: r.get(1)?,
+                url: cap(&r.get::<_, String>(2)?, 300),
+                action: r.get(3)?,
+                target: r.get(4)?,
+                detail: cap(&r.get::<_, String>(5)?, 1200),
+                permission: r.get(6)?,
+                outcome: r.get(7)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(AgentTaskDetail { task, steps })
 }
 
 #[cfg(test)]

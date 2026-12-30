@@ -275,4 +275,22 @@ test.describe('AI 页面理解面板（P1-3 Page Copilot 最小版）', () => {
       false
     );
   });
+
+  test('回答按 Markdown 渲染并保留 [pN] 引用', async ({ page }) => {
+    await boot(page, makeSnapshot(), {
+      ai: AI_ON,
+      pageCtx: PAGE_CTX,
+      aiPageChunks: ['### 要点\n- **自动续费** [p2]\n- `违约金` 见 [p3]\n\n```js\nconsole.log(1);\n```'],
+    });
+    await page.locator('[data-action="open-ai-panel"]').click();
+    await page.locator('#ai-input').fill('条款要点');
+    await page.locator('#ai-input').press('Enter');
+    const md = page.locator('#ai-messages .ai-msg.assistant .ai-md');
+    await expect(md.locator('h5')).toContainText('要点');
+    await expect(md.locator('ul li')).toHaveCount(2);
+    await expect(md.locator('strong')).toContainText('自动续费');
+    await expect(md.locator('li code')).toContainText('违约金');
+    await expect(md.locator('.ai-md-pre')).toContainText('console.log(1)');
+    await expect(md.locator('.ai-cite')).toHaveCount(2);
+  });
 });

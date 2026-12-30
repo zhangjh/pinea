@@ -270,6 +270,16 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         }
         "history_delete" => json(browser::history_delete(shell, arg(a, "ids")?)?),
         "history_clear" => json(browser::history_clear(shell)?),
+        "clear_browsing_data" => {
+            let cache: bool = opt_arg(a, &["cache"])?.unwrap_or(false);
+            let site_data: bool = opt_arg(a, &["siteData", "site_data"])?.unwrap_or(false);
+            let history: bool = opt_arg(a, &["history"])?.unwrap_or(false);
+            let agent_tasks: bool = opt_arg(a, &["agentTasks", "agent_tasks"])?.unwrap_or(false);
+            let since_ms: Option<i64> = opt_arg(a, &["sinceMs", "since_ms"])?;
+            json(crate::cache::clear_manual(
+                shell, cache, site_data, history, agent_tasks, since_ms,
+            )?)
+        }
         // 一次性导入本机 Chrome 书签与历史（P0-1）。
         "chrome_import_probe" => json(browser::chrome_import_probe()),
         "chrome_import_run" => json(browser::chrome_import_run(shell)?),
@@ -461,7 +471,8 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         }
         "set_ai_panel" => {
             let open: bool = arg(a, "open")?;
-            crate::page_ai::set_panel(shell, open);
+            let width: Option<f64> = opt_arg(a, &["width"])?;
+            crate::page_ai::set_panel(shell, open, width);
             json(())
         }
         // ---- 任务代理（P1-2）：单标签观察-规划-执行-校验循环 ----
@@ -480,6 +491,14 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
             let task_id: Option<String> = opt_arg(a, &["taskId", "task_id"])?;
             crate::agent::cancel(shell, task_id)?;
             json(())
+        }
+        "ai_agent_tasks" => {
+            let tab_id: Option<String> = opt_arg(a, &["tabId", "tab_id"])?;
+            json(crate::agent::list_tasks(shell, tab_id.as_deref())?)
+        }
+        "ai_agent_task_detail" => {
+            let task_id: String = arg(a, "taskId")?;
+            json(crate::agent::task_detail(shell, &task_id)?)
         }
         other => Err(format!("unknown command: {other}")),
     }

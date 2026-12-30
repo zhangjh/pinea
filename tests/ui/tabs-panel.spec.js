@@ -53,6 +53,42 @@ test.describe('标签切换面板', () => {
     await expect(page.locator('#cap-title')).toHaveText('维基百科');
   });
 
+  test('收起侧栏后可在垂直面板关闭当前工作区标签', async ({ page }) => {
+    await boot(page, collapsedSnapshot());
+    await page.locator('#tab-capsule').click();
+    await expect(page.locator('#tabs-panel .tab-pick')).toHaveCount(5);
+
+    await page.locator('#tabs-panel .tab-pick[data-id="n3"] .tab-close').click();
+
+    expect(await lastCall(page, 'close_tab')).toEqual({ id: 'n3' });
+    expect(await callsOf(page, 'activate_tab')).toEqual([]);
+    await expect(page.locator('#tabs-panel')).toBeVisible();
+    await expect(page.locator('#tabs-panel .tab-pick')).toHaveCount(4);
+    await expect(page.locator('#tabs-panel .tab-pick[data-id="n3"]')).toHaveCount(0);
+    await expect(page.locator('#tabs-sub')).toHaveText('4 个标签');
+  });
+
+  test('垂直面板支持右键菜单关闭标签', async ({ page }) => {
+    await boot(page, collapsedSnapshot());
+    await page.locator('#tab-capsule').click();
+    await page.locator('#tabs-panel .tab-pick[data-id="n2"]').click({ button: 'right' });
+    await page.locator('.ctx-menu .ctx-item', { hasText: '关闭标签页' }).click();
+
+    expect(await lastCall(page, 'close_tab')).toEqual({ id: 'n2' });
+    await expect(page.locator('#tabs-panel .tab-pick')).toHaveCount(4);
+  });
+
+  test('垂直面板方向键选择后按退格关闭标签', async ({ page }) => {
+    await boot(page, collapsedSnapshot());
+    await page.locator('#tab-capsule').click();
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#tabs-panel .tab-pick.sel')).toHaveAttribute('data-id', 'n2');
+    await page.keyboard.press('Backspace');
+
+    expect(await lastCall(page, 'close_tab')).toEqual({ id: 'n2' });
+    await expect(page.locator('#tabs-panel .tab-pick')).toHaveCount(4);
+  });
+
   test('展开态可通过地址栏快速查找「切换标签页」打开面板', async ({ page }) => {
     await boot(page);
     await page.keyboard.press('Control+k');

@@ -18,6 +18,8 @@ pub const TOPBAR_H: f64 = 48.0;
 pub const SIDEBAR_W: f64 = 288.0;
 /// 右侧 AI 面板宽度（CSS 变量 `--ai-panel-w` 同值，按 ui_zoom 缩放）。
 pub const AI_PANEL_W: f64 = 380.0;
+pub const AI_PANEL_W_MIN: f64 = 280.0;
+pub const AI_PANEL_W_MAX: f64 = 760.0;
 
 /// Synthetic workspace id for the incognito session. It never appears in the
 /// `workspaces` table; the session and its tabs live only in `Core` memory.
@@ -282,6 +284,8 @@ pub struct Core {
     pub sidebar_w: f64,
     /// 右侧 AI 面板占用的宽度（0 = 面板关闭）；页面 webview 右侧让出该宽度。
     pub ai_panel_w: f64,
+    /// 拖动调整后的面板基准宽度（CSS px），字号缩放时据此重算 ai_panel_w。
+    pub ai_panel_base_w: f64,
     /// Effective zoom of the shell webview (font-size tier × start-page zoom).
     /// Multiplies TOPBAR_H / SIDEBAR_W when positioning child page webviews.
     pub ui_zoom: f64,
@@ -360,6 +364,7 @@ impl Core {
             overlay: false,
             sidebar_w,
             ai_panel_w: 0.0,
+            ai_panel_base_w: AI_PANEL_W,
             ui_zoom,
             mem: MemStats::default(),
             mem_budget_mb: 0.0,
@@ -2637,7 +2642,7 @@ pub fn zoom_shell_internal(shell: &Shell, delta: f64) -> Result<f64, String> {
             core.sidebar_w = SIDEBAR_W * zoom;
         }
         if core.ai_panel_w > 0.5 {
-            core.ai_panel_w = AI_PANEL_W * zoom;
+            core.ai_panel_w = core.ai_panel_base_w * zoom;
         }
         zoom
     };
@@ -4325,7 +4330,7 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
                 core.sidebar_w = SIDEBAR_W * ui_zoom;
             }
             if core.ai_panel_w > 0.5 {
-                core.ai_panel_w = AI_PANEL_W * ui_zoom;
+                core.ai_panel_w = core.ai_panel_base_w * ui_zoom;
             }
         }
         // Native interception consults the live cache per request, so a

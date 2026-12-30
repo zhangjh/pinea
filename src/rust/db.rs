@@ -484,9 +484,28 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             outcome TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_ai_agent_log_task ON ai_agent_log(task_id, step);
+        CREATE TABLE IF NOT EXISTS ai_agent_task (
+            task_id TEXT PRIMARY KEY,
+            goal TEXT NOT NULL,
+            tab_id TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'running',
+            step INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            finished_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_agent_task_created ON ai_agent_task(created_at DESC);
         "#,
     )
     .map_err(|e| e.to_string())?;
+
+    // 进程退出后内存会话无法续跑：把上次残留的运行态标记为已中断，避免历史里误显示为运行中。
+    let _ = conn.execute(
+        "UPDATE ai_agent_task SET state = 'interrupted', finished_at = updated_at WHERE state = 'running'",
+        [],
+    );
 
     // Migration: the history browser needs derived columns for grouping. These
     // ALTERs fail harmlessly on databases created with the columns above.
@@ -790,6 +809,57 @@ pub fn prune_history(conn: &Connection, days: u32) {
     );
 }
 
+/// Manual history clear. `since_ms = None` deletes everything; otherwise only
+/// visits at or after the cutoff. Returns the number of deleted rows.
+pub fn clear_history_since(conn: &Connection, since_ms: Option<i64>) -> Result<usize, String> {
+    let n = match since_ms {
+        Some(since) => conn.execute("DELETE FROM history WHERE visited_at >= ?1", params![since]),
+        None => conn.execute("DELETE FROM history", []),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Manual Agent task-history clear (tasks + their step logs). Running tasks are
+/// preserved so the in-process agent loop never loses its task row.
+pub fn clear_agent_history(conn: &mut Connection, since_ms: Option<i64>) -> Result<usize, String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let ids: Vec<String> = match since_ms {
+        Some(since) => {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT task_id FROM ai_agent_task WHERE created_at >= ?1 AND state != 'running'",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![since], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            rows
+        }
+        None => {
+            let mut stmt = tx
+                .prepare("SELECT task_id FROM ai_agent_task WHERE state != 'running'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            rows
+        }
+    };
+    for id in &ids {
+        tx.execute("DELETE FROM ai_agent_log WHERE task_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM ai_agent_task WHERE task_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ids.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +928,55 @@ mod tests {
         // 0 means "keep everything until the row cap".
         prune_history(&conn, 0);
         assert_eq!(count(&conn), 1);
+    }
+
+    #[test]
+    fn clear_history_since_respects_cutoff() {
+        let conn = mem();
+        let now = 1_700_000_000_000i64;
+        record_history(&conn, "https://old.example.com/", "", now - 10_000).unwrap();
+        record_history(&conn, "https://new.example.com/", "", now).unwrap();
+        assert_eq!(clear_history_since(&conn, Some(now - 5_000)).unwrap(), 1);
+        assert_eq!(count(&conn), 1);
+        assert_eq!(clear_history_since(&conn, None).unwrap(), 1);
+        assert_eq!(count(&conn), 0);
+    }
+
+    #[test]
+    fn clear_agent_history_removes_logs_and_keeps_running() {
+        let mut conn = mem();
+        let now = 1_700_000_000_000i64;
+        for (id, state, created) in [
+            ("t-old", "done", now - 10_000),
+            ("t-new", "done", now),
+            ("t-running", "running", now),
+        ] {
+            conn.execute(
+                "INSERT INTO ai_agent_task (task_id, goal, tab_id, state, step, summary, error, created_at, updated_at) \
+                 VALUES (?1, 'goal', 'n1', ?2, 1, '', '', ?3, ?3)",
+                rusqlite::params![id, state, created],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ai_agent_log (ts, task_id, step, action, detail) VALUES (?1, ?2, 1, 'extract', 'detail')",
+                rusqlite::params![created, id],
+            )
+            .unwrap();
+        }
+        let task_count = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM ai_agent_task", [], |r| r.get(0))
+                .unwrap()
+        };
+        let log_count = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM ai_agent_log", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(clear_agent_history(&mut conn, Some(now - 5_000)).unwrap(), 1);
+        assert_eq!(task_count(&conn), 2);
+        assert_eq!(log_count(&conn), 2);
+        assert_eq!(clear_agent_history(&mut conn, None).unwrap(), 1);
+        assert_eq!(task_count(&conn), 1);
+        assert_eq!(log_count(&conn), 1);
     }
 
     #[test]

@@ -145,6 +145,53 @@ test.describe('设置页', () => {
     await expect(page.locator('#reset-download-dir')).toBeHidden();
   });
 
+  test('数据清理卡片：默认保留登录态，勾选 Cookie 后提示并一次性提交四类清理', async ({ page }) => {
+    await boot(page, makeSnapshot(), { history: [{ id: 1, title: '示例', url: 'https://example.com/' }] });
+    await page.locator('[data-action="open-settings"]').click();
+
+    const card = page.locator('#s-clean-card');
+    await expect(card.locator('.b-card-title')).toHaveText('数据清理');
+    await expect(card.locator('#clean-scope')).toHaveValue('all');
+    await expect(card.locator('[data-clean="cache"]')).toBeChecked();
+    await expect(card.locator('[data-clean="siteData"]')).not.toBeChecked();
+    await expect(card.locator('[data-clean="history"]')).toBeChecked();
+    await expect(card.locator('[data-clean="agentTasks"]')).toBeChecked();
+    await expect(card.locator('#clean-warn')).toBeEmpty();
+
+    await card.locator('[data-clean="siteData"]').check();
+    await expect(card.locator('#clean-warn')).toContainText('将退出已登录站点');
+    await card.locator('[data-action="data-clean-run"]').click();
+
+    await expect.poll(async () => lastCall(page, 'clear_browsing_data')).toEqual({
+      cache: true,
+      siteData: true,
+      history: true,
+      agentTasks: true,
+    });
+    await expect(page.locator('.toast')).toContainText('已清理');
+  });
+
+  test('数据清理支持时间范围与单项勾选，未勾选项不提交', async ({ page }) => {
+    await boot(page);
+    await page.locator('[data-action="open-settings"]').click();
+    const card = page.locator('#s-clean-card');
+
+    await card.locator('#clean-scope').selectOption('24h');
+    await card.locator('[data-clean="cache"]').uncheck();
+    await card.locator('[data-clean="history"]').uncheck();
+    await card.locator('[data-clean="siteData"]').check();
+    await card.locator('[data-clean="agentTasks"]').uncheck();
+    await card.locator('[data-action="data-clean-run"]').click();
+
+    await expect.poll(async () => lastCall(page, 'clear_browsing_data')).toEqual({
+      cache: false,
+      siteData: true,
+      history: false,
+      agentTasks: false,
+      sinceMs: expect.any(Number),
+    });
+  });
+
   test('Escape 关闭设置页', async ({ page }) => {
     await boot(page);
     await page.locator('[data-action="open-settings"]').click();

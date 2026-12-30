@@ -103,6 +103,9 @@ function installMock(page, snapshot, opts = {}) {
         aiUsage: clone(opts.aiUsage || { prompt_tokens: 12, completion_tokens: 5 }),
         aiError: opts.aiError || '',
         aiAgentError: opts.aiAgentError || '',
+        agentTasks: clone(opts.agentTasks || []),
+        agentTaskDetail: clone(opts.agentTaskDetail || null),
+        agentTaskDetails: clone(opts.agentTaskDetails || {}),
         seq: 0,
         normalSnapshot: null,
       };
@@ -504,6 +507,33 @@ function installMock(page, snapshot, opts = {}) {
           state.history = [];
           return null;
         },
+        clear_browsing_data: ({ cache, siteData, history, agentTasks, sinceMs } = {}) => {
+          const cutoff = sinceMs || 0;
+          let historyDeleted = 0;
+          let agentTasksDeleted = 0;
+          if (history) {
+            const before = state.history.length;
+            state.history = sinceMs
+              ? state.history.filter((h) => (h.visited_at || h.visitedAt || 0) < cutoff)
+              : [];
+            historyDeleted = before - state.history.length;
+          }
+          if (agentTasks) {
+            const before = state.agentTasks.length;
+            state.agentTasks = sinceMs
+              ? state.agentTasks.filter((t) => (t.createdAt || 0) < cutoff)
+              : [];
+            agentTasksDeleted = before - state.agentTasks.length;
+          }
+          return clone(
+            opts.clearReport || {
+              engineSupported: true,
+              engineDispatched: !!(cache || siteData),
+              historyDeleted,
+              agentTasksDeleted,
+            }
+          );
+        },
         chrome_import_probe: () => clone(state.chromeImport),
         chrome_import_run: () => clone(state.chromeReport),
         chrome_import_html: ({ html }) => {
@@ -844,6 +874,10 @@ function installMock(page, snapshot, opts = {}) {
           state.lastAgentCancel = { taskId };
           return null;
         },
+        ai_agent_tasks: ({ tabId } = {}) =>
+          clone(tabId ? state.agentTasks.filter((t) => t.tabId === tabId) : state.agentTasks),
+        ai_agent_task_detail: ({ taskId }) =>
+          clone(state.agentTaskDetails[taskId] || state.agentTaskDetail || { task: null, steps: [] }),
       };
 
       const vaultStatus = () => ({

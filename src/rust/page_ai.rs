@@ -351,13 +351,16 @@ pub fn export_table(
     Ok(path.to_string_lossy().to_string())
 }
 
-/// 右侧 AI 面板开关：在布局里为面板预留宽度并立即重排页面 webview。
-pub fn set_panel(shell: &Shell, open: bool) {
+/// 右侧 AI 面板开关与拖动宽度：在布局里为面板预留宽度并立即重排页面 webview。
+pub fn set_panel(shell: &Shell, open: bool, width: Option<f64>) {
     {
         let st = shell.state();
         let mut core = st.0.lock().unwrap();
+        if let Some(w) = width.filter(|_| open) {
+            core.ai_panel_base_w = w.clamp(browser::AI_PANEL_W_MIN, browser::AI_PANEL_W_MAX);
+        }
         core.ai_panel_w = if open {
-            browser::AI_PANEL_W * core.ui_zoom
+            core.ai_panel_base_w * core.ui_zoom
         } else {
             0.0
         };
