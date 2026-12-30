@@ -18,6 +18,8 @@ pub const TOPBAR_H: f64 = 48.0;
 pub const SIDEBAR_W: f64 = 288.0;
 /// 右侧 AI 面板宽度（CSS 变量 `--ai-panel-w` 同值，按 ui_zoom 缩放）。
 pub const AI_PANEL_W: f64 = 380.0;
+pub const AI_PANEL_W_MIN: f64 = 280.0;
+pub const AI_PANEL_W_MAX: f64 = 760.0;
 
 /// Synthetic workspace id for the incognito session. It never appears in the
 /// `workspaces` table; the session and its tabs live only in `Core` memory.
@@ -282,6 +284,8 @@ pub struct Core {
     pub sidebar_w: f64,
     /// 右侧 AI 面板占用的宽度（0 = 面板关闭）；页面 webview 右侧让出该宽度。
     pub ai_panel_w: f64,
+    /// 拖动调整后的面板基准宽度（CSS px），字号缩放时据此重算 ai_panel_w。
+    pub ai_panel_base_w: f64,
     /// Effective zoom of the shell webview (font-size tier × start-page zoom).
     /// Multiplies TOPBAR_H / SIDEBAR_W when positioning child page webviews.
     pub ui_zoom: f64,
@@ -360,6 +364,7 @@ impl Core {
             overlay: false,
             sidebar_w,
             ai_panel_w: 0.0,
+            ai_panel_base_w: AI_PANEL_W,
             ui_zoom,
             mem: MemStats::default(),
             mem_budget_mb: 0.0,
@@ -946,7 +951,7 @@ fn create_webview(
             // Keep background-created (preload) and not-yet-painted tabs
             // hidden: the shell's skeleton stays visible instead of a blank
             // white page until the first document is ready.
-            let _ = wv.set_visible(false);
+            webview::set_page_visible(&wv, false);
         }
         webviews.insert(build_label, wv);
         Ok(())
@@ -1838,7 +1843,7 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
             // to a hidden webview.
             crate::shell::devtools::close(&dev_shell, ms, l);
             if let Some(wv) = ms.webviews.get(l) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         }
         if !overlay {
@@ -1849,7 +1854,7 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
                 // skeleton shows instead of a white rectangle; `reveal_tab`
                 // turns it visible from the load-finished hook.
                 if !loading {
-                    let _ = wv.set_visible(true);
+                    crate::shell::webview::set_page_visible(wv, true);
                     let _ = wv.focus();
                 }
             }
@@ -1915,7 +1920,7 @@ fn reveal_tab(shell: &Shell, id: &str) {
         crate::shell::webview::set_page_bounds_in(ms, &label, bx, by, bw, bh);
         if let Some(wv) = ms.webviews.get(&label) {
             let _ = wv.zoom(eff);
-            let _ = wv.set_visible(true);
+            crate::shell::webview::set_page_visible(wv, true);
             let _ = wv.focus();
         }
     });
@@ -2030,7 +2035,7 @@ pub fn new_tab_internal(shell: &Shell) -> Result<Snapshot, String> {
         shell.run_on_main(move |ms| {
             crate::shell::devtools::close(&dev_shell, ms, &l);
             if let Some(wv) = ms.webviews.get(&l) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         });
     }
@@ -2637,7 +2642,7 @@ pub fn zoom_shell_internal(shell: &Shell, delta: f64) -> Result<f64, String> {
             core.sidebar_w = SIDEBAR_W * zoom;
         }
         if core.ai_panel_w > 0.5 {
-            core.ai_panel_w = AI_PANEL_W * zoom;
+            core.ai_panel_w = core.ai_panel_base_w * zoom;
         }
         zoom
     };
@@ -2725,7 +2730,28 @@ pub fn set_overlay_internal(shell: &Shell, open: bool) {
     shell.run_on_main(move |ms| {
         if open {
             if let Some(wv) = ms.webviews.get(&label) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
+            }
+            // macOS：页面容器的隐藏交给 `set_page_visible` 一起处理——只隐藏内部
+            // WKWebView 会让外层容器（plain NSView）变成命中目标，把页区内的指针
+            // 事件全部吃掉，外壳的浮层（标签面板、设置、地址栏补全）就收不到
+            // mousemove，hover 与点击都失效。
+            // 浮层期间同时保持 acceptsMouseMovedEvents，并把焦点交给外壳 webview。
+            #[cfg(target_os = "macos")]
+            unsafe {
+                use tao::platform::macos::WindowExtMacOS;
+                if let Some(win) = ms.window.as_ref() {
+                    let ns_window = win.ns_window() as *mut objc2::runtime::AnyObject;
+                    if !ns_window.is_null() {
+                        let _: () = objc2::msg_send![
+                            ns_window,
+                            setAcceptsMouseMovedEvents: objc2::runtime::Bool::YES
+                        ];
+                    }
+                }
+                if let Some(ui) = ms.webviews.get("main") {
+                    let _ = ui.focus();
+                }
             }
         } else {
             crate::shell::webview::set_page_bounds_in(ms, &label, bx, by, bw, bh);
@@ -2733,7 +2759,7 @@ pub fn set_overlay_internal(shell: &Shell, open: bool) {
                 // Re-apply zoom when the webview becomes visible again: a zoom
                 // set while hidden may not have been painted.
                 let _ = wv.zoom(eff);
-                let _ = wv.set_visible(true);
+                crate::shell::webview::set_page_visible(wv, true);
                 let _ = wv.focus();
             }
         }
@@ -2781,7 +2807,7 @@ pub fn apply_layout(shell: &Shell) {
             // Bounds changes must keep the tab's persisted zoom in sync.
             let _ = wv.zoom(eff);
             if overlay {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         }
     });
@@ -3177,7 +3203,7 @@ fn hide_all_webviews(shell: &Shell) {
     shell.run_on_main(move |ms| {
         for l in labels {
             if let Some(wv) = ms.webviews.get(&l) {
-                let _ = wv.set_visible(false);
+                crate::shell::webview::set_page_visible(wv, false);
             }
         }
     });
@@ -4325,7 +4351,7 @@ pub fn update_settings(shell: &Shell, patch: SettingsPatch) -> Result<Snapshot, 
                 core.sidebar_w = SIDEBAR_W * ui_zoom;
             }
             if core.ai_panel_w > 0.5 {
-                core.ai_panel_w = AI_PANEL_W * ui_zoom;
+                core.ai_panel_w = core.ai_panel_base_w * ui_zoom;
             }
         }
         // Native interception consults the live cache per request, so a

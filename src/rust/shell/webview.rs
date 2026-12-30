@@ -341,6 +341,156 @@ pub fn clear_http_cache(shell: &Shell) -> bool {
     }
 }
 
+/// Manual browser-data clear, driven by the settings "数据清理" card.
+///
+/// `since_secs` is a Unix-seconds lower bound (`None` = everything). Both
+/// platforms clear the shared/default profile, so all tabs are affected.
+/// Windows: `ICoreWebView2Profile2::ClearBrowsingData[InTimeRange]` with an
+/// explicit data-kind mask (requires WebView2 1.0.1245.22+); on older runtimes
+/// `ICoreWebView2Profile2` is unavailable and the call returns false.
+/// macOS: `WKWebsiteDataStore.removeDataOfTypes` with matching data types and
+/// `modifiedSince` (async dispatch).
+/// Linux: wry 0.58 does not expose WebKitGTK's `WebsiteDataManager`; no-op.
+pub fn clear_browsing_data(
+    shell: &Shell,
+    cache: bool,
+    site_data: bool,
+    since_secs: Option<f64>,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::{
+            ClearBrowsingDataCompletedHandler,
+            Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
+                COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
+                COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+                COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS, ICoreWebView2Profile2,
+                ICoreWebView2_13,
+            },
+        };
+        use windows_core::Interface;
+        use wry::WebViewExtWindows;
+
+        let mut kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(0);
+        if cache {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE;
+        }
+        if site_data {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE
+                | COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES
+                | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS;
+        }
+        if kinds.0 == 0 {
+            return true;
+        }
+        shell
+            .with_webview_sync("main", move |wv| {
+                let Ok(wv13) = wv.webview().cast::<ICoreWebView2_13>() else {
+                    return false;
+                };
+                let Ok(profile) = (unsafe { wv13.Profile() }) else {
+                    return false;
+                };
+                let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
+                    return false;
+                };
+                let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|hr| {
+                    if let Err(e) = hr {
+                        eprintln!("pinea: ClearBrowsingData failed: {e}");
+                    }
+                    Ok(())
+                }));
+                let res = match since_secs {
+                    Some(start) => {
+                        let end = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() + 1.0)
+                            .unwrap_or(start + 1.0);
+                        unsafe {
+                            profile2.ClearBrowsingDataInTimeRange(kinds, start, end.max(start + 1.0), &handler)
+                        }
+                    }
+                    None => unsafe { profile2.ClearBrowsingData(kinds, &handler) },
+                };
+                res.is_ok()
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use block2::RcBlock;
+        use objc2::rc::Retained;
+        use objc2::MainThreadMarker;
+        use objc2_foundation::{NSDate, NSSet, NSString};
+        use objc2_web_kit::{
+            WKWebsiteDataTypeCookies, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeFileSystem, WKWebsiteDataTypeIndexedDBDatabases,
+            WKWebsiteDataTypeLocalStorage, WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache, WKWebsiteDataTypeServiceWorkerRegistrations,
+            WKWebsiteDataTypeSessionStorage, WKWebsiteDataTypeWebSQLDatabases, WKWebsiteDataStore,
+        };
+
+        if !cache && !site_data {
+            return true;
+        }
+        shell
+            .run_on_main_sync(move |_ms| {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return false;
+                };
+                let mut types: Vec<&'static NSString> = Vec::new();
+                // SAFETY: WebKit exports these as immutable `NSString` statics.
+                if cache {
+                    let cache_types = unsafe {
+                        [
+                            WKWebsiteDataTypeDiskCache,
+                            WKWebsiteDataTypeMemoryCache,
+                            WKWebsiteDataTypeFetchCache,
+                            WKWebsiteDataTypeOfflineWebApplicationCache,
+                        ]
+                    };
+                    types.extend_from_slice(&cache_types);
+                }
+                if site_data {
+                    let site_types = unsafe {
+                        [
+                            WKWebsiteDataTypeCookies,
+                            WKWebsiteDataTypeLocalStorage,
+                            WKWebsiteDataTypeSessionStorage,
+                            WKWebsiteDataTypeIndexedDBDatabases,
+                            WKWebsiteDataTypeWebSQLDatabases,
+                            WKWebsiteDataTypeFileSystem,
+                            WKWebsiteDataTypeServiceWorkerRegistrations,
+                        ]
+                    };
+                    types.extend_from_slice(&site_types);
+                }
+                let set: Retained<NSSet<NSString>> = NSSet::from_slice(&types);
+                let since: Retained<NSDate> = match since_secs {
+                    Some(s) => NSDate::dateWithTimeIntervalSince1970(s),
+                    None => NSDate::distantPast(),
+                };
+                let done = RcBlock::new(move || {
+                    eprintln!("pinea: WebKit browsing data cleared");
+                });
+                // SAFETY: main thread only; the default store backs all
+                // non-incognito tabs. Incognito uses a non-persistent store.
+                unsafe {
+                    let store = WKWebsiteDataStore::defaultDataStore(mtm);
+                    store.removeDataOfTypes_modifiedSince_completionHandler(&set, &since, &done);
+                }
+                true
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (shell, cache, site_data, since_secs);
+        false
+    }
+}
+
 /// Blocking form of the Client Hints override, used for Pinea-owned popups.
 ///
 /// `NewWindowResponse::Create` starts the popup's navigation as soon as the
@@ -1290,6 +1440,34 @@ pub(crate) fn set_page_bounds_in(
             size: LogicalSize::new(w, h).into(),
         };
         let _ = wv.set_bounds(rect);
+    }
+}
+
+/// Show/hide a page webview together with its clipping container (macOS).
+///
+/// The container is a plain `NSView` that sits *above* the shell webview in the
+/// content area. Hiding only the inner `WKWebView` leaves the empty container
+/// as the hit-test target, so every pointer event over the page area is
+/// swallowed instead of reaching the shell — the tab-panel overlay then gets no
+/// `mousemove` (no hover highlight / close button) and only drags that started
+/// outside the container keep working.
+pub(crate) fn set_page_visible(wv: &WebView, visible: bool) {
+    let _ = wv.set_visible(visible);
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewExtMacOS;
+        // SAFETY: called on the tao main thread with a live webview.
+        unsafe {
+            let obj = &*wv.webview() as *const _ as *mut objc2::runtime::AnyObject;
+            if obj.is_null() {
+                return;
+            }
+            let container: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, superview];
+            if container.is_null() {
+                return;
+            }
+            let _: () = objc2::msg_send![container, setHidden: !visible];
+        }
     }
 }
 

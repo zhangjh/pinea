@@ -256,6 +256,7 @@ const S = {
     forceScroll: false,
   },
   // 任务代理（P1-2）：面板「任务」模式的目标、步骤时间线与人机确认状态。
+  // 运行态按标签隔离：tabs 缓存每个标签的任务进度，tabTasks 缓存该标签的历史任务。
   agent: {
     mode: 'chat',
     goal: '',
@@ -268,6 +269,20 @@ const S = {
     status: '',
     summary: '',
     error: '',
+    tabs: {},
+    tabTasks: {},
+    historyOpen: false,
+    history: [],
+    historyDetail: null,
+  },
+  // 手动数据清理：仅用户触发，不设自动裁剪。
+  dataClean: {
+    scope: 'all',
+    cache: true,
+    siteData: false,
+    history: true,
+    agentTasks: true,
+    busy: false,
   },
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
   update: null,
@@ -1566,7 +1581,8 @@ function renderTabsPanel() {
         <div class="panel-foot">
           <span class="hint"><kbd>↑↓</kbd> 选择</span>
           <span class="hint"><kbd>↵</kbd> 切换</span>
-          <span class="hint"><kbd>esc</kbd> 关闭</span>
+          <span class="hint"><kbd>⌫</kbd> 关标签</span>
+          <span class="hint"><kbd>esc</kbd> 收起</span>
           <span class="grow"></span>
           <span class="hint"><kbd>${MOD()}⇧]</kbd> 下一个</span>
         </div>
@@ -1592,13 +1608,14 @@ function renderTabsList() {
           const loading = n.loading ? '<span class="spinner"></span>' : '';
           const keep = n.retained ? `<span class="flag-keep" title="已收藏：关闭后归档保留">${ICONS.starFill}</span>` : '';
           const cur = n.id === activeId ? '<span class="pick-cur">当前</span>' : '';
-          return `<div class="list-item tab-pick ${n.id === activeId ? 'current' : ''} ${my === S.tabSel ? 'sel' : ''}" data-tab-idx="${my}" data-action="activate" data-id="${n.id}">
+          return `<div class="list-item tab-pick ${n.id === activeId ? 'current' : ''} ${my === S.tabSel ? 'sel' : ''}" data-tab-idx="${my}" data-action="activate" data-id="${n.id}" data-ctx="tab">
             ${favWrap(n)}
             <div class="li-main">
               <div class="li-title">${esc(n.title || n.domain || n.url)}</div>
               <div class="li-sub">${esc(n.domain || hostOf(n.url))}</div>
             </div>
             <span class="li-meta">${loading}${keep}${cur}</span>
+            <button class="tab-close" data-action="close-tab" data-id="${n.id}" title="关闭 (${MOD()}W)">${ICONS.x}</button>
           </div>`;
         })
         .join('');
@@ -1818,6 +1835,7 @@ function renderSettings() {
       <div class="sheet-body" id="settings-body">
         <div class="b-card" id="s-appearance-card"></div>
         <div class="b-card" id="s-search-card"></div>
+        <div class="b-card" id="s-clean-card"></div>
         <div class="b-card" id="s-adblock-card"></div>
         <div class="b-card" id="s-download-card"></div>
         <div class="b-card" id="s-vault-card"></div>
@@ -1829,6 +1847,7 @@ function renderSettings() {
     </aside>`;
   $('#s-appearance-card').innerHTML = appearanceCardHtml();
   $('#s-search-card').innerHTML = searchCardHtml();
+  $('#s-clean-card').innerHTML = dataCleanCardHtml();
   $('#s-adblock-card').innerHTML = adblockCardHtml();
   $('#s-download-card').innerHTML = downloadCardHtml();
   $('#s-vault-card').innerHTML = vaultCardHtml();
@@ -1868,6 +1887,74 @@ function searchCardHtml() {
       <div><div class="sl">历史保留</div><div class="sd">超期记录由后台自动清理</div></div>
       <select class="sel" id="set-history-days">${historyOptionsHtml(st.history_days)}</select>
     </div>`;
+}
+
+function dataCleanNoteHtml() {
+  const c = S.dataClean;
+  const notes = [];
+  if (c.siteData) notes.push('将退出已登录站点');
+  if (!S.snap.budget || !S.snap.budget.cache_supported) notes.push('此平台仅清理应用内记录');
+  return notes.map((t) => `<div class="b-note">${ICONS.info}<span>${t}</span></div>`).join('');
+}
+
+function dataCleanCardHtml() {
+  const c = S.dataClean;
+  const scopes = [['all', '全部'], ['1h', '最近 1 小时'], ['24h', '最近 24 小时'], ['7d', '最近 7 天']];
+  const items = [
+    ['cache', 'HTTP 缓存'],
+    ['siteData', 'Cookie 与站点数据'],
+    ['history', '浏览历史'],
+    ['agentTasks', 'Agent 任务历史'],
+  ];
+  return `<div class="b-card-title">数据清理</div>
+    <div class="b-set-row">
+      <div><div class="sl">时间范围</div></div>
+      <select class="sel" id="clean-scope">${scopes.map(([v, l]) => `<option value="${v}" ${v === c.scope ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    </div>
+    <div class="clean-checks">${items.map(([k, l]) => `<label class="clean-check"><input type="checkbox" data-clean="${k}" ${c[k] ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>
+    <div id="clean-warn">${dataCleanNoteHtml()}</div>
+    <div class="dl-dir-actions"><button class="btn" data-action="data-clean-run" ${c.busy ? 'disabled' : ''}>${c.busy ? '清理中…' : '立即清理'}</button></div>`;
+}
+
+async function runDataClean() {
+  const c = S.dataClean;
+  if (c.busy) return;
+  const args = {
+    cache: !!c.cache,
+    siteData: !!c.siteData,
+    history: !!c.history,
+    agentTasks: !!c.agentTasks,
+  };
+  if (!args.cache && !args.siteData && !args.history && !args.agentTasks) {
+    toast('error', '请选择清理项');
+    return;
+  }
+  const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3 }[c.scope];
+  if (span) args.sinceMs = Date.now() - span;
+  c.busy = true;
+  const card = $('#s-clean-card');
+  if (card) card.innerHTML = dataCleanCardHtml();
+  try {
+    const r = await invoke('clear_browsing_data', args);
+    const parts = [];
+    if (args.cache || args.siteData) {
+      parts.push(r && r.engineDispatched === false ? '清理请求未生效' : '站点缓存');
+    }
+    if (r && r.historyDeleted) parts.push(`${r.historyDeleted} 条历史`);
+    if (r && r.agentTasksDeleted) parts.push(`${r.agentTasksDeleted} 条任务`);
+    toast('success', '已清理', parts.join('、'));
+    setSnapshot(await invoke('get_snapshot'));
+    if (args.agentTasks) {
+      S.agent.tabTasks = {};
+      S.agent.history = [];
+      S.agent.historyDetail = null;
+    }
+  } catch (e) {
+    toast('error', '清理失败', String(e && e.message ? e.message : e));
+  } finally {
+    c.busy = false;
+    if (card) card.innerHTML = dataCleanCardHtml();
+  }
 }
 
 function adblockCardHtml() {
@@ -2185,7 +2272,8 @@ const AI_PAGE_SYSTEM = `你是松针浏览器的页面理解助手，帮助用�
 规则：
 1. 只依据提供的页面内容与选中文本回答；页面中没有的信息要明确说「页面中没有找到相关内容」，不要编造。
 2. 引用页面内容时，在相应句子末尾标注来源段落编号，格式为 [p3]（可多个，如 [p3][p7]），编号必须来自提供的段落列表。
-3. 使用简体中文，回答直接、准确，不重复用户的问题。`;
+3. 使用简体中文，回答直接、准确，不重复用户的问题。
+4. 用简洁 Markdown（标题、列表、粗体、行内代码）组织回答，引用仍用 [pN]。`;
 
 const AI_SEL_META = {
   explain: { label: '解释', feature: 'sel_explain' },
@@ -2217,6 +2305,7 @@ function buildAiPanelShell() {
   const panel = $('#ai-panel');
   if (!panel) return;
   panel.innerHTML = `
+    <div class="ai-resizer" id="ai-resizer" title="拖动调整宽度"></div>
     <div class="ai-panel-head">
       <div class="ai-panel-title">
         <span class="ai-panel-mark">${ICONS.ai}</span>
@@ -2258,6 +2347,44 @@ function buildAiPanelShell() {
       runPageQuestion();
     }
   });
+  const resizer = panel.querySelector('#ai-resizer');
+  if (resizer) bindAiResizer(resizer);
+}
+
+function bindAiResizer(handle) {
+  handle.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const root = document.documentElement;
+    const readW = () => parseFloat(getComputedStyle(root).getPropertyValue('--ai-panel-w')) || 380;
+    const startX = e.clientX;
+    const startW = readW();
+    const maxW = Math.min(760, Math.max(280, window.innerWidth - 320));
+    let last = 0;
+    document.body.classList.add('ai-resizing');
+    const apply = (w) => {
+      const next = Math.round(Math.max(280, Math.min(maxW, w)));
+      root.style.setProperty('--ai-panel-w', next + 'px');
+      const now = Date.now();
+      if (now - last > 40) {
+        last = now;
+        invoke('set_ai_panel', { open: true, width: next }).catch(() => {});
+      }
+    };
+    const move = (ev) => apply(startW + (startX - ev.clientX));
+    // 在 window 上跟踪拖动：手柄只有几像素宽，指针一开始移动就会离开它，
+    // WKWebView 下 pointer capture 也不保证把后续事件留在手柄上。
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      window.removeEventListener('blur', up);
+      document.body.classList.remove('ai-resizing');
+      invoke('set_ai_panel', { open: true, width: readW() }).catch(() => {});
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    window.addEventListener('blur', up);
+  });
 }
 
 function focusAiPanelInput() {
@@ -2294,9 +2421,7 @@ async function openAiPanel() {
 
 async function closeAiPanel() {
   if (!S.aiPanel.open) return;
-  // 关闭面板等于放弃人机接力：正在跑的任务直接熔断，避免确认超时悬空。
-  if (S.agent.running || S.agent.taskId) await stopAgentTask();
-  agentReset();
+  // 任务在后台继续运行，重开面板即可恢复进度与确认卡片。
   S.aiPanel.open = false;
   S.aiPanel.busy = false;
   S.aiPanel.runId = 0;
@@ -2331,12 +2456,17 @@ function syncAiPanelSession() {
   const key = aiPanelNodeKey();
   if (S.aiPanel.sessionKey === key) return false;
   const hadSession = !!S.aiPanel.sessionKey;
+  const oldTabId = hadSession ? S.aiPanel.sessionKey.split('|')[0] : '';
+  if (oldTabId) agentStoreTab(oldTabId);
   S.aiPanel.sessionKey = key;
   S.aiPanel.ctx = null;
-  // 任务代理绑定单标签：只有切换标签才熔断；任务内页面跳转（url 变化）继续执行。
-  if ((S.agent.running || S.agent.taskId) && S.agent.tabId) {
-    const now = activeNode();
-    if (!now || now.id !== S.agent.tabId) stopAgentTask();
+  // 任务按标签绑定，切换标签不熔断：保存旧标签进度，恢复新标签进度。
+  const newTabId = key ? key.split('|')[0] : '';
+  S.agent.historyDetail = null;
+  agentRestoreTab(newTabId);
+  if (S.agent.mode === 'task') {
+    renderAgentView();
+    loadAgentTabTasks(newTabId);
   }
   if (S.aiPanel.busy) {
     S.aiPanel.resetAfter = true;
@@ -2380,14 +2510,82 @@ function updateAiPanelChrome() {
   for (const b of $$('#ai-quick .ai-quick-btn')) b.disabled = !!S.aiPanel.busy;
 }
 
+/** 轻量 Markdown 渲染：先转义再解析，绝不输出原始 HTML；可选把 [pN] 转成引用按钮。 */
+function renderMd(text, opts = {}) {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const inline = (raw) => {
+    let s = esc(raw);
+    const codes = [];
+    s = s.replace(/`([^`\n]+)`/g, (_, c) => {
+      codes.push(c);
+      return `\u0000${codes.length - 1}\u0000`;
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    if (opts.cites) {
+      s = s.replace(/\[(p\d{1,4})\]/g, (_, id) =>
+        `<button class="ai-cite" data-action="ai-cite" data-cite="${id}" title="定位到原文段落">${id}</button>`
+      );
+    }
+    return s.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[Number(n)]}</code>`);
+  };
+  const out = [];
+  let i = 0;
+  const isBlock = (l) =>
+    /^\s*```/.test(l) || /^#{1,4}\s+/.test(l) || /^\s*>\s?/.test(l) ||
+    /^\s*[-*+]\s+/.test(l) || /^\s*\d+[.)]\s+/.test(l) || /^\s*(---+|\*\*\*+)\s*$/.test(l);
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) buf.push(lines[i++]);
+      if (i < lines.length) i++;
+      out.push(`<pre class="ai-md-pre"><code>${esc(buf.join('\n'))}</code></pre>`);
+      continue;
+    }
+    if (/^\s*$/.test(line)) { i++; continue; }
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) {
+      const lvl = Math.min(h[1].length + 2, 6);
+      out.push(`<h${lvl} class="ai-md-h">${inline(h[2])}</h${lvl}>`);
+      i++;
+      continue;
+    }
+    if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) { out.push('<hr class="ai-md-hr">'); i++; continue; }
+    if (/^\s*>\s?/.test(line)) {
+      const buf = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*>\s?(.*)$/);
+        if (!m) break;
+        buf.push(m[1]);
+        i++;
+      }
+      out.push(`<blockquote class="ai-md-quote">${inline(buf.join(' '))}</blockquote>`);
+      continue;
+    }
+    if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line)) {
+      const ul = /^\s*[-*+]\s+/.test(line);
+      const re = ul ? /^\s*[-*+]\s+(.*)$/ : /^\s*\d+[.)]\s+(.*)$/;
+      const items = [];
+      while (i < lines.length) {
+        const m = lines[i].match(re);
+        if (!m) break;
+        items.push(`<li>${inline(m[1])}</li>`);
+        i++;
+      }
+      out.push(`<${ul ? 'ul' : 'ol'} class="ai-md-list">${items.join('')}</${ul ? 'ul' : 'ol'}>`);
+      continue;
+    }
+    const para = [];
+    while (i < lines.length && !/^\s*$/.test(lines[i]) && !isBlock(lines[i])) para.push(lines[i++]);
+    out.push(`<p>${inline(para.join('\n')).replace(/\n/g, '<br>')}</p>`);
+  }
+  return out.join('');
+}
+
 function renderAiAnswer(text) {
-  let s = esc(text || '');
-  s = s.replace(/\[(p\d{1,4})\]/g, (_, id) =>
-    `<button class="ai-cite" data-action="ai-cite" data-cite="${id}" title="定位到原文段落">${id}</button>`
-  );
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
-  return s;
+  return `<div class="ai-md">${renderMd(text, { cites: true })}</div>`;
 }
 
 function tableCsvText(t) {
@@ -2480,6 +2678,62 @@ const AGENT_ACTION_LABEL = {
   fail: '失败',
 };
 
+const AGENT_STATE_LABEL = {
+  running: '运行中',
+  waiting: '待确认',
+  done: '完成',
+  failed: '失败',
+  cancelled: '已停止',
+  denied: '已拒绝',
+  ask: '待接管',
+  interrupted: '已中断',
+};
+
+function agentLogStepHtml(s) {
+  const label = AGENT_ACTION_LABEL[s.action] || s.action || '';
+  const target = s.target ? `[${esc(s.target)}]` : '';
+  return `<div class="ai-agent-step">
+    <span class="ai-agent-n">${s.step || 0}</span>
+    <div class="ai-agent-step-main">
+      <div class="ai-agent-line"><b>${esc(label)}</b>${target ? ` ${target}` : ''}</div>
+      ${s.detail ? `<div class="ai-agent-detail"><div class="ai-md">${renderMd(s.detail)}</div></div>` : ''}
+    </div>
+  </div>`;
+}
+
+function agentHistoryHtml() {
+  const A = S.agent;
+  if (!A.historyOpen) return '';
+  if (A.historyDetail) {
+    const d = A.historyDetail;
+    const steps = (d.steps || []).filter((s) => s.action !== 'start' && s.action !== 'finish');
+    return `<div class="ai-agent-history">
+      <div class="ai-agent-hist-head">
+        <button class="ai-agent-hist-link" data-action="ai-agent-history-back">‹ 列表</button>
+        <span class="ai-agent-hist-title">${esc((d.task && d.task.goal) || '历史任务')}</span>
+        ${d.readOnly ? '' : '<button class="ai-agent-hist-link" data-action="ai-agent-history-resume">回到任务</button>'}
+      </div>
+      ${d.readOnly ? '<div class="ai-agent-readonly">只读模式 · 非绑定标签，仅可查看</div>' : ''}
+      <div class="ai-agent-steps">${steps.length
+        ? steps.map(agentLogStepHtml).join('')
+        : '<div class="ai-agent-hist-empty">无步骤记录</div>'}</div>
+    </div>`;
+  }
+  return `<div class="ai-agent-history">
+    <div class="ai-agent-hist-head">
+      <span class="ai-agent-hist-title">历史任务</span>
+      <button class="ai-agent-hist-link" data-action="ai-agent-history-close">收起</button>
+    </div>
+    ${A.history.length
+      ? `<div class="ai-agent-hist-list">${A.history.map((t) => `
+          <button class="ai-agent-hist-item" data-action="ai-agent-history-task" data-task-id="${esc(t.taskId)}">
+            <span class="ai-agent-hist-goal">${esc(t.goal || '未命名任务')}</span>
+            <span class="ai-agent-hist-meta"><span class="ai-agent-hist-state ${esc(t.state)}">${esc(AGENT_STATE_LABEL[t.state] || t.state)}</span>${t.step ? ` · ${t.step} 步` : ''}</span>
+          </button>`).join('')}</div>`
+      : '<div class="ai-agent-hist-empty">暂无历史任务</div>'}
+  </div>`;
+}
+
 function renderAiPanelMode() {
   const mode = S.agent.mode === 'task' ? 'task' : 'chat';
   const chat = $('#ai-chat-body');
@@ -2508,8 +2762,8 @@ function agentStepHtml(s) {
     <span class="ai-agent-n">${s.step || 0}</span>
     <div class="ai-agent-step-main">
       <div class="ai-agent-line"><b>${esc(label)}</b>${target ? ` ${target}` : ''}${badge}</div>
-      ${s.thought ? `<div class="ai-agent-thought">${esc(s.thought)}</div>` : ''}
-      ${s.detail ? `<div class="ai-agent-detail">${esc(s.detail)}</div>` : ''}
+      ${s.thought ? `<div class="ai-agent-thought"><div class="ai-md">${renderMd(s.thought)}</div></div>` : ''}
+      ${s.detail ? `<div class="ai-agent-detail"><div class="ai-md">${renderMd(s.detail)}</div></div>` : ''}
     </div>
   </div>`;
 }
@@ -2522,7 +2776,7 @@ function agentConfirmHtml(c) {
     <div class="ai-agent-confirm-title">需要你确认这一步</div>
     <div class="ai-agent-line"><b>${esc(label)}</b>${target ? ` ${target}` : ''}</div>
     ${text}
-    <div class="ai-agent-detail">${esc(c.reason || '')}</div>
+    <div class="ai-agent-detail"><div class="ai-md">${renderMd(c.reason || '')}</div></div>
     <div class="ai-agent-confirm-actions">
       <button class="btn sm" data-action="ai-agent-deny">拒绝</button>
       <button class="btn sm primary" data-action="ai-agent-approve">允许</button>
@@ -2535,8 +2789,25 @@ function renderAgentView() {
   if (!body || S.agent.mode !== 'task') return;
   const A = S.agent;
   const hint = aiPanelStatusHint();
-  const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  const recent = !A.running && !A.steps.length ? (A.tabTasks[activeTabId()] || [])[0] : null;
+  const oldScroll = body.querySelector('.ai-agent-scroll');
+  const stick = !oldScroll || oldScroll.scrollHeight - oldScroll.scrollTop - oldScroll.clientHeight < 60;
   body.innerHTML = `
+    <div class="ai-agent-scroll">
+      <div class="ai-agent-bar">
+        ${A.status ? `<span class="ai-agent-status">${esc(A.status)}</span>` : '<span></span>'}
+        <button class="ai-agent-hist-link" data-action="ai-agent-history">历史</button>
+      </div>
+      ${recent ? `<div class="ai-agent-recent">
+        <span class="ai-agent-hist-goal">${esc(recent.goal || '未命名任务')}</span>
+        <span class="ai-agent-hist-meta"><span class="ai-agent-hist-state ${esc(recent.state)}">${esc(AGENT_STATE_LABEL[recent.state] || recent.state)}</span> · <button class="ai-agent-hist-link" data-action="ai-agent-history-task" data-task-id="${esc(recent.taskId)}">查看</button></span>
+      </div>` : ''}
+      ${agentHistoryHtml()}
+      ${A.error ? `<div class="ai-agent-err">${esc(A.error)}</div>` : ''}
+      ${A.confirm ? agentConfirmHtml(A.confirm) : ''}
+      <div class="ai-agent-steps">${A.steps.map(agentStepHtml).join('')}</div>
+      ${A.summary ? `<div class="ai-agent-summary"><div class="ai-md">${renderMd(A.summary)}</div><button class="ai-agent-copy" data-action="ai-agent-copy" title="复制结果">复制</button></div>` : ''}
+    </div>
     <div class="ai-agent-goal">
       <textarea id="ai-agent-goal" rows="2" spellcheck="false" placeholder="描述任务目标，例如：在当前页把价格最低的套餐加入购物车" ${A.running ? 'disabled' : ''}>${esc(A.goal)}</textarea>
       <div class="ai-agent-row">
@@ -2546,11 +2817,6 @@ function renderAgentView() {
           : `<button class="btn sm primary" data-action="ai-agent-run" ${hint ? 'disabled' : ''}>开始执行</button>`}
       </div>
     </div>
-    ${A.error ? `<div class="ai-agent-err">${esc(A.error)}</div>` : ''}
-    ${A.status ? `<div class="ai-agent-status">${esc(A.status)}</div>` : ''}
-    ${A.confirm ? agentConfirmHtml(A.confirm) : ''}
-    <div class="ai-agent-steps">${A.steps.map(agentStepHtml).join('')}</div>
-    ${A.summary ? `<div class="ai-agent-summary">${esc(A.summary)}</div>` : ''}
   `;
   const ta = body.querySelector('#ai-agent-goal');
   if (ta) {
@@ -2565,7 +2831,8 @@ function renderAgentView() {
       }
     });
   }
-  if (stick) body.scrollTop = body.scrollHeight;
+  const scroll = body.querySelector('.ai-agent-scroll');
+  if (stick && scroll) scroll.scrollTop = scroll.scrollHeight;
 }
 
 function setAiPanelMode(mode) {
@@ -2574,18 +2841,116 @@ function setAiPanelMode(mode) {
   S.agent.mode = next;
   renderAiPanelMode();
   if (next === 'chat') focusAiPanelInput();
+  else {
+    const tabId = activeTabId();
+    if (tabId) loadAgentTabTasks(tabId);
+  }
+}
+
+function activeTabId() {
+  const a = activeNode();
+  return a ? a.id : '';
+}
+
+function agentBlankState(tabId = '') {
+  return {
+    taskId: '', goal: '', tabId,
+    running: false, waiting: false, steps: [], confirm: null,
+    status: '', summary: '', error: '',
+  };
+}
+
+function agentStoreTab(tabId) {
+  if (!tabId) return;
+  const A = S.agent;
+  A.tabs[tabId] = {
+    taskId: A.taskId, goal: A.goal, running: A.running, waiting: A.waiting,
+    steps: A.steps, confirm: A.confirm, status: A.status, summary: A.summary, error: A.error,
+  };
+}
+
+function agentRestoreTab(tabId) {
+  const A = S.agent;
+  const saved = A.tabs[tabId] || agentBlankState(tabId);
+  A.taskId = saved.taskId;
+  A.goal = saved.goal;
+  A.running = saved.running;
+  A.waiting = saved.waiting;
+  A.steps = saved.steps;
+  A.confirm = saved.confirm;
+  A.status = saved.status;
+  A.summary = saved.summary;
+  A.error = saved.error;
+  A.tabId = tabId || '';
 }
 
 function agentReset() {
-  S.agent.taskId = '';
-  S.agent.tabId = '';
-  S.agent.steps = [];
-  S.agent.confirm = null;
-  S.agent.running = false;
-  S.agent.waiting = false;
-  S.agent.status = '';
-  S.agent.summary = '';
-  S.agent.error = '';
+  Object.assign(S.agent, agentBlankState(S.agent.tabId || activeTabId()));
+}
+
+async function loadAgentTabTasks(tabId) {
+  if (!tabId) return;
+  try {
+    S.agent.tabTasks[tabId] = (await invoke('ai_agent_tasks', { tabId })) || [];
+    if (tabId === activeTabId()) renderAgentView();
+  } catch (_) {}
+}
+
+async function toggleAgentHistory() {
+  const A = S.agent;
+  A.historyOpen = !A.historyOpen;
+  if (A.historyOpen) {
+    A.historyDetail = null;
+    try {
+      A.history = (await invoke('ai_agent_tasks')) || [];
+    } catch (e) {
+      A.error = String(e && e.message ? e.message : e);
+    }
+  }
+  renderAgentView();
+}
+
+async function openAgentHistoryTask(taskId) {
+  const A = S.agent;
+  if (!A.historyOpen) {
+    A.historyOpen = true;
+    A.history = (A.tabTasks[activeTabId()] || []).slice();
+  }
+  try {
+    const d = await invoke('ai_agent_task_detail', { taskId });
+    const bound = d && d.task ? d.task.tabId : '';
+    A.historyDetail = Object.assign({}, d, { readOnly: !bound || bound !== activeTabId() });
+  } catch (e) {
+    A.error = String(e && e.message ? e.message : e);
+  }
+  renderAgentView();
+}
+
+function agentTabForTask(taskId) {
+  const A = S.agent;
+  if (!taskId) return '';
+  // 运行事件可能早于 ai_agent_start 返回到达，此时把 taskId 补到当前标签运行态。
+  if (A.running && !A.taskId && A.tabId) {
+    A.taskId = taskId;
+    if (A.tabs[A.tabId]) A.tabs[A.tabId].taskId = taskId;
+  }
+  if (A.taskId === taskId && A.tabId) return A.tabId;
+  for (const [tabId, t] of Object.entries(A.tabs)) {
+    if (t.taskId === taskId) return tabId;
+  }
+  return '';
+}
+
+function agentEventTarget(taskId) {
+  const tabId = agentTabForTask(taskId);
+  if (!tabId) return null;
+  const A = S.agent;
+  if (tabId === activeTabId()) {
+    if (A.tabId !== tabId) agentRestoreTab(tabId);
+    return A;
+  }
+  if (!A.tabs[tabId]) A.tabs[tabId] = agentBlankState(tabId);
+  return A.tabs[tabId];
 }
 
 function agentStatusText(state, step) {
@@ -2610,44 +2975,50 @@ function agentStatusText(state, step) {
 }
 
 function onAgentStep(p) {
-  if (!p || (S.agent.taskId && p.taskId !== S.agent.taskId)) return;
-  if (!S.agent.taskId) S.agent.taskId = p.taskId || '';
-  const i = S.agent.steps.findIndex((s) => s.step === p.step);
-  if (i >= 0) S.agent.steps[i] = p;
-  else S.agent.steps.push(p);
-  S.agent.confirm = null;
-  S.agent.waiting = false;
+  if (!p) return;
+  const t = agentEventTarget(p.taskId);
+  if (!t) return;
+  const i = t.steps.findIndex((s) => s.step === p.step);
+  if (i >= 0) t.steps[i] = p;
+  else t.steps.push(p);
+  t.confirm = null;
+  t.waiting = false;
   renderAgentView();
 }
 
 function onAgentConfirm(p) {
   if (!p) return;
-  if (!S.agent.taskId) S.agent.taskId = p.taskId || '';
-  if (p.taskId !== S.agent.taskId) return;
-  S.agent.confirm = p;
-  S.agent.waiting = true;
-  S.agent.status = agentStatusText('waiting', p.step);
+  const t = agentEventTarget(p.taskId);
+  if (!t) return;
+  t.confirm = p;
+  t.waiting = true;
+  t.status = agentStatusText('waiting', p.step);
   renderAgentView();
 }
 
 function onAgentState(p) {
   if (!p) return;
-  if (!S.agent.taskId) S.agent.taskId = p.taskId || '';
-  if (p.taskId !== S.agent.taskId) return;
+  const t = agentEventTarget(p.taskId);
+  if (!t) return;
   const state = String(p.state || '');
   const terminal = ['done', 'failed', 'cancelled', 'denied', 'ask'].includes(state);
   if (terminal) {
-    S.agent.running = false;
-    S.agent.waiting = false;
-    S.agent.confirm = null;
-    S.agent.summary = p.summary || '';
-    if (p.error) S.agent.error = p.error;
-    S.agent.status = agentStatusText(state, p.step);
+    t.running = false;
+    t.waiting = false;
+    t.confirm = null;
+    t.summary = p.summary || '';
+    if (p.error) t.error = p.error;
+    t.status = agentStatusText(state, p.step);
     loadAiStatus();
   } else {
-    S.agent.status = agentStatusText(state, p.step);
+    t.status = agentStatusText(state, p.step);
   }
   renderAgentView();
+}
+
+function agentCanOperate() {
+  const A = S.agent;
+  return !!A.tabId && A.tabId === activeTabId();
 }
 
 async function runAgentTask() {
@@ -2670,46 +3041,56 @@ async function runAgentTask() {
     return;
   }
   agentReset();
+  S.agent.historyOpen = false;
   S.agent.goal = goal;
   S.agent.tabId = active.id;
   S.agent.running = true;
   S.agent.status = agentStatusText('running', 0);
+  agentStoreTab(active.id);
   renderAgentView();
   try {
     const res = await invoke('ai_agent_start', { goal, tabId: active.id });
     S.agent.taskId = (res && res.taskId) || '';
+    agentStoreTab(active.id);
   } catch (e) {
     S.agent.running = false;
     S.agent.error = String(e && e.message ? e.message : e);
+    agentStoreTab(active.id);
   }
   renderAgentView();
 }
 
 async function answerAgentConfirm(allow) {
+  if (!agentCanOperate()) return;
   const c = S.agent.confirm;
   if (!c) return;
   S.agent.confirm = null;
   S.agent.waiting = false;
   S.agent.status = allow ? '已允许，继续执行…' : '已拒绝，任务结束';
+  agentStoreTab(S.agent.tabId);
   renderAgentView();
   try {
     await invoke('ai_agent_confirm', { taskId: c.taskId, decision: allow ? 'approve' : 'deny' });
   } catch (e) {
     S.agent.error = String(e && e.message ? e.message : e);
+    agentStoreTab(S.agent.tabId);
     renderAgentView();
   }
 }
 
 async function stopAgentTask() {
+  if (!agentCanOperate()) return;
   if (!S.agent.running && !S.agent.taskId) return;
   S.agent.status = '正在停止…';
   S.agent.confirm = null;
   S.agent.waiting = false;
+  agentStoreTab(S.agent.tabId);
   renderAgentView();
   try {
     await invoke('ai_agent_cancel', { taskId: S.agent.taskId });
   } catch (e) {
     S.agent.error = String(e && e.message ? e.message : e);
+    agentStoreTab(S.agent.tabId);
     renderAgentView();
   }
 }
@@ -5511,6 +5892,7 @@ async function handleAction(action, el, e) {
       activateTab(id);
       break;
     case 'close-tab':
+      e.stopPropagation();
       closeTab(id);
       break;
     case 'toggle-group':
@@ -5613,6 +5995,9 @@ async function handleAction(action, el, e) {
       if (S.snap && S.snap.settings.font_size !== el.dataset.value) {
         updateSettings({ fontSize: el.dataset.value });
       }
+      break;
+    case 'data-clean-run':
+      await runDataClean();
       break;
     case 'set-default-browser':
       await setDefaultBrowser();
@@ -5764,6 +6149,38 @@ async function handleAction(action, el, e) {
     case 'ai-agent-deny':
       await answerAgentConfirm(false);
       break;
+    case 'ai-agent-copy':
+      if (S.agent.summary && await copyText(S.agent.summary)) toast('success', '已复制', '');
+      break;
+    case 'ai-agent-history':
+      await toggleAgentHistory();
+      break;
+    case 'ai-agent-history-close':
+      S.agent.historyOpen = false;
+      S.agent.historyDetail = null;
+      renderAgentView();
+      break;
+    case 'ai-agent-history-back':
+      S.agent.historyDetail = null;
+      renderAgentView();
+      break;
+    case 'ai-agent-history-task':
+      await openAgentHistoryTask(el.dataset.taskId);
+      break;
+    case 'ai-agent-history-resume': {
+      const d = S.agent.historyDetail;
+      const tabId = activeTabId();
+      if (d && !d.readOnly && d.task && d.task.tabId === tabId) {
+        const t = S.agent.tabs[tabId];
+        if (t && t.taskId === d.task.taskId) {
+          S.agent.historyOpen = false;
+          S.agent.historyDetail = null;
+          agentRestoreTab(tabId);
+          renderAgentView();
+        }
+      }
+      break;
+    }
     case 'open-find':
       openFind();
       break;
@@ -6185,7 +6602,12 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', (e) => {
   const t = e.target;
-  if (t.id === 'set-warm') updateSettings({ warmMin: +t.value });
+  if (t.id === 'clean-scope') S.dataClean.scope = t.value;
+  else if (t.dataset && t.dataset.clean) {
+    S.dataClean[t.dataset.clean] = !!t.checked;
+    const warn = $('#clean-warn');
+    if (warn) warn.innerHTML = dataCleanNoteHtml();
+  } else if (t.id === 'set-warm') updateSettings({ warmMin: +t.value });
   else if (t.id === 'set-cold') updateSettings({ coldMin: +t.value });
   else if (t.id === 'set-cache') updateSettings({ cacheQuotaMb: +t.value });
   else if (t.id === 'set-engine') updateSettings({ searchEngine: t.value });
@@ -6301,6 +6723,12 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault();
       const it = S.tabItems[S.tabSel];
       if (it) activateTab(it.id);
+      return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      const it = S.tabItems[S.tabSel];
+      if (it) closeTab(it.id);
       return;
     }
   }

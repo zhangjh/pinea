@@ -169,7 +169,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 ### 5.1 布局
 
 垂直侧栏 + 顶部只留地址栏。侧栏收起后完全隐藏、网页占满窗口，
-展开/收起走快捷键或顶栏按钮；收起态由顶栏胶囊接管标签切换与新建。
+展开/收起走快捷键或顶栏按钮；收起态由顶栏胶囊接管标签切换、新建与关闭。
 横向标签栏在 20 个标签以上标题即不可读；垂直列表标题完整、
 可滚动，宽屏横向空间富余，顶部还给内容。
 
@@ -546,6 +546,7 @@ Chrome 资源占用过高：每个子系统都按「内存够用」设计，只�
 | 用户脚本 | 条件 | 未实现（第二期/按价值评估） | 按 URL 名单注入 JS（替代 Tampermonkey 类需求）；可同步、可启停、注入时序可选 document_start 或加载后 |
 | 按站代理规则 | 条件 | 未实现（第二期/按价值评估） | 按标签会话分流（profile + proxy_url），见下方实现说明；排在 MVP 末位 |
 | 站点数据策略 | 所有 | 未实现（第二期） | 按站决定关标签是否清 Cookie/缓存，配合缓存配额 |
+| 手动数据清理 | Win/Mac | 已落地 | 设置页按时间范围（全部/1h/24h/7d）勾选清理 HTTP 缓存、Cookie 与站点数据、浏览历史、Agent 任务历史；Win 走 `ICoreWebView2Profile2::ClearBrowsingData[InTimeRange]`（WebView2 1.0.1245.22+），Mac 走 `WKWebsiteDataStore.removeDataOfTypes`，Linux 未暴露 `WebsiteDataManager` 只清应用内 SQLite 记录 |
 
 按站代理实现说明（规划项，当前薄壳未实现）：代理能力的作用域是
 data store / environment，不是单个 webview，也不是单个请求。wry 的

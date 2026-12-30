@@ -16,6 +16,7 @@
 
 use crate::db::now_ms;
 use crate::shell::Shell;
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 /// 平台是否具备主动清理 HTTP 缓存的能力（Linux 只能统计）。
@@ -115,6 +116,60 @@ pub fn should_clear(used_mb: f64, quota_mb: u32, now: i64, last_cleared_at: i64)
 /// 清理 HTTP 缓存；返回清理请求是否已成功发起。
 pub fn clear(shell: &Shell) -> bool {
     crate::shell::webview::clear_http_cache(shell)
+}
+
+/// 手动清理结果；前端据此刷新占用统计并反馈清理条数。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearReport {
+    pub engine_supported: bool,
+    pub engine_dispatched: bool,
+    pub history_deleted: usize,
+    pub agent_tasks_deleted: usize,
+}
+
+/// 手动清理浏览器与本地记录。`since_ms = None` 表示全部；否则清理该时间点
+/// （含）之后的数据。引擎侧清缓存 / Cookie / 站点存储，SQLite 侧清浏览历史与
+/// Agent 任务及步骤日志。
+pub fn clear_manual(
+    shell: &Shell,
+    cache: bool,
+    site_data: bool,
+    history: bool,
+    agent_tasks: bool,
+    since_ms: Option<i64>,
+) -> Result<ClearReport, String> {
+    let since_secs = since_ms.map(|ms| ms as f64 / 1000.0);
+    let engine_dispatched = if cache || site_data {
+        crate::shell::webview::clear_browsing_data(shell, cache, site_data, since_secs)
+    } else {
+        false
+    };
+    let (history_deleted, agent_tasks_deleted) = {
+        let st = shell.state();
+        let mut core = st.0.lock().unwrap();
+        let h = if history {
+            crate::db::clear_history_since(&core.db, since_ms)?
+        } else {
+            0
+        };
+        let a = if agent_tasks {
+            crate::db::clear_agent_history(&mut core.db, since_ms)?
+        } else {
+            0
+        };
+        if engine_dispatched {
+            core.cache_checked_at = 0;
+            core.cache_cleared_at = now_ms();
+        }
+        (h, a)
+    };
+    Ok(ClearReport {
+        engine_supported: SUPPORTED,
+        engine_dispatched,
+        history_deleted,
+        agent_tasks_deleted,
+    })
 }
 
 /// GC 每轮调用：按 `MEASURE_INTERVAL_MS` 节流地测量占用，超配额时清缓存。
