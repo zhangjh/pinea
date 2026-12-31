@@ -149,15 +149,18 @@ Pro 订阅含 AI 额度、MCP 写入与云端任务；同步走 WebDAV 免费（
 
 ## 5. 官网结构（定稿，2026-12-31）
 
-官网为纯静态站（官网仓库 `zhangjh/pinea-site`，Cloudflare Pages 部署），
-无服务端、无账号、无表单；下载优先推荐网盘（百度网盘 / 夸克网盘，链接由站长后续提供，暂留占位），
-GitHub Releases 作为备选入口；最新版本更新日志在发版时由 Releases Atom 源同步为静态
-`release.json`（不走 GitHub API、页面运行时不请求 GitHub）。
-不含邮箱收集/内测表单/预售页；付费能力后续以软件内购买方式提供，
+官网为多页静态站（官网仓库 `zhangjh/pinea-site`，Cloudflare Pages 部署）：
+首页 `/`、功能与 AI `/features`、实测数据 `/bench`、FAQ `/faq`、下载 `/download`，
+每页独立 title / description / canonical / OG，供 SEO 与分享收录；无账号、无表单。
+下载优先推荐网盘（百度网盘 / 夸克网盘，链接由站长后续提供，暂留占位），
+GitHub Releases 作为备选入口。最新版本更新日志由 Cloudflare Pages Function
+`/api/latest-release` 在运行时实时读取 GitHub Releases API（服务端携带 `GITHUB_TOKEN`，
+成功响应边缘缓存 60 秒），发版不需要重新部署网站；接口失败时不展示更新日志，
+不使用兜底版本说明。不含邮箱收集/内测表单/预售页；付费能力后续以软件内购买方式提供，
 官网只承载下载、说明与 FAQ。域名 `pinea.zhangjh.cn` 在站点上线后
 再配置解析。
 
-1. **首屏**：一句话定位 + 口号 + 主下载按钮（跳到下载区，按平台识别高亮对应卡片）；
+1. **首屏**：一句话定位 + 口号 + 主下载按钮（前往下载页，按平台识别高亮对应卡片）；
    视觉直接用预算面板与标签树实机截图，不用抽象插画。「收放有度，
    针针有数。」
 2. **痛点实录**：失控 renderer 3.58GB 场景、Chrome 占用随标签
