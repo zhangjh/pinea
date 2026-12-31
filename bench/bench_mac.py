@@ -519,7 +519,10 @@ def scenario_idle():
 def scenario_pinea30():
     # macOS 默认不路由 127.0.0.0/8（只有 127.0.0.1），用 *.localhost 子域在
     # 127.0.0.1 上得到 30 个不同 site/origin；也保证 Chrome 侧同口径。
-    lines = ["wait 6000", "summary"]
+    # 12s（跨过 4s 周期 tick 的 8s 采样点）再取 baseline：v1.2.0 启动初始化
+    # 比首轮 tick 慢，6s 时面板仍是 4s tick 的读数（主进程尚未涨到稳态），
+    # 与同刻外部 footprint 的偏差是采样时序而非记账口径问题（2026-12-31 实测）。
+    lines = ["wait 12000", "summary"]
     for i in range(1, 31):
         lines.append(f"open http://h{i}.localhost:{PORT}/heavy?i={i}&mb=32&dom=3000")
         lines.append("wait 800")

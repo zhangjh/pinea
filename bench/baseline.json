@@ -92,19 +92,19 @@
   "reclaim_ratio": 0.687
  },
  "macos": {
-  "date": "2026-12-26",
+  "date": "2026-12-31",
   "machine": "MacBookAir10,1, Apple M1 8 cores / 16GB, macOS 27.0.1 (26A434)",
   "engines": "WKWebView (macOS 27.0.1 Safari engine), Chrome 159.0.8154.113",
   "metric": "phys_footprint MB (proc_pid_rusage RUSAGE_INFO_V4) incl. WebKit XPC helpers via pre-launch baseline diff; CPU% = user+system ns delta (100% = 1 core)",
   "power_state": "AC Power",
   "note": "Single run per scenario. macOS real-machine scope; phys_footprint = proc_pid_rusage (Activity Monitor Memory), includes WKWebView XPC helpers attributed by pre-launch baseline diff; Chrome helpers attributed by app bundle path and launched with --no-sandbox (same flag as Linux bench); 30 origins use h1..h30.localhost since macOS does not route 127.0.0.0/8. See bench/README.md.",
   "idle": {
-   "baseline_footprint_mb": 127.3,
-   "idle60_footprint_mb": 125.3,
-   "idle_cpu_pct": 0.4,
-   "main_cpu_pct": 0.12,
-   "shell_ui_cpu_pct": 0.17,
-   "other_helpers_cpu_pct": 0.11,
+   "baseline_footprint_mb": 134.9,
+   "idle60_footprint_mb": 124.9,
+   "idle_cpu_pct": 0.02,
+   "main_cpu_pct": 0.02,
+   "shell_ui_cpu_pct": 0.0,
+   "other_helpers_cpu_pct": 0.0,
    "window_s": 60.0
   },
   "pinea30": {
@@ -114,8 +114,8 @@
     "warm": 0,
     "cold": 0,
     "archived": 0,
-    "panel_mb": 123,
-    "footprint_mb": 123.1,
+    "panel_mb": 133,
+    "footprint_mb": 133.4,
     "procs": 4
    },
    "opened30": {
@@ -124,8 +124,8 @@
     "warm": 0,
     "cold": 23,
     "archived": 0,
-    "panel_mb": 754,
-    "footprint_mb": 754.1,
+    "panel_mb": 792,
+    "footprint_mb": 791.9,
     "procs": 11
    },
    "idle150": {
@@ -134,8 +134,8 @@
     "warm": 0,
     "cold": 23,
     "archived": 0,
-    "panel_mb": 748,
-    "footprint_mb": 747.7,
+    "panel_mb": 746,
+    "footprint_mb": 746.5,
     "procs": 11
    },
    "after-restore": {
@@ -144,77 +144,77 @@
     "warm": 0,
     "cold": 23,
     "archived": 0,
-    "panel_mb": 755,
-    "footprint_mb": 759.0,
+    "panel_mb": 741,
+    "footprint_mb": 741.2,
     "procs": 11
    },
-   "restore_peak_footprint_mb": 890.2,
-   "restore_p50_s": 0.19,
+   "restore_peak_footprint_mb": 920.2,
+   "restore_p50_s": 0.18,
    "restore_latency_s": [
+    0.17,
+    0.16,
+    0.17,
+    0.17,
     0.18,
-    0.19,
-    0.19,
-    0.19,
+    0.16,
     0.18,
-    0.19,
-    0.19,
-    0.2,
+    0.18,
+    0.18,
+    0.17,
+    0.18,
+    0.18,
     0.23,
-    0.19,
-    0.19,
-    0.19,
-    0.19,
-    0.2,
-    0.19,
-    0.19,
-    0.19,
-    0.2,
-    0.2,
-    0.19,
-    0.2,
-    0.23,
-    0.21
+    0.18,
+    0.17,
+    0.18,
+    0.18,
+    0.18,
+    0.17,
+    0.17,
+    0.18,
+    0.18,
+    0.18
    ]
   },
   "pinea_runaway": {
-   "baseline_footprint_mb": 126.4,
-   "fg70_footprint_mb": 1423.4,
-   "hidden200_footprint_mb": 169.5,
-   "reclaim_ratio": 0.881,
+   "baseline_footprint_mb": 134.4,
+   "fg70_footprint_mb": 1439.9,
+   "hidden200_footprint_mb": 179.8,
+   "reclaim_ratio": 0.875,
    "loaded_hidden": 1
   },
   "chrome30-max": {
    "samples_footprint_mb": {
     "baseline": {
-     "footprint_mb": 252.2,
+     "footprint_mb": 220.3,
      "procs": 11
     },
     "opened30": {
-     "footprint_mb": 2270.0,
+     "footprint_mb": 2278.3,
      "procs": 38
     },
     "idle30": {
-     "footprint_mb": 2239.9,
+     "footprint_mb": 2247.4,
      "procs": 38
     },
     "idle60": {
-     "footprint_mb": 2256.2,
+     "footprint_mb": 2262.2,
      "procs": 38
     },
     "idle90": {
-     "footprint_mb": 2252.6,
+     "footprint_mb": 2253.0,
      "procs": 38
     },
     "idle120": {
-     "footprint_mb": 2247.7,
+     "footprint_mb": 2245.4,
      "procs": 38
     },
     "idle150": {
-     "footprint_mb": 2243.3,
+     "footprint_mb": 2240.7,
      "procs": 38
     },
     "after-restore": {
-     "footprint_mb": 2415.0,
+     "footprint_mb": 2398.5,
      "procs": 38
     }
    },
@@ -229,10 +229,10 @@
    }
   },
   "chrome_runaway_memory_saver_max": {
-   "baseline_footprint_mb": 237.9,
-   "fg70_footprint_mb": 1495.7,
-   "hidden200_footprint_mb": 1374.8,
-   "reclaim_ratio": 0.081,
+   "baseline_footprint_mb": 219.4,
+   "fg70_footprint_mb": 1525.3,
+   "hidden200_footprint_mb": 1391.9,
+   "reclaim_ratio": 0.087,
    "tabs_after_hide": 12
   }
  },

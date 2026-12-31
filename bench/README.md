@@ -80,6 +80,9 @@ python3 bench/bench_mac.py idle pinea30 pinea-runaway chrome30-max --write-basel
   松针闲置 footprint < Chrome 最高档闲置 footprint；`chrome-runaway`
   （与 `pinea-runaway` 同跑时）松针回收率 > Chrome 最高档同场景回收率。
   改阈值须附实测依据。
+- `pinea30` 首个 summary 在启动 12s 后取（跨过 8s tick）：v1.2.0 启动初始化
+  慢于首个 4s tick，6s 时面板仍是未涨满的主进程读数，与同刻外部 footprint
+  偏差 26%（采样时序，非记账口径）；12s 后四阶段偏差 ≤0.3%（2026-12-31）。
 
 ### Windows 真机 / Windows real machine
 
@@ -146,7 +149,8 @@ python bench/bench_win.py idle pinea30 pinea-runaway chrome30-max --write-baseli
 1440x900，WebKitGTK 2.54.5，Chrome 158）参考值，含 P0 修复
 （PR #32）前后对照。单次运行、无置信区间；量级差异可信，
 几个百分点的差异不下结论。顶层键为 Linux 口径；`macos` 段为
-2026-12-26 MacBook Air M1 16GB / macOS 27.0.1 / Chrome 159 插电实测
-（`bench_mac.py`，含 `chrome-runaway` 同机对照，14 项阈值全过），
-原始样本见 `bench/out-mac/`（不入库）。
+2026-12-31 MacBook Air M1 16GB / macOS 27.0.1 / Chrome 159 / v1.2.0 源码插电复测
+（`bench_mac.py` 五场景同会话，14 项阈值全过；进度条常驻动画修复后 idle 0.02%、
+外壳 0.0%，pinea30 idle150 746.5MB、冷恢复 p50 0.18s；首测 2026-12-26 数据见
+`docs/resource-bench-report.md` 对照注），原始样本见 `bench/out-mac/`（不入库）。
 两平台数据解读与对比见 `docs/resource-bench-report.md`。

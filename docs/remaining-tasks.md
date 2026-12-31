@@ -81,7 +81,17 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   `chrome_runaway_memory_saver_max`；14 项阈值自检全过；控制台输出
   `bench/out-mac/console.log`，结果入 `bench/out-mac/results.json` 与
   `bench/baseline.json` `macos` 段；两平台对比与解读见
-  `docs/resource-bench-report.md`）
+  `docs/resource-bench-report.md`。**2026-12-31 复测**（v1.2.0 源码 + 进度条
+  常驻动画修复，`RUSTFLAGS="-C debug-assertions=on"` release，插电、退出 Chrome，
+  五场景同会话，14 项阈值全过）：`idle` 合计 **0.02%** 单核（主进程 0.02%、
+  外壳 UI 渲染 **0.0%**，修复前 0.17%；30 标签闲置窗口 0.04% vs Chrome 0.046%）、
+  0 标签占用 124.9MB；`pinea30` 各阶段 loaded=7/30、闲置 150s **746.5MB**
+  （面板 746MB，偏差 0.1%）vs Chrome 最高档 2240.7MB、恢复峰值 920.2MB、
+  冷恢复 p50 **0.18s**（n=23）；`pinea-runaway` 前台 1439.9MB→隐藏 200s
+  **179.8MB**（回收 87.5%，loaded=1）vs Chrome 最高档 1525.3→1391.9MB（回收 8.7%）；
+  `pinea30` 首个 summary 的等待由 6s 调到 12s（1.2.0 启动初始化慢于首个 4s
+  tick，6s 时面板读到未涨满读数致 baseline 偏差 26%，属采样时序非记账口径），
+  结果已回填 `bench/baseline.json` `macos` 段）
 - [x] **基础浏览体验人工对标清单**（模板见 `docs/mac-bench-checklist.md`；同机同站点，松针 vs Chrome
   逐项记录：通过/慢于 Chrome 多少/不可用）：冷启动到可输入；
   常用站点首屏加载（20 站清单，登录/视频/支付各 ≥2）；滚动流畅度
@@ -122,7 +132,9 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 资源侧命中两项——面板口径失真与闲置 CPU 8.75%（外壳 renderer 5.29%），
 两项均已修复，见下；全量基准待复跑。同日人工清单经用户真机验证基本通过，
 20 站自动冒烟 18/20 complete、余 2 站仅网络耗时未完成加载，体验侧暂不立项；
-20 站全部可用，见上方勾选项。）
+  20 站全部可用，见上方勾选项。2026-12-31 Mac 复测：进度条修复生效（外壳
+  0.17%→0.0%、合计 0.40%→0.02%），30 标签闲置窗口 0.04% 与 Chrome 持平，
+  冷恢复 p50 0.18s、失控回收 87.5%，资源侧全部未命中，仍不立项。）
 
 - [x] **Windows 预算面板内存口径失真（2026-12-28 修复）**：
   原因：`src/rust/gc.rs` Windows `platform_private_memory` 调 `QueryWorkingSetEx`
@@ -156,7 +168,7 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
   total 3.98%（<5% ✓）、**main 1.87%**（>1% ✗，含启动首分钟后台任务，新隔离
   profile）；`pinea30` 四阶段面板偏差 7.9% / 3.6% / 3.3% / 1.0%（≤10% 全过）、
   idle150 340.1MB、冷恢复 p50 0.27s（n=25），14 项阈值 13 通过。渲染器空转已消除，
-  唯一未达标项为 main 常驻 CPU，见下条；Mac 侧同口径复测见当前跟进第 2 项（`baseline.json` macos 段数值尚未回填，仍为 2026-12-26 首测）。
+  唯一未达标项为 main 常驻 CPU，见下条；Mac 侧同口径复测见当前跟进第 2 项（2026-12-31 已完成并回填 `baseline.json` macos 段）。
 - [ ] **主进程闲置 CPU 超 1%（release main 1.22–1.87%）**：差额来自常驻后台
   tick——4s GC tick（进程树枚举 + 私有内存采样 + 预算推送）与 5s sync 本地
   差分扫描；验收主进程 `bench_win.py idle` main <1% 且不劣化 `pinea30` 四阶段。
@@ -275,7 +287,7 @@ backdrop blur）合并后在 Mac 构建，或直接 checkout
 
 **A. 基础浏览器收尾（并行，不阻塞 AI 主线）**
 1. [ ] 主进程闲置 CPU 降本（release main 1.22–1.87% > 1%，见 P0-4）：GC tick 只刷自家进程树、budget 不变不推送、预算 chip 局部更新、tick 退避与启动首分钟错峰；复测后写回报告与 baseline。
-2. [ ] Mac 侧同口径复测（待验证）：进度条修复后 `idle` 外壳 0.17% 是否同步下降 + `pinea30` 四阶段；刷新 `baseline.json` macos 段。
+2. [x] Mac 侧同口径复测（2026-12-31 完成）：进度条修复后 `idle` 外壳 UI 0.17% → 0.0%、合计 0.40% → 0.02%；`pinea30` 四阶段面板偏差 0.3%/0.0%/0.1%/0.0%、idle150 746.5MB vs Chrome 最高档 2240.7MB、恢复峰值 920.2MB、冷恢复 p50 0.18s；`pinea-runaway` 回收 87.5% vs Chrome 8.7%；14 项阈值全过，`baseline.json` macos 段已刷新（`pinea30` 首摘要等待 6s→12s 以避开启动采样时序，见 P0-4 与 `bench/README.md`）。
 3. [x] 广告拦截误杀回归（20 站登录/支付/视频开启拦截可用）+ Windows M5 回归（P2-3）。
 4. [x] Windows 实机补验：TrySuspendAsync 温存冻结、缓存配额清理、Chrome 书签/历史导入、保险库 DPAPI/Hello 解锁与保存提示链路。
 5. [ ] 按需立项（命中再修，不预做）：WKWebView 站点兼容逃生（白名单 + 系统浏览器打开）、Mac 冷存残留进程、冷恢复参数按 Mac 实测定版。
