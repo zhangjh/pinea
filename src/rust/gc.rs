@@ -199,19 +199,10 @@ fn platform_private_memory(_pid: u32, _rss_fallback: u64) -> Option<u64> {
     None
 }
 
-pub fn memory_stats() -> MemStats {
-    let mut sys = sys_mutex().lock().unwrap();
-    // `refresh_processes` does not request cmd line; renderer detection needs it.
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::new()
-            .with_memory()
-            .with_cpu()
-            .with_disk_usage()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_cmd(UpdateKind::OnlyIfNotSet),
-    );
+/// Pinea 归属的进程集合：外壳的整棵子孙树（Windows WebView2 / Linux
+/// WebKitGTK 都挂在 shell 下），加 macOS 上的基线差分（XPC 服务被 reparent
+/// 到 launchd，父链走不到它们）。只依赖进程列表与 parent，不需要重字段。
+fn pick_engine_pids(sys: &System) -> HashSet<Pid> {
     let me = Pid::from_u32(std::process::id());
     let mut picked: HashSet<Pid> = HashSet::new();
     // 1) parent-chain BFS (Windows WebView2, Linux WebKitGTK)
@@ -242,6 +233,30 @@ pub fn memory_stats() -> MemStats {
             }
         }
     }
+    picked
+}
+
+pub fn memory_stats() -> MemStats {
+    let mut sys = sys_mutex().lock().unwrap();
+    // 第一遍只要进程列表与 parent（所有字段关闭）：Windows 上 memory/cpu/
+    // disk_usage/cmd 每项都是逐进程的系统调用（GetProcessTimes、GetSystemTimes、
+    // GetProcessIoCounters、读 PEB），对整机数百个进程每 4 秒做一遍是 2026-12-28
+    // Windows 基准里主进程闲置 CPU >1% 的主要来源。这里先只做列表刷新，再用
+    // 下面的第二遍只对自家进程树取重字段。
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    let picked = pick_engine_pids(&sys);
+    // 第二遍：只有自家进程树（约 10–20 个）付重字段的代价。cmd line 用于
+    // 区分渲染进程，取一次即可（OnlyIfNotSet）；exe/disk_usage 无人读取。
+    let tree: Vec<Pid> = picked.iter().copied().collect();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&tree),
+        false,
+        ProcessRefreshKind::new()
+            .with_memory()
+            .with_cpu()
+            .with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+    let me = Pid::from_u32(std::process::id());
     let mut total: u64 = 0;
     let mut self_bytes: u64 = 0;
     let mut cpu = 0.0f32;
@@ -831,6 +846,32 @@ fn eval_probe(shell: &Shell, label: &str) -> Option<serde_json::Value> {
     }
 }
 
+/// 进程采样（以及随采样一起推送的预算事件）的节流间隔。GC 轮询本身仍是
+/// 4 秒——状态判定、探测、保险库/缓存 tick 都需要这个粒度；只是「整机进程
+/// 枚举 + 预算推送」这一块在没有任何变化时按这个间隔降频。
+const GC_SAMPLE_IDLE_MS: i64 = 15_000;
+
+fn last_sample() -> &'static Mutex<(i64, (usize, Option<String>))> {
+    static S: OnceLock<Mutex<(i64, (usize, Option<String>))>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new((0, (0, None))))
+}
+
+/// 本轮是否需要重新采样进程内存/CPU。标签集合或活跃标签变化时立即采样
+/// （新开/关闭/切换标签后面板必须马上跟上），其余情况最多 15 秒一次。
+fn sample_due(shell: &Shell, now: i64) -> bool {
+    let fp = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        (core.tabs.len(), core.active_id())
+    };
+    let mut last = last_sample().lock().unwrap();
+    if last.0 != 0 && now - last.0 < GC_SAMPLE_IDLE_MS && last.1 == fp {
+        return false;
+    }
+    *last = (now, fp);
+    true
+}
+
 pub fn spawn_gc(shell: Shell) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(4));
@@ -857,8 +898,15 @@ fn gc_tick(shell: &Shell) {
         prune_history(&core.db, days);
     }
 
-    // 1) refresh memory stats
-    let mem = memory_stats();
+    // 1) refresh memory stats（节流：无变化时 15 秒一次，见 `sample_due`）
+    let sample = sample_due(shell, now_ms());
+    let mem = if sample {
+        memory_stats()
+    } else {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        core.mem.clone()
+    };
 
     // 1.5) cache quota: measure the WebView data dir (throttled to once a
     // minute) and clear the HTTP cache once it passes `cache_quota_mb`.
@@ -1101,13 +1149,60 @@ fn gc_tick(shell: &Shell) {
         shell.set_frozen(label, true);
     }
 
-    // 4) push budget snapshot
+    // 4) push budget snapshot（采样节流为 15 秒，且与上次量化后一致时也跳过：
+    //    进程内存与 CPU 每次采样都有小幅抖动，逐轮推送只会让外壳反复重绘）
     let budget = {
         let st = shell.state();
         let core = st.0.lock().unwrap();
         build_budget(&core)
     };
-    shell.emit("budget", budget);
+    if sample && budget_worth_emitting(&budget) {
+        shell.emit("budget", budget);
+    }
+}
+
+/// 上次推送的预算指纹；只在 GC 线程里读写。
+fn last_budget_key() -> &'static Mutex<Option<String>> {
+    static K: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    K.get_or_init(|| Mutex::new(None))
+}
+
+/// 预算快照的「是否值得推送」指纹。内存按整数 MB、CPU 按 0.5%、标签闲置时长
+/// 按 5 秒桶、组估算按整数 MB 量化，使采样噪声不再触发推送；标签标题、状态、
+/// Root 标记、上限与缓存字段变化仍会照常推送。
+fn budget_key(b: &BudgetView) -> String {
+    let mut q = b.clone();
+    for v in [
+        &mut q.total_mb,
+        &mut q.self_mb,
+        &mut q.engine_mb,
+        &mut q.app_mb,
+        &mut q.tab_mb,
+        &mut q.memory_budget_mb,
+        &mut q.cache_mb,
+    ] {
+        *v = v.round();
+    }
+    q.cpu_percent = (q.cpu_percent * 2.0).round() / 2.0;
+    for t in &mut q.loaded_tabs {
+        t.idle_secs /= 5;
+    }
+    for g in &mut q.group_mem {
+        g.est_mb = g.est_mb.round();
+    }
+    serde_json::to_string(&q).unwrap_or_default()
+}
+
+/// 指纹与上次推送一致就不推送：进程内存与 CPU 每轮采样都有小幅抖动，
+/// 逐轮推送只会让外壳反复重绘。
+fn budget_worth_emitting(b: &BudgetView) -> bool {
+    let key = budget_key(b);
+    let mut last = last_budget_key().lock().unwrap();
+    if last.as_deref() == Some(key.as_str()) {
+        return false;
+    }
+    *last = Some(key);
+    true
 }
 
 #[cfg(test)]
@@ -1287,6 +1382,33 @@ mod tests {
         rt.scroll_y = 800;
         let eff = effective_idle(&core, "t1", &rt, now);
         assert!(eff < 0, "expected protection to cancel idle, got {eff}");
+    }
+
+    #[test]
+    fn budget_key_ignores_sampling_noise_but_tracks_real_changes() {
+        let (mut core, ws) = seeded_core();
+        let r1 = rt_for(&core, "t1", "live", Some("w1"));
+        core.tabs.insert("t1".into(), r1);
+        core.active.insert(ws, Some("t1".into()));
+        core.mem_budget_mb = 3072.0;
+        core.mem.total_mb = 512.0;
+        let mut b = build_budget(&core);
+
+        // 采样噪声（不到 1MB 的内存抖动、0.5% 以内的 CPU 抖动、同一个 5 秒桶
+        // 内的闲置时长）不改变指纹，避免每轮都推送。
+        let base = budget_key(&b);
+        b.total_mb += 0.4;
+        b.cpu_percent += 0.2;
+        b.loaded_tabs[0].idle_secs += 2;
+        assert_eq!(budget_key(&b), base);
+
+        // 整数 MB、标签状态与上限变化必须改变指纹。
+        b.total_mb += 1.0;
+        assert_ne!(budget_key(&b), base);
+        b.total_mb -= 1.0;
+        assert_eq!(budget_key(&b), base);
+        b.cap += 1;
+        assert_ne!(budget_key(&b), base);
     }
 
     #[test]

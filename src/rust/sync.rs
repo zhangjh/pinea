@@ -49,6 +49,9 @@ const HISTORY_SYNC_DAYS: i64 = 90;
 /// 远端拉取不做定时轮询，只在启动、配置/解锁首同步与用户手动同步时进行。
 /// 推送失败按 1 分钟起、最长 15 分钟退避。
 const BACKGROUND_TICK: std::time::Duration = std::time::Duration::from_secs(5);
+/// 未配置同步时的兜底探测间隔。设置页保存 WebDAV 配置会直接建立会话，
+/// 不需要靠这里的轮询发现；30 秒一次只为兜住运行期外部写入钥匙串包裹。
+const BACKGROUND_TICK_UNCONFIGURED: std::time::Duration = std::time::Duration::from_secs(30);
 const LOCAL_DEBOUNCE_MS: i64 = 5_000;
 const RETRY_BASE_MS: i64 = 60 * 1000;
 const RETRY_MAX_MS: i64 = 15 * 60 * 1000;
@@ -1265,7 +1268,8 @@ fn try_auto_unlock(shell: &Shell) -> bool {
     let (base_url, username, token) = {
         let st = shell.state();
         let core = st.0.lock().unwrap();
-        let _ = ensure_tables(&core.db);
+        // 未配置同步时 sync_meta 表还不存在，`meta_get` 直接返回 None；
+        // 先查这里可以省掉每 5 秒一轮的建表语句（建表只在配置/解锁路径做）。
         let Some(backend) = meta_get(&core.db, "sync_key_os_backend") else {
             return false;
         };
@@ -1554,7 +1558,18 @@ pub fn start_background(shell: Shell) {
         }
         let mut last_change_at = 0i64;
         loop {
-            std::thread::sleep(BACKGROUND_TICK);
+            // 未配置同步时不用每 5 秒醒来一次：本地差分与自动解锁都没有
+            // 可做的事情，低频兜底即可。
+            let configured = {
+                let st = shell.state();
+                let core = st.0.lock().unwrap();
+                setting_get(&core.db, "sync_base_url").is_some()
+            };
+            std::thread::sleep(if configured {
+                BACKGROUND_TICK
+            } else {
+                BACKGROUND_TICK_UNCONFIGURED
+            });
             if SESSION.lock().unwrap().is_none() {
                 // 钥匙串包裹可能在运行期被重新开启（设置页解锁会直接
                 // 建会话）；这里只做一次自动解锁重试兜底。
