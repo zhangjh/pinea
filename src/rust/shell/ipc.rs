@@ -479,7 +479,11 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
         "ai_agent_start" => {
             let goal: String = arg(a, "goal")?;
             let tab_id: Option<String> = opt_arg(a, &["tabId", "tab_id"])?;
-            json(crate::agent::start(shell, goal, tab_id)?)
+            // 续跑上下文（任务中断/结束后用户在输入框继续）；解析失败按新任务处理。
+            let resume = a
+                .get("resume")
+                .and_then(|v| serde_json::from_value::<crate::agent::Resume>(v.clone()).ok());
+            json(crate::agent::start(shell, goal, tab_id, resume)?)
         }
         "ai_agent_confirm" => {
             let task_id: String = arg(a, "taskId")?;

@@ -859,12 +859,14 @@ function installMock(page, snapshot, opts = {}) {
           };
         },
         // ---- 任务代理（P1-2） ----
-        ai_agent_start: ({ goal, tabId }) => {
+        ai_agent_start: ({ goal, tabId, resume }) => {
           if (state.aiAgentError) throw new Error(state.aiAgentError);
           if (!state.ai.enabled) throw new Error('AI 助手未启用，请先在 AI 设置中开启');
           if (!state.ai.key_configured) throw new Error('尚未配置 API Key，请先在 AI 设置中填写');
-          state.lastAgentStart = { goal, tabId };
-          return { taskId: 't-test', tabId: tabId || (activeNode() || {}).id || '' };
+          // resume 为续跑上下文：沿用其起始标签，否则绑定当前标签。
+          state.lastAgentStart = resume ? { goal, tabId, resume } : { goal, tabId };
+          const bound = resume ? resume.origin || '' : tabId || (activeNode() || {}).id || '';
+          return { taskId: 't-test', tabId: bound };
         },
         ai_agent_confirm: ({ taskId, decision }) => {
           state.lastAgentConfirm = { taskId, decision };

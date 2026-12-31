@@ -269,11 +269,18 @@ const S = {
     status: '',
     summary: '',
     error: '',
+    // 多标签任务：本次任务的标签清单（t1..tN）与当前工作标签。
+    taskTabs: [],
+    taskTabCur: '',
+    // 全局运行指针：任务静默执行时用户可能停在其他标签，靠它保留「后台在跑」的
+    // 状态、当前任务标签与待确认项（不随按标签的会话缓存切换而丢失）。
+    run: null,
     tabs: {},
     tabTasks: {},
     historyOpen: false,
     history: [],
     historyDetail: null,
+    historyStepsOpen: false,
   },
   // 手动数据清理：仅用户触发，不设自动裁剪。
   dataClean: {
@@ -2458,12 +2465,31 @@ function syncAiPanelSession() {
   const hadSession = !!S.aiPanel.sessionKey;
   const oldTabId = hadSession ? S.aiPanel.sessionKey.split('|')[0] : '';
   if (oldTabId) agentStoreTab(oldTabId);
+  // 无绑定任务（起始页发起）没有「当前标签槽」可存，切走前把运行态登记到任务
+  // 当前标签，切回来才能恢复进度。
+  const runningTab = S.agent.run && S.agent.run.tabId;
+  if (S.agent.running && runningTab) agentStoreTab(runningTab);
   S.aiPanel.sessionKey = key;
   S.aiPanel.ctx = null;
   // 任务按标签绑定，切换标签不熔断：保存旧标签进度，恢复新标签进度。
   const newTabId = key ? key.split('|')[0] : '';
   S.agent.historyDetail = null;
-  agentRestoreTab(newTabId);
+  // 运行中的任务会自己切标签（open/switch 会让任务标签变成前台标签）。这时面板
+  // 跟着任务走，不按前台标签恢复缓存，否则运行态会被冲成空白。
+  const followTask =
+    S.agent.running && !!newTabId && (S.agent.taskTabs || []).some((t) => t.tabId === newTabId);
+  if (followTask) {
+    // 恢复该任务在这个标签槽位的进度（AI 自己切标签时槽位已由 agent-tabs 登记；
+    // 用户点「查看」跳回时同样走这里）。
+    const saved = S.agent.tabs[newTabId];
+    if (saved && saved.taskId === (S.agent.run && S.agent.run.taskId)) {
+      agentRestoreTab(newTabId);
+    } else {
+      S.agent.tabId = newTabId;
+    }
+  } else {
+    agentRestoreTab(newTabId);
+  }
   if (S.agent.mode === 'task') {
     renderAgentView();
     loadAgentTabTasks(newTabId);
@@ -2534,8 +2560,33 @@ function renderMd(text, opts = {}) {
   const isBlock = (l) =>
     /^\s*```/.test(l) || /^#{1,4}\s+/.test(l) || /^\s*>\s?/.test(l) ||
     /^\s*[-*+]\s+/.test(l) || /^\s*\d+[.)]\s+/.test(l) || /^\s*(---+|\*\*\*+)\s*$/.test(l);
+  // GitHub 风格表格：表头行 + |---| 分隔行。模型常输出表格做对比，需按表格渲染。
+  const splitRow = (l) =>
+    l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  const isTableSep = (l) =>
+    /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
+  const isTableStart = (idx) =>
+    idx + 1 < lines.length && lines[idx].includes('|') && isTableSep(lines[idx + 1]);
+  const tableHtml = (head, rows) => {
+    const th = head.map((c) => `<th>${inline(c)}</th>`).join('');
+    const body = rows
+      .map((r) => `<tr>${head.map((_, j) => `<td>${inline(r[j] || '')}</td>`).join('')}</tr>`)
+      .join('');
+    return `<div class="ai-md-tablewrap"><table class="ai-md-table"><thead><tr>${th}</tr></thead><tbody>${body}</tbody></table></div>`;
+  };
   while (i < lines.length) {
     const line = lines[i];
+    if (isTableStart(i)) {
+      const head = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes('|') && !/^\s*$/.test(lines[i])) {
+        rows.push(splitRow(lines[i]));
+        i++;
+      }
+      out.push(tableHtml(head, rows));
+      continue;
+    }
     if (/^\s*```/.test(line)) {
       const buf = [];
       i++;
@@ -2578,7 +2629,9 @@ function renderMd(text, opts = {}) {
       continue;
     }
     const para = [];
-    while (i < lines.length && !/^\s*$/.test(lines[i]) && !isBlock(lines[i])) para.push(lines[i++]);
+    while (
+      i < lines.length && !/^\s*$/.test(lines[i]) && !isBlock(lines[i]) && !isTableStart(i)
+    ) para.push(lines[i++]);
     out.push(`<p>${inline(para.join('\n')).replace(/\n/g, '<br>')}</p>`);
   }
   return out.join('');
@@ -2673,6 +2726,9 @@ const AGENT_ACTION_LABEL = {
   type: '填写',
   scroll: '滚动',
   extract: '读取',
+  open: '开标签',
+  switch: '切换标签',
+  close: '关闭标签',
   ask: '需要你处理',
   done: '完成',
   fail: '失败',
@@ -2706,17 +2762,27 @@ function agentHistoryHtml() {
   if (!A.historyOpen) return '';
   if (A.historyDetail) {
     const d = A.historyDetail;
+    const task = d.task || {};
     const steps = (d.steps || []).filter((s) => s.action !== 'start' && s.action !== 'finish');
+    const stateLabel = AGENT_STATE_LABEL[task.state] || task.state || '';
+    // 默认只看结果：过程折叠起来，需要排查时再展开。
+    const showSteps = !!A.historyStepsOpen || !task.summary;
     return `<div class="ai-agent-history">
       <div class="ai-agent-hist-head">
         <button class="ai-agent-hist-link" data-action="ai-agent-history-back">‹ 列表</button>
-        <span class="ai-agent-hist-title">${esc((d.task && d.task.goal) || '历史任务')}</span>
+        <span class="ai-agent-hist-title">${esc(task.goal || '历史任务')}</span>
+        ${stateLabel ? `<span class="ai-agent-hist-state ${esc(task.state || '')}">${esc(stateLabel)}</span>` : ''}
         ${d.readOnly ? '' : '<button class="ai-agent-hist-link" data-action="ai-agent-history-resume">回到任务</button>'}
       </div>
       ${d.readOnly ? '<div class="ai-agent-readonly">只读模式 · 非绑定标签，仅可查看</div>' : ''}
-      <div class="ai-agent-steps">${steps.length
-        ? steps.map(agentLogStepHtml).join('')
-        : '<div class="ai-agent-hist-empty">无步骤记录</div>'}</div>
+      ${task.error ? `<div class="ai-agent-err">${esc(task.error)}</div>` : ''}
+      ${task.summary
+        ? `<div class="ai-agent-summary"><div class="ai-md">${renderMd(task.summary)}</div><button class="ai-agent-copy" data-action="ai-agent-copy" title="复制结果">复制</button></div>`
+        : ''}
+      ${steps.length
+        ? `<button class="ai-agent-hist-link ai-agent-hist-toggle ${showSteps ? 'on' : ''}" data-action="ai-agent-history-steps">${showSteps ? '收起过程' : `查看过程（${steps.length} 步）`}</button>
+           ${showSteps ? `<div class="ai-agent-steps">${steps.map(agentLogStepHtml).join('')}</div>` : ''}`
+        : '<div class="ai-agent-hist-empty">无步骤记录</div>'}
     </div>`;
   }
   return `<div class="ai-agent-history">
@@ -2756,25 +2822,66 @@ function agentStepStatusClass(s) {
 
 function agentStepHtml(s) {
   const label = AGENT_ACTION_LABEL[s.action] || s.action || '';
+  const tab = s.tab ? `<span class="ai-agent-tabref">${esc(s.tab)}</span>` : '';
   const target = s.name ? `「${esc(s.name)}」` : s.ref ? `[${esc(s.ref)}]` : '';
   const badge = s.permission === 'confirm' ? '<span class="ai-agent-badge">已确认</span>' : '';
   return `<div class="ai-agent-step ${agentStepStatusClass(s)}">
     <span class="ai-agent-n">${s.step || 0}</span>
     <div class="ai-agent-step-main">
-      <div class="ai-agent-line"><b>${esc(label)}</b>${target ? ` ${target}` : ''}${badge}</div>
+      <div class="ai-agent-line">${tab}<b>${esc(label)}</b>${target ? ` ${target}` : ''}${badge}</div>
       ${s.thought ? `<div class="ai-agent-thought"><div class="ai-md">${renderMd(s.thought)}</div></div>` : ''}
       ${s.detail ? `<div class="ai-agent-detail"><div class="ai-md">${renderMd(s.detail)}</div></div>` : ''}
     </div>
   </div>`;
 }
 
+/// 多标签任务：任务标签条（t1..tN），点击切到对应标签查看。
+function agentTabsHtml() {
+  const A = S.agent;
+  const list = A.taskTabs || [];
+  if (!A.running && list.length < 2) return '';
+  if (!list.length) return '';
+  return `<div class="ai-agent-tabs">${list.map((t) => `
+    <button class="ai-agent-tab ${t.tabId === A.taskTabCur ? 'on' : ''}" data-action="activate" data-id="${esc(t.tabId)}" title="${esc(t.url || '')}">
+      <span class="ai-agent-tabref">${esc(t.ref)}</span><span class="ai-agent-tabtitle">${esc(t.title || t.url || '未命名')}</span>
+    </button>`).join('')}</div>`;
+}
+
+/// 全局运行条：任务静默执行、用户停在其他标签时，仍能看到任务在跑并停止/确认。
+function agentRunBarHtml() {
+  const run = S.agent.run;
+  if (!run || !run.taskId) return '';
+  const A = S.agent;
+  const same = A.taskId === run.taskId && agentCanOperate();
+  if (same) return '';
+  const label = AGENT_ACTION_LABEL[(run.confirm && run.confirm.action) || ''] || '';
+  const target = run.confirm && run.confirm.name ? `「${esc(run.confirm.name)}」` : '';
+  const confirm = run.confirm ? `
+    <div class="ai-agent-runbar-confirm">
+      <span>需要你确认：<b>${esc(label)}</b> ${target}</span>
+      <span class="ai-agent-runbar-actions">
+        <button class="btn sm" data-action="ai-agent-global-deny">拒绝</button>
+        <button class="btn sm primary" data-action="ai-agent-global-approve">允许</button>
+      </span>
+    </div>` : '';
+  return `<div class="ai-agent-runbar">
+    <span class="ai-agent-runbar-dot"></span>
+    <span class="ai-agent-runbar-text" title="${esc(run.goal || '')}">${esc(run.status || '任务在后台运行')}</span>
+    <span class="ai-agent-runbar-actions">
+      <button class="ai-agent-hist-link" data-action="ai-agent-global-view">查看</button>
+      <button class="btn sm" data-action="ai-agent-global-stop">停止</button>
+    </span>
+  </div>${confirm}`;
+}
+
 function agentConfirmHtml(c) {
   const label = AGENT_ACTION_LABEL[c.action] || c.action || '';
+  const tab = c.tab ? `<span class="ai-agent-tabref">${esc(c.tab)}</span>` : '';
   const target = c.name ? `「${esc(c.name)}」` : c.ref ? `[${esc(c.ref)}]` : '';
   const text = c.text ? `<div class="ai-agent-detail">输入内容：${esc(String(c.text).slice(0, 200))}</div>` : '';
   return `<div class="ai-agent-confirm">
     <div class="ai-agent-confirm-title">需要你确认这一步</div>
-    <div class="ai-agent-line"><b>${esc(label)}</b>${target ? ` ${target}` : ''}</div>
+    <div class="ai-agent-line">${tab}<b>${esc(label)}</b>${target ? ` ${target}` : ''}</div>
     ${text}
     <div class="ai-agent-detail"><div class="ai-md">${renderMd(c.reason || '')}</div></div>
     <div class="ai-agent-confirm-actions">
@@ -2793,6 +2900,7 @@ function renderAgentView() {
   const oldScroll = body.querySelector('.ai-agent-scroll');
   const stick = !oldScroll || oldScroll.scrollHeight - oldScroll.scrollTop - oldScroll.clientHeight < 60;
   body.innerHTML = `
+    ${agentRunBarHtml()}
     <div class="ai-agent-scroll">
       <div class="ai-agent-bar">
         ${A.status ? `<span class="ai-agent-status">${esc(A.status)}</span>` : '<span></span>'}
@@ -2803,18 +2911,21 @@ function renderAgentView() {
         <span class="ai-agent-hist-meta"><span class="ai-agent-hist-state ${esc(recent.state)}">${esc(AGENT_STATE_LABEL[recent.state] || recent.state)}</span> · <button class="ai-agent-hist-link" data-action="ai-agent-history-task" data-task-id="${esc(recent.taskId)}">查看</button></span>
       </div>` : ''}
       ${agentHistoryHtml()}
+      ${agentTabsHtml()}
       ${A.error ? `<div class="ai-agent-err">${esc(A.error)}</div>` : ''}
       ${A.confirm ? agentConfirmHtml(A.confirm) : ''}
       <div class="ai-agent-steps">${A.steps.map(agentStepHtml).join('')}</div>
       ${A.summary ? `<div class="ai-agent-summary"><div class="ai-md">${renderMd(A.summary)}</div><button class="ai-agent-copy" data-action="ai-agent-copy" title="复制结果">复制</button></div>` : ''}
     </div>
     <div class="ai-agent-goal">
-      <textarea id="ai-agent-goal" rows="2" spellcheck="false" placeholder="描述任务目标，例如：在当前页把价格最低的套餐加入购物车" ${A.running ? 'disabled' : ''}>${esc(A.goal)}</textarea>
+      <textarea id="ai-agent-goal" rows="2" spellcheck="false" placeholder="${A.taskId && !A.running ? '输入继续指令，例如：继续 / 换个网站再试 / 只保留价格' : '描述任务目标，例如：在当前页把价格最低的套餐加入购物车'}" ${A.running ? 'disabled' : ''}>${esc(A.goal)}</textarea>
       <div class="ai-agent-row">
-        <span class="ai-agent-note">${esc(hint || '单标签执行 · 付款/提交/删除前会停下确认')}</span>
+        <span class="ai-agent-note">${esc(hint || (A.taskId && !A.running ? '任务已结束 · 输入补充要求可继续同一任务' : '多标签执行 · 需要时自己开标签 · 付款/提交/删除前会停下确认'))}</span>
         ${A.running
           ? '<button class="btn sm" data-action="ai-agent-stop">停止</button>'
-          : `<button class="btn sm primary" data-action="ai-agent-run" ${hint ? 'disabled' : ''}>开始执行</button>`}
+          : A.taskId
+            ? `<button class="btn sm" data-action="ai-agent-new">新任务</button><button class="btn sm primary" data-action="ai-agent-run" ${hint ? 'disabled' : ''}>继续执行</button>`
+            : `<button class="btn sm primary" data-action="ai-agent-run" ${hint ? 'disabled' : ''}>开始执行</button>`}
       </div>
     </div>
   `;
@@ -2854,9 +2965,10 @@ function activeTabId() {
 
 function agentBlankState(tabId = '') {
   return {
-    taskId: '', goal: '', tabId,
+    taskId: '', goal: '', taskGoal: '', tabId,
     running: false, waiting: false, steps: [], confirm: null,
     status: '', summary: '', error: '',
+    taskTabs: [], taskTabCur: '',
   };
 }
 
@@ -2864,16 +2976,22 @@ function agentStoreTab(tabId) {
   if (!tabId) return;
   const A = S.agent;
   A.tabs[tabId] = {
-    taskId: A.taskId, goal: A.goal, running: A.running, waiting: A.waiting,
+    taskId: A.taskId, goal: A.goal, taskGoal: A.taskGoal,
+    running: A.running, waiting: A.waiting,
     steps: A.steps, confirm: A.confirm, status: A.status, summary: A.summary, error: A.error,
+    taskTabs: A.taskTabs, taskTabCur: A.taskTabCur,
   };
 }
 
 function agentRestoreTab(tabId) {
   const A = S.agent;
+  // 统一按标签隔离：切到哪个标签就恢复该标签自己的视图。无绑定任务的运行态由
+  // 全局运行条（S.agent.run）和任务标签槽位兜住，不在这里特殊保持，否则从首页
+  // 发起的任务切走后面板会一直沿用运行态、永远看不到全局运行条。
   const saved = A.tabs[tabId] || agentBlankState(tabId);
   A.taskId = saved.taskId;
   A.goal = saved.goal;
+  A.taskGoal = saved.taskGoal || '';
   A.running = saved.running;
   A.waiting = saved.waiting;
   A.steps = saved.steps;
@@ -2881,6 +2999,8 @@ function agentRestoreTab(tabId) {
   A.status = saved.status;
   A.summary = saved.summary;
   A.error = saved.error;
+  A.taskTabs = saved.taskTabs || [];
+  A.taskTabCur = saved.taskTabCur || '';
   A.tabId = tabId || '';
 }
 
@@ -2920,6 +3040,8 @@ async function openAgentHistoryTask(taskId) {
     const d = await invoke('ai_agent_task_detail', { taskId });
     const bound = d && d.task ? d.task.tabId : '';
     A.historyDetail = Object.assign({}, d, { readOnly: !bound || bound !== activeTabId() });
+    // 每次打开都先看结果，过程默认折叠。
+    A.historyStepsOpen = false;
   } catch (e) {
     A.error = String(e && e.message ? e.message : e);
   }
@@ -2929,22 +3051,39 @@ async function openAgentHistoryTask(taskId) {
 function agentTabForTask(taskId) {
   const A = S.agent;
   if (!taskId) return '';
-  // 运行事件可能早于 ai_agent_start 返回到达，此时把 taskId 补到当前标签运行态。
-  if (A.running && !A.taskId && A.tabId) {
+  // 运行事件可能早于 ai_agent_start 返回到达，此时把 taskId 补到当前运行态
+  // （含无绑定任务：没有起始标签也能补上）。
+  if (A.running && !A.taskId) {
     A.taskId = taskId;
-    if (A.tabs[A.tabId]) A.tabs[A.tabId].taskId = taskId;
+    if (A.tabId && A.tabs[A.tabId]) A.tabs[A.tabId].taskId = taskId;
   }
   if (A.taskId === taskId && A.tabId) return A.tabId;
+  // 面板当前展示的就是这个无绑定任务（没有归属标签）：事件留在当前视图，别被
+  // 转发到任务标签的缓存槽，否则面板会一直停在"正在读取页面并规划…"。
+  if (A.taskId === taskId) return '';
   for (const [tabId, t] of Object.entries(A.tabs)) {
     if (t.taskId === taskId) return tabId;
   }
   return '';
 }
 
+/// 事件与全局运行指针的对应：事件可能早于 ai_agent_start 返回，首个事件补上
+/// taskId；之后只认同一个任务，避免旧事件污染新任务。
+function agentRunFor(taskId) {
+  const run = S.agent.run;
+  if (!run || !taskId) return null;
+  if (!run.taskId) {
+    run.taskId = taskId;
+    return run;
+  }
+  return run.taskId === taskId ? run : null;
+}
+
 function agentEventTarget(taskId) {
   const tabId = agentTabForTask(taskId);
-  if (!tabId) return null;
   const A = S.agent;
+  // 无绑定任务：没有归属标签，事件始终落到当前视图（跨标签保持可见）。
+  if (!tabId) return A.taskId === taskId ? A : null;
   if (tabId === activeTabId()) {
     if (A.tabId !== tabId) agentRestoreTab(tabId);
     return A;
@@ -2976,8 +3115,16 @@ function agentStatusText(state, step) {
 
 function onAgentStep(p) {
   if (!p) return;
+  const run = agentRunFor(p.taskId);
+  if (run) {
+    run.status = agentStatusText('running', p.step);
+    run.confirm = null;
+  }
   const t = agentEventTarget(p.taskId);
-  if (!t) return;
+  if (!t) {
+    renderAgentView();
+    return;
+  }
   const i = t.steps.findIndex((s) => s.step === p.step);
   if (i >= 0) t.steps[i] = p;
   else t.steps.push(p);
@@ -2988,8 +3135,17 @@ function onAgentStep(p) {
 
 function onAgentConfirm(p) {
   if (!p) return;
+  const run = agentRunFor(p.taskId);
+  if (run) {
+    run.confirm = p;
+    run.status = '等待你确认';
+  }
   const t = agentEventTarget(p.taskId);
-  if (!t) return;
+  if (!t) {
+    // 用户停在别的标签：只在全局运行条上给出确认入口。
+    renderAgentView();
+    return;
+  }
   t.confirm = p;
   t.waiting = true;
   t.status = agentStatusText('waiting', p.step);
@@ -2998,10 +3154,23 @@ function onAgentConfirm(p) {
 
 function onAgentState(p) {
   if (!p) return;
-  const t = agentEventTarget(p.taskId);
-  if (!t) return;
   const state = String(p.state || '');
   const terminal = ['done', 'failed', 'cancelled', 'denied', 'ask'].includes(state);
+  // 全局运行指针同步：终局清空，其余更新状态/确认，保证用户停在别的标签时
+  // 全局运行条仍准确。
+  const run = agentRunFor(p.taskId);
+  if (run) {
+    if (terminal) S.agent.run = null;
+    else {
+      run.status = agentStatusText(state, p.step);
+      if (state !== 'waiting') run.confirm = null;
+    }
+  }
+  const t = agentEventTarget(p.taskId);
+  if (!t) {
+    renderAgentView();
+    return;
+  }
   if (terminal) {
     t.running = false;
     t.waiting = false;
@@ -3016,46 +3185,104 @@ function onAgentState(p) {
   renderAgentView();
 }
 
+function onAgentTabs(p) {
+  if (!p) return;
+  const run = agentRunFor(p.taskId);
+  if (run && p.current) run.tabId = String(p.current);
+  const t = agentEventTarget(p.taskId);
+  if (!t) {
+    renderAgentView();
+    return;
+  }
+  t.taskTabs = Array.isArray(p.tabs) ? p.tabs : [];
+  t.taskTabCur = String(p.current || '');
+  // 运行中的任务：把运行态也登记到「当前任务标签」槽位，这样 Agent 切标签
+  // （前台标签随之变化）后面板仍能恢复出同一任务的进度。
+  if (t === S.agent && t.running && t.taskTabCur) agentStoreTab(t.taskTabCur);
+  renderAgentView();
+}
+
 function agentCanOperate() {
   const A = S.agent;
-  return !!A.tabId && A.tabId === activeTabId();
+  if (!A.taskId) return false;
+  // 无绑定任务（没有起始标签）在任何标签下都可停止/确认。
+  if (!A.tabId) return true;
+  return A.tabId === activeTabId();
 }
 
 async function runAgentTask() {
   if (S.agent.running) return;
-  const goal = String(S.agent.goal || '').trim();
-  if (!goal) {
-    S.agent.error = '请先输入任务目标';
+  const A = S.agent;
+  const input = String(A.goal || '').trim();
+  // 任务已结束（完成/中断/失败）后再提交 = 继续同一任务：带上原目标、任务标签
+  // 与已完成步骤，让模型从中断处接着做，而不是当成一个全新任务重来。
+  const resuming = !!A.taskId && A.steps.length > 0;
+  const baseGoal = resuming ? String(A.taskGoal || input).trim() : input;
+  if (!baseGoal) {
+    A.error = '请先输入任务目标';
     renderAgentView();
     return;
   }
   if (!aiPanelReady()) {
-    S.agent.error = aiPanelStatusHint();
+    A.error = aiPanelStatusHint();
     renderAgentView();
     return;
   }
+  // 起始标签可有可无：空白起始页/没有活动标签时发起「无绑定任务」，
+  // 由模型自己 open 出任务标签。
   const active = activeNode();
-  if (!active) {
-    S.agent.error = '没有打开的标签页，无法执行任务';
-    renderAgentView();
-    return;
+  let resume = null;
+  if (resuming) {    resume = {
+      origin: A.tabId || '',
+      current: A.taskTabCur || '',
+      tabs: (A.taskTabs || []).map((t) => ({ tabId: t.tabId, title: t.title || '', url: t.url || '' })),
+      steps: A.steps.slice(-8).map((s) => ({
+        step: s.step, action: s.action, tab: s.tab || '', ref: s.ref || '',
+        name: s.name || '', status: s.status || '', detail: String(s.detail || '').slice(0, 1200),
+      })),
+      note: input === baseGoal ? '' : input,
+    };
+    // 续跑保留步骤与标签清单，只重置本轮运行态。
+    A.historyOpen = false;
+    A.confirm = null;
+    A.waiting = false;
+    A.error = '';
+    A.summary = '';
+    A.status = agentStatusText('running', 0);
+    A.running = true;
+    A.goal = '';
+  } else {
+    agentReset();
+    A.historyOpen = false;
+    A.goal = baseGoal;
+    A.taskGoal = baseGoal;
+    A.tabId = active ? active.id : '';
+    A.running = true;
+    A.status = agentStatusText('running', 0);
+    if (active) agentStoreTab(active.id);
   }
-  agentReset();
-  S.agent.historyOpen = false;
-  S.agent.goal = goal;
-  S.agent.tabId = active.id;
-  S.agent.running = true;
-  S.agent.status = agentStatusText('running', 0);
-  agentStoreTab(active.id);
+  // 全局运行指针：任务静默执行时用户可能切走，靠它显示「后台运行」条与确认入口。
+  A.run = {
+    taskId: '',
+    goal: baseGoal,
+    tabId: resuming ? A.tabId || '' : active ? active.id : '',
+    status: agentStatusText('running', 0),
+    confirm: null,
+  };
   renderAgentView();
   try {
-    const res = await invoke('ai_agent_start', { goal, tabId: active.id });
-    S.agent.taskId = (res && res.taskId) || '';
-    agentStoreTab(active.id);
+    const args = { goal: baseGoal, tabId: resuming ? null : active ? active.id : null };
+    if (resume) args.resume = resume;
+    const res = await invoke('ai_agent_start', args);
+    A.taskId = (res && res.taskId) || '';
+    if (res && res.tabId) A.tabId = res.tabId;
+    if (A.run && !A.run.taskId) A.run.taskId = A.taskId;
+    if (active) agentStoreTab(active.id);
   } catch (e) {
-    S.agent.running = false;
-    S.agent.error = String(e && e.message ? e.message : e);
-    agentStoreTab(active.id);
+    A.running = false;
+    A.run = null;
+    A.error = String(e && e.message ? e.message : e);
+    if (active) agentStoreTab(active.id);
   }
   renderAgentView();
 }
@@ -3066,6 +3293,7 @@ async function answerAgentConfirm(allow) {
   if (!c) return;
   S.agent.confirm = null;
   S.agent.waiting = false;
+  if (S.agent.run) S.agent.run.confirm = null;
   S.agent.status = allow ? '已允许，继续执行…' : '已拒绝，任务结束';
   agentStoreTab(S.agent.tabId);
   renderAgentView();
@@ -3082,6 +3310,7 @@ async function stopAgentTask() {
   if (!agentCanOperate()) return;
   if (!S.agent.running && !S.agent.taskId) return;
   S.agent.status = '正在停止…';
+  if (S.agent.run) S.agent.run.status = '正在停止…';
   S.agent.confirm = null;
   S.agent.waiting = false;
   agentStoreTab(S.agent.tabId);
@@ -6149,19 +6378,70 @@ async function handleAction(action, el, e) {
     case 'ai-agent-deny':
       await answerAgentConfirm(false);
       break;
-    case 'ai-agent-copy':
-      if (S.agent.summary && await copyText(S.agent.summary)) toast('success', '已复制', '');
+    case 'ai-agent-copy': {
+      // 历史详情里的「复制」复制该历史任务的执行结果，其余复制当前任务结果。
+      const d = S.agent.historyDetail;
+      const text = (d && d.task && d.task.summary) || S.agent.summary;
+      if (text && await copyText(text)) toast('success', '已复制', '');
       break;
+    }
+    case 'ai-agent-new':
+      agentReset();
+      S.agent.historyOpen = false;
+      renderAgentView();
+      break;
+    case 'ai-agent-global-view': {
+      // 跳到任务当前标签：切过去后该任务的槽位会恢复出运行态。
+      const run = S.agent.run;
+      if (run && run.tabId) setSnapshot(await invoke('activate_tab', { id: run.tabId }));
+      break;
+    }
+    case 'ai-agent-global-stop': {
+      const run = S.agent.run;
+      if (!run || !run.taskId) break;
+      run.status = '正在停止…';
+      renderAgentView();
+      try {
+        await invoke('ai_agent_cancel', { taskId: run.taskId });
+      } catch (err) {
+        toast('error', '停止失败', String(err && err.message ? err.message : err));
+      }
+      break;
+    }
+    case 'ai-agent-global-approve':
+    case 'ai-agent-global-deny': {
+      const run = S.agent.run;
+      if (!run || !run.taskId || !run.confirm) break;
+      const allow = action === 'ai-agent-global-approve';
+      run.confirm = null;
+      run.status = allow ? '已允许，继续执行…' : '已拒绝，任务结束';
+      renderAgentView();
+      try {
+        await invoke('ai_agent_confirm', {
+          taskId: run.taskId,
+          decision: allow ? 'approve' : 'deny',
+        });
+      } catch (err) {
+        toast('error', '确认失败', String(err && err.message ? err.message : err));
+      }
+      break;
+    }
     case 'ai-agent-history':
       await toggleAgentHistory();
       break;
     case 'ai-agent-history-close':
       S.agent.historyOpen = false;
       S.agent.historyDetail = null;
+      S.agent.historyStepsOpen = false;
+      renderAgentView();
+      break;
+    case 'ai-agent-history-steps':
+      S.agent.historyStepsOpen = !S.agent.historyStepsOpen;
       renderAgentView();
       break;
     case 'ai-agent-history-back':
       S.agent.historyDetail = null;
+      S.agent.historyStepsOpen = false;
       renderAgentView();
       break;
     case 'ai-agent-history-task':
@@ -6992,6 +7272,7 @@ async function boot() {
   await listen('agent-step', (e) => onAgentStep(e.payload));
   await listen('agent-confirm', (e) => onAgentConfirm(e.payload));
   await listen('agent-state', (e) => onAgentState(e.payload));
+  await listen('agent-tabs', (e) => onAgentTabs(e.payload));
   await listen('ai-action', async (e) => {
     const p = e.payload || {};
     if (!p.action || !p.text) return;

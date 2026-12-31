@@ -2269,6 +2269,13 @@ body.ai-resizing, body.ai-resizing * { cursor: ew-resize !important; }
   color: var(--muted);
 }
 .ai-md-hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+/* 任务/问答结果里的 Markdown 表格：窄面板下横向滚动，单元格不换行挤压。 */
+.ai-md-tablewrap { margin: 6px 0; overflow-x: auto; }
+.ai-md-table { width: 100%; border-collapse: collapse; font-size: 11.5px; line-height: 1.45; }
+.ai-md-table th, .ai-md-table td { padding: 4px 7px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.ai-md-table th { font-weight: 650; background: rgba(127, 127, 127, 0.08); white-space: nowrap; }
+.ai-md-table td { word-break: break-word; }
+.ai-md-table tbody tr:nth-child(even) td { background: rgba(127, 127, 127, 0.04); }
 .ai-md-pre {
   margin: 6px 0;
   padding: 8px 10px;
@@ -2573,9 +2580,18 @@ body.ai-resizing, body.ai-resizing * { cursor: ew-resize !important; }
 .ai-agent-confirm-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 4px; }
 .ai-agent-confirm-actions .btn { height: 26px; padding: 0 12px; font-size: 11.5px; border-radius: 8px; }
 .ai-agent-bar { flex: none; display: flex; align-items: center; gap: 8px; min-height: 20px; }
+/* 全局运行条：任务静默执行时，用户停在其他标签也能看到进度并停止/确认。 */
+.ai-agent-runbar { flex: none; display: flex; align-items: center; gap: 8px; padding: 5px 9px; margin-bottom: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.ai-agent-runbar-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pine); animation: ai-pulse 1.4s ease-in-out infinite; }
+.ai-agent-runbar-text { flex: 1; min-width: 0; font-size: 11.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-agent-runbar-actions { flex: none; display: flex; align-items: center; gap: 6px; }
+.ai-agent-runbar-confirm { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; margin-bottom: 6px; border: 1px solid var(--warn, #c98a1e); border-radius: 8px; background: color-mix(in srgb, var(--warn, #c98a1e) 8%, transparent); font-size: 11.5px; color: var(--ink); }
+@keyframes ai-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .ai-agent-bar .ai-agent-status { flex: 1; min-width: 0; }
 .ai-agent-hist-link { flex: none; border: 0; background: transparent; color: var(--pine); font-size: 11.5px; cursor: pointer; padding: 1px 2px; }
 .ai-agent-hist-link:hover { text-decoration: underline; }
+.ai-agent-hist-toggle { align-self: flex-start; padding: 2px 0; color: var(--muted); }
+.ai-agent-hist-toggle:hover { color: var(--pine); }
 .ai-agent-history { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
 .ai-agent-hist-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ai-agent-hist-title { flex: 1; min-width: 0; font-size: 11.5px; font-weight: 650; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2596,3 +2612,19 @@ body.ai-resizing, body.ai-resizing * { cursor: ew-resize !important; }
 .ai-agent-recent { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .ai-agent-recent .ai-agent-hist-goal { flex: 1; min-width: 0; }
 .ai-agent-recent .ai-agent-hist-meta { flex: none; display: flex; align-items: center; gap: 4px; }
+/* 多标签任务：任务标签条与步骤里的标签编号徽标。 */
+.ai-agent-tabs { flex: none; display: flex; flex-wrap: wrap; gap: 4px; }
+.ai-agent-tab {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+  padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--muted); font: inherit; font-size: 11px;
+  cursor: pointer; user-select: none;
+}
+.ai-agent-tab:hover { border-color: var(--pine); color: var(--ink); }
+.ai-agent-tab.on { border-color: var(--pine); color: var(--ink); background: rgba(45, 106, 79, 0.08); }
+.ai-agent-tabtitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
+.ai-agent-tabref {
+  flex: none; margin-right: 4px; padding: 0 4px; border-radius: 4px;
+  background: var(--paper); color: var(--faint); font-size: 10px; line-height: 15px;
+}
+.ai-agent-tab .ai-agent-tabref { margin-right: 0; }

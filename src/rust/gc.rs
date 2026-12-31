@@ -566,6 +566,12 @@ pub fn root_reason(core: &Core, id: &str, rt: &Runtime, active: Option<&str>, wl
     if active == Some(id) {
         return Some("当前标签".into());
     }
+    // 任务代理正在操作的标签：模型每一步都要读快照/执行动作，被冷存会让
+    // 下一步直接失败。只保护「当前工作标签」，其余任务标签照常受预算回收，
+    // 切回时按冷恢复路径重建，避免任务开很多标签时把内存预算顶穿。
+    if crate::agent::is_work_tab(id) {
+        return Some("任务执行中".into());
+    }
     if rt.incognito {
         // Windows only: the keeper webview holds the InPrivate profile for
         // the session; cold-storing it would clear the login state.

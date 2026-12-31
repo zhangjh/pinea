@@ -2007,6 +2007,101 @@ pub fn preload_tab(shell: &Shell, id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Agent 新建标签的落点分组名：多标签任务打开的页面统一落在当前工作区的
+/// 「AI 任务」组，任务结束后保留供用户审阅（近似沙盒落点，不单独建工作区）。
+pub const AGENT_GROUP_NAME: &str = "AI 任务";
+
+/// 取（必要时创建）当前工作区的「AI 任务」分组；无痕工作区没有分组，返回 None。
+pub fn agent_group_id(shell: &Shell) -> Option<String> {
+    let st = shell.state();
+    let core = st.0.lock().unwrap();
+    let ws = core.workspace.clone();
+    if ws == INCOGNITO_WS {
+        return None;
+    }
+    let found: Option<String> = core
+        .db
+        .query_row(
+            "SELECT id FROM groups WHERE workspace_id = ?1 AND name = ?2 AND kind = 'custom' LIMIT 1",
+            params![ws, AGENT_GROUP_NAME],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if found.is_some() {
+        return found;
+    }
+    let sort: i64 = core
+        .db
+        .query_row(
+            "SELECT COALESCE(MAX(sort), 0) + 1 FROM groups WHERE workspace_id = ?1 AND kind = 'custom'",
+            params![ws],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    let id = new_id("g");
+    core.db
+        .execute(
+            "INSERT INTO groups (id, workspace_id, name, kind, sort, collapsed, created_at) \
+             VALUES (?1, ?2, ?3, 'custom', ?4, 0, ?5)",
+            params![id, ws, AGENT_GROUP_NAME, sort.clamp(1, 900), now_ms()],
+        )
+        .ok()?;
+    Some(id)
+}
+
+/// 任务代理开标签：节点落在指定分组（默认「AI 任务」组）并隐藏预加载。
+/// 是否切到前台由任务层决定——它先把新标签登记进任务标签清单（`agent-tabs`），
+/// 再 `activate_tab_internal`，这样外壳面板能跟着任务走而不会被标签切换冲掉。
+pub fn open_task_url(
+    shell: &Shell,
+    raw: &str,
+    group_id: Option<String>,
+) -> Result<String, String> {
+    let resolved = {
+        let st = shell.state();
+        let core = st.0.lock().unwrap();
+        let engine = get_setting(&core.db, "search_engine").unwrap_or_else(|| "bing".into());
+        resolve_input(raw, &engine).ok_or_else(|| "地址为空".to_string())?
+    };
+    let id = {
+        let st = shell.state();
+        let mut core = st.0.lock().unwrap();
+        if core.in_incognito() {
+            return Err("无痕工作区不支持后台开标签".into());
+        }
+        let ws = core.workspace.clone();
+        let norm = normalize_url(&resolved);
+        let found: Option<String> = core
+            .db
+            .query_row(
+                "SELECT id FROM nodes WHERE workspace_id = ?1 AND profile = 'default' AND norm_url = ?2 \
+                 AND state != 'archived' AND kind != 'folder' LIMIT 1",
+                params![ws, norm],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match found {
+            Some(fid) => fid,
+            None => {
+                let opts = OpenOpts {
+                    group_id,
+                    force_new: true,
+                    force_normal: true,
+                    ..Default::default()
+                };
+                insert_node_locked(&mut core, &ws, &resolved, &norm, &opts, now_ms())?
+            }
+        }
+    };
+    let _ = preload_tab(shell, &id);
+    emit_state(shell);
+    Ok(id)
+}
+
 pub fn new_tab_internal(shell: &Shell) -> Result<Snapshot, String> {
     let now = now_ms();
     let (hide, ws) = {
