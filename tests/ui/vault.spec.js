@@ -638,3 +638,110 @@ test.describe('密码保险库 · 页面内右上角保存提示', () => {
       .toContainEqual(expect.objectContaining({ t: 'save', token: 'vs_3', action: 'dismiss' }));
   });
 });
+
+test.describe('密码保险库 · 同源 iframe 登录表单（阿里云邮箱等）', () => {
+  const path = require('path');
+  const fs = require('fs');
+  const AUTOFILL_JS = path.join(__dirname, '../../src/rust/vault/autofill.js');
+
+  const FRAME_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Frame Login</title></head>
+<body><form id="lf" action="/welcome.html" method="get"
+  onsubmit="event.preventDefault(); window.__submitted=(window.__submitted||0)+1;
+    setTimeout(function(){ var p=document.querySelector('#fp'); if(p) p.remove(); }, 150);">
+<input id="fu" type="text" autocomplete="username">
+<input id="fp" type="password" autocomplete="current-password">
+<button id="fb" type="submit">Sign in</button>
+</form></body></html>`;
+
+  const topHtml = (src) => `<!doctype html><html><head><meta charset="utf-8"><title>Iframe Fixture</title></head>
+<body style="margin:0"><iframe id="login-frame" src="${src}" style="width:420px;height:240px;border:0"></iframe></body></html>`;
+
+  async function bootIframePage(page, opts = {}) {
+    const src = opts.crossOrigin ? 'http://localhost:4173/vault-frame-fixture.html' : '/vault-frame-fixture.html';
+    await page.route('**/vault-iframe-fixture.html', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: topHtml(src) })
+    );
+    await page.route('**/vault-frame-fixture.html', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: FRAME_HTML })
+    );
+    const scriptSrc = fs.readFileSync(AUTOFILL_JS, 'utf8');
+    await page.addInitScript({
+      content: `
+        Object.defineProperty(navigator, 'userAgent', { get: () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0' });
+        window.open = function (url) {
+          url = String(url || '');
+          const prefix = 'pinea-bridge://vault?d=';
+          if (url.indexOf(prefix) !== 0) return null;
+          try {
+            (window.__bridge = window.__bridge || []).push(JSON.parse(decodeURIComponent(url.slice(prefix.length))));
+          } catch (e) {}
+          return null;
+        };
+      `,
+    });
+    await page.addInitScript({ content: scriptSrc });
+    await page.goto('http://127.0.0.1:4173/vault-iframe-fixture.html');
+    await page.waitForFunction(() => !!window.__qzVault);
+    const frame = page.frame({ url: /vault-frame-fixture\.html/ });
+    await frame.waitForSelector('#fp');
+    // 顶层脚本按 600ms 周期发现并挂载同源子框架。
+    await page.waitForTimeout(900);
+    return frame;
+  }
+
+  test('子框架内聚焦触发查询并可在顶层展示下拉，手动填充写回子框架表单', async ({ page }) => {
+    const frame = await bootIframePage(page);
+    await frame.locator('#fp').click();
+    await expect
+      .poll(() => page.evaluate(() => (window.__bridge || []).filter((m) => m.t === 'q').length))
+      .toBeGreaterThan(0);
+
+    const qid = await page.evaluate(() => (window.__bridge || []).filter((m) => m.t === 'q').pop().id);
+    await page.evaluate(
+      (id) =>
+        window.__qzVault.receive(id, {
+          entries: [{ id: 've-1', domain: 'qiye.aliyun.com', username: 'alice' }],
+        }),
+      qid
+    );
+    // 下拉宿主节点渲染在顶层文档，而不是子框架文档里。
+    await expect
+      .poll(() => page.evaluate(() => document.querySelectorAll('[data-pinea-vault="1"]').length))
+      .toBe(1);
+
+    const ok = await page.evaluate(() =>
+      window.__qzVault.fillNow([
+        { id: 've-1', domain: 'qiye.aliyun.com', username: 'alice', password: 'pw-from-vault' },
+      ])
+    );
+    expect(ok).toBe(true);
+    await expect(frame.locator('#fu')).toHaveValue('alice');
+    await expect(frame.locator('#fp')).toHaveValue('pw-from-vault');
+  });
+
+  test('子框架内提交登录回传凭据，登录成功后发出 login-ok', async ({ page }) => {
+    const frame = await bootIframePage(page);
+    await frame.locator('#fu').fill('alice');
+    await frame.locator('#fp').fill('secret-9');
+    await page.evaluate(() => { window.__bridge = []; });
+    await frame.locator('#fb').click();
+
+    await expect
+      .poll(() => page.evaluate(() => window.__bridge || []))
+      .toContainEqual(expect.objectContaining({ t: 'cred', u: 'alice', p: 'secret-9' }));
+    // 模拟登录成功后子框架卸载密码框（未发生顶层导航）。
+    await expect
+      .poll(() => page.evaluate(() => window.__bridge || []))
+      .toContainEqual(expect.objectContaining({ t: 'login-ok' }));
+  });
+
+  test('跨源 iframe 内的登录表单不触发任何凭据采集或查询', async ({ page }) => {
+    const frame = await bootIframePage(page, { crossOrigin: true });
+    await frame.locator('#fu').fill('alice');
+    await frame.locator('#fp').fill('secret-9');
+    await frame.locator('#fp').click();
+    await frame.locator('#fb').click();
+    await page.waitForTimeout(1200);
+    expect(await page.evaluate(() => (window.__bridge || []).length)).toBe(0);
+  });
+});

@@ -20,16 +20,98 @@
     } catch (e) {}
   };
   const isInput = (el) => !!el && el.tagName === 'INPUT';
+
+  /* ---------- same-origin subframe support ---------- */
+  // 登录表单常被放在同源 iframe 里（例如阿里云企业邮箱的登录面板）。
+  // 脚本只在顶层文档运行，通过同源 contentDocument 读取/监听子框架的表单；
+  // 跨源 iframe 的 contentDocument 不可访问，自然被隔离在外，凭据不会外泄。
+  const docs = new Set([document]);
+  const boundDocs = new WeakSet();
+  const trackedFrames = new WeakSet();
+
+  const docAlive = (d) => {
+    if (d === document) return true;
+    try {
+      const w = d.defaultView;
+      const fe = w && w.frameElement;
+      return !!(d.documentElement && fe && fe.isConnected && fe.contentDocument === d);
+    } catch (e) { return false; }
+  };
+  const eachDoc = () => {
+    const list = [];
+    for (const d of Array.from(docs)) {
+      if (docAlive(d)) list.push(d);
+      else docs.delete(d);
+    }
+    return list;
+  };
+  function scanFrames() {
+    for (const d of eachDoc()) {
+      let frames = [];
+      try { frames = Array.from(d.querySelectorAll('iframe,frame')); } catch (e) { continue; }
+      for (const fe of frames) {
+        try {
+          if (!trackedFrames.has(fe)) {
+            trackedFrames.add(fe);
+            fe.addEventListener('load', () => { scanFrames(); });
+          }
+          const cd = fe.contentDocument;
+          if (!cd || !cd.documentElement) continue;
+          if (!docs.has(cd)) { docs.add(cd); bindDoc(cd); }
+        } catch (e) {}
+      }
+    }
+  }
+  const styleOf = (el) => {
+    const w = el && el.ownerDocument && el.ownerDocument.defaultView;
+    return (w || window).getComputedStyle(el);
+  };
   const visible = (el) => {
     if (!el || el.disabled || el.readOnly) return false;
     try {
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return false;
-      const s = getComputedStyle(el);
-      return s.visibility !== 'hidden' && s.display !== 'none';
+      const s = styleOf(el);
+      if (s.visibility === 'hidden' || s.display === 'none') return false;
+      // 子框架里的元素还要求所在的 iframe 自身可见。
+      let d = el.ownerDocument;
+      while (d && d !== document) {
+        const fe = d.defaultView && d.defaultView.frameElement;
+        if (!fe) return false;
+        const fr = fe.getBoundingClientRect();
+        if (fr.width <= 0 || fr.height <= 0) return false;
+        const fs = styleOf(fe);
+        if (fs.visibility === 'hidden' || fs.display === 'none') return false;
+        d = fe.ownerDocument;
+      }
+      return true;
     } catch (e) { return false; }
   };
-  const visiblePasswords = () => Array.from(document.querySelectorAll('input[type="password"]')).filter(visible);
+  const visiblePasswords = () => {
+    const out = [];
+    for (const d of eachDoc()) {
+      try {
+        for (const el of d.querySelectorAll('input[type="password"]')) {
+          if (visible(el)) out.push(el);
+        }
+      } catch (e) {}
+    }
+    return out;
+  };
+  // 子框架内元素的视口坐标 → 顶层视口坐标（下拉菜单渲染在顶层文档）。
+  function frameOffset(doc) {
+    let x = 0, y = 0, d = doc, guard = 0;
+    while (d && d !== document && guard++ < 8) {
+      let fe = null;
+      try { fe = d.defaultView && d.defaultView.frameElement; } catch (e) { fe = null; }
+      if (!fe) break;
+      const r = fe.getBoundingClientRect();
+      x += r.left + (fe.clientLeft || 0);
+      y += r.top + (fe.clientTop || 0);
+      d = fe.ownerDocument;
+    }
+    return { x, y };
+  }
   const isNewPassword = (el) => ((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase().indexOf('new-password') !== -1;
 
   /* ---------- cross-document credential handoff ---------- */
@@ -71,7 +153,7 @@
   }, true);
 
   function findUserField(pw) {
-    const scope = (pw.form || pw.closest('form') || document);
+    const scope = (pw.form || pw.closest('form') || pw.ownerDocument || document);
     const inputs = Array.from(scope.querySelectorAll('input'));
     const idx = inputs.indexOf(pw);
     const ok = (el) => {
@@ -111,12 +193,27 @@
       if (desc && desc.set) desc.set.call(el, value);
       else el.value = value;
     } catch (e) { try { el.value = value; } catch (e2) {} }
-    try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
-    try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    try { el.dispatchEvent(new win.Event('input', { bubbles: true })); } catch (e) {}
+    try { el.dispatchEvent(new win.Event('change', { bubbles: true })); } catch (e) {}
+  }
+
+  function findFirstUserField() {
+    for (const d of eachDoc()) {
+      let inputs = [];
+      try { inputs = Array.from(d.querySelectorAll('input')); } catch (e) { continue; }
+      for (const el of inputs) {
+        if (!visible(el)) continue;
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
+        if (t === 'text' || t === 'email' || t === 'tel') return el;
+      }
+    }
+    return null;
   }
 
   function fillField(field, entry) {
-    const form = (field && (field.form || field.closest('form'))) || document;
+    const doc = (field && field.ownerDocument) || document;
+    const form = (field && (field.form || field.closest('form'))) || doc;
     let pw = null;
     let user = null;
     if (field && isInput(field) && (field.type || '').toLowerCase() === 'password') {
@@ -127,10 +224,7 @@
       pw = Array.from(form.querySelectorAll('input[type="password"]')).find(visible) || null;
     } else {
       pw = visiblePasswords().find((p) => !isNewPassword(p)) || visiblePasswords()[0] || null;
-      user = pw ? findUserField(pw) : Array.from(form.querySelectorAll('input')).find((el) => {
-        const t = (el.getAttribute('type') || 'text').toLowerCase();
-        return (t === 'email' || t === 'text') && visible(el);
-      });
+      user = pw ? findUserField(pw) : findFirstUserField();
     }
     if (!pw && !user) return false;
     if (user) setValue(user, entry.username || '');
@@ -159,7 +253,18 @@
     hideMenu();
     if (!items || !items.length) return;
     let rect;
-    try { rect = field.getBoundingClientRect(); } catch (e) { return; }
+    try {
+      const r = field.getBoundingClientRect();
+      const off = frameOffset(field.ownerDocument || document);
+      rect = {
+        left: r.left + off.x,
+        top: r.top + off.y,
+        right: r.right + off.x,
+        bottom: r.bottom + off.y,
+        width: r.width,
+        height: r.height,
+      };
+    } catch (e) { return; }
     const host = document.createElement('div');
     host.setAttribute('data-pinea-vault', '1');
     host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;';
@@ -235,15 +340,15 @@
     if (!data) return;
     if (data.closed) { hideMenu(); return; }
     if (data.locked) {
-      if (document.contains(field)) showMenu(field, [{ action: 'unlock' }]);
+      if (field && field.isConnected) showMenu(field, [{ action: 'unlock' }]);
       return;
     }
     if (!data.entries || !data.entries.length) { hideMenu(); return; }
-    if (document.contains(field)) showMenu(field, data.entries);
+    if (field && field.isConnected) showMenu(field, data.entries);
   };
 
   /* ---------- focus / query ---------- */
-  document.addEventListener('focusin', (e) => {
+  function onFocusIn(e) {
     if (!e.isTrusted) return;
     const t = e.target;
     if (!isInput(t)) return;
@@ -253,19 +358,17 @@
       return;
     }
     if (type === 'text' || type === 'email' || type === 'tel') {
-      const scope = t.form || document;
+      const scope = t.form || t.ownerDocument || document;
       const pw = Array.from(scope.querySelectorAll('input[type="password"]')).find((p) => visible(p) && !isNewPassword(p));
       if (pw) maybeQuery(t);
     }
-  }, true);
+  }
 
-  document.addEventListener('focusout', (e) => {
+  function onFocusOut() {
     if (!menuHost) return;
     // 延迟收起，允许点击菜单项（菜单点击在 mousedown 阻止了默认失焦）
     setTimeout(() => { hideMenu(); }, 180);
-  }, true);
-  document.addEventListener('scroll', () => hideMenu(), true);
-  window.addEventListener('resize', () => hideMenu());
+  }
 
   /* ---------- credential capture ---------- */
   let credTimer = 0;
@@ -291,7 +394,7 @@
     credTimer = setTimeout(sendCred, delay == null ? 450 : delay);
   }
 
-  document.addEventListener('input', (e) => {
+  function onInput(e) {
     const t = e.target;
     if (!isInput(t)) return;
     const type = (t.getAttribute('type') || 'text').toLowerCase();
@@ -300,17 +403,17 @@
       return;
     }
     if (type === 'text' || type === 'email' || type === 'tel') {
-      const scope = t.form || document;
+      const scope = t.form || t.ownerDocument || document;
       if (scope.querySelector('input[type="password"]')) scheduleCred(250);
     }
-  }, true);
+  }
 
-  document.addEventListener('change', (e) => {
+  function onChange(e) {
     const t = e.target;
     if (!isInput(t)) return;
     const type = (t.getAttribute('type') || 'text').toLowerCase();
     if (type === 'password' && !isNewPassword(t)) sendCred();
-  }, true);
+  }
 
   /* ---------- login success watcher (SPA / no reload) ---------- */
   let watchTimer = 0;
@@ -333,13 +436,13 @@
     watchTimer = setTimeout(tick, 450);
   }
 
-  document.addEventListener('submit', () => {
+  function onSubmit() {
     if (visiblePasswords().length > 0) {
       sendCred();
       stashCred();
       watchLoginSuccess();
     }
-  }, true);
+  }
 
   const isSubmitBtn = (btn) => {
     if (!btn) return false;
@@ -349,7 +452,7 @@
     return false;
   };
 
-  document.addEventListener('click', (e) => {
+  function onClick(e) {
     if (visiblePasswords().length === 0) return;
     const t = e.target;
     const btn = t && t.closest && t.closest('button,input[type="submit"],input[type="button"],[role="button"]');
@@ -358,15 +461,42 @@
       setTimeout(sendCred, 120);
       setTimeout(watchLoginSuccess, 180);
     }
-  }, true);
+  }
 
-  document.addEventListener('keydown', (e) => {
+  function onKeyDown(e) {
     if (e.key === 'Enter' && visiblePasswords().length > 0) {
       stashCred();
       setTimeout(sendCred, 120);
       setTimeout(watchLoginSuccess, 180);
     }
-  }, true);
+  }
+
+  function bindDoc(doc) {
+    if (!doc || boundDocs.has(doc)) return;
+    boundDocs.add(doc);
+    try {
+      doc.addEventListener('focusin', onFocusIn, true);
+      doc.addEventListener('focusout', onFocusOut, true);
+      doc.addEventListener('scroll', hideMenu, true);
+      doc.addEventListener('input', onInput, true);
+      doc.addEventListener('change', onChange, true);
+      doc.addEventListener('submit', onSubmit, true);
+      doc.addEventListener('click', onClick, true);
+      doc.addEventListener('keydown', onKeyDown, true);
+    } catch (e) {}
+    try {
+      const w = doc.defaultView;
+      if (w) {
+        w.addEventListener('resize', hideMenu);
+        w.addEventListener('scroll', hideMenu, true);
+      }
+    } catch (e) {}
+  }
+  bindDoc(document);
+  window.addEventListener('resize', hideMenu);
+  scanFrames();
+  // 动态插入/重建的同源 iframe 也要及时挂上监听。
+  setInterval(scanFrames, 600);
 
   /* ---------- save / update toast (top-right, non-blocking) ---------- */
   // 页面内右上角浮动卡片：不铺遮罩、不阻断页面操作；只展示站点/用户名和按钮，
