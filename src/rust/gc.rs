@@ -714,11 +714,23 @@ pub fn build_budget(core: &Core) -> BudgetView {
 
     let mut live = 0usize;
     let mut warm = 0usize;
+    let mut cold = 0usize;
+    let mut loaded = 0usize;
     let mut loaded_tabs = Vec::new();
     for (id, rt) in core.tabs.iter() {
+        // 冷存只统计本会话内被冷存的标签：make_cold 会保留运行时条目
+        // （label 置空），库里 state='cold' 还包含「本次会话从未打开」的
+        // 标签，那些只是未打开，不算冷存。
+        if rt.state == "cold" {
+            cold += 1;
+            continue;
+        }
         if rt.label.is_none() {
             continue;
         }
+        loaded += 1;
+        // 「活跃」= 所有已加载运行中的标签（前台 + 后台），与侧栏的
+        // 运行中圆点同口径；温存是 Windows 冻结态。
         if rt.state == "warm" {
             warm += 1;
         } else {
@@ -773,22 +785,11 @@ pub fn build_budget(core: &Core) -> BudgetView {
     }
     // active first, then most recently used
     loaded_tabs.sort_by(|a, b| b.is_active.cmp(&a.is_active));
-    let group_mem = group_estimates(core, live + warm);
+    let group_mem = group_estimates(core, loaded);
 
-    let cold_db: usize = core
-        .db
-        .query_row(
-            "SELECT COUNT(*) FROM nodes WHERE state = 'cold' AND kind != 'folder'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let cold = cold_db
-        + core
-            .tabs
-            .values()
-            .filter(|rt| rt.incognito && rt.state == "cold")
-            .count();
+    // 冷存已在上面按运行态条目统计（本会话被 GC 或手动冷存的标签）。
+    // 不能按库里 state='cold' 计数：那会把「本次会话从未打开」的标签
+    // 也算成冷存，与侧栏运行中圆点对不上。
     let archived: usize = core
         .db
         .query_row(
@@ -817,7 +818,7 @@ pub fn build_budget(core: &Core) -> BudgetView {
         tab_proc_count: core.mem.tab_proc_count,
         cpu_percent: core.mem.cpu_percent,
         memory_budget_mb,
-        loaded: live + warm,
+        loaded,
         live,
         warm,
         cold,
@@ -1360,6 +1361,55 @@ mod tests {
         assert_eq!(g.loaded, 2);
         assert!(!g.incognito);
         assert!((g.est_mb - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn build_budget_background_tabs_are_live_and_db_cold_rows_not_counted() {
+        let (mut core, ws) = seeded_core();
+        let gid = inbox_group_id(&core.db, &ws).unwrap();
+        core.db
+            .execute(
+                "INSERT INTO nodes (id, workspace_id, group_id, url, norm_url, title, state, created_at, accessed_at)
+                 VALUES ('t5', ?1, ?2, 'https://bg.example/', 'https://bg.example/', 'bg', 'live', 1, 1)",
+                params![ws, gid],
+            )
+            .unwrap();
+        // Simulate stale persisted rows: a hover-preloaded tab (t2) still says
+        // `cold` in the DB, and a DB `live` row (t3) has no webview right now.
+        core.db
+            .execute("UPDATE nodes SET state = 'cold' WHERE id = 't2'", [])
+            .unwrap();
+        core.db
+            .execute("UPDATE nodes SET state = 'live' WHERE id = 't3'", [])
+            .unwrap();
+        let r1 = rt_for(&core, "t1", "live", Some("w1"));
+        let r2 = rt_for(&core, "t2", "warm", Some("w2"));
+        // Hidden background live tab (GC Root / pending cold): loaded, but not
+        // the visible tab and not warm.
+        let r5 = rt_for(&core, "t5", "live", Some("w5"));
+        core.tabs.insert("t1".into(), r1);
+        core.tabs.insert("t2".into(), r2);
+        core.tabs.insert("t5".into(), r5);
+        core.active.insert(ws.clone(), Some("t1".into()));
+
+        let b = build_budget(&core);
+        assert_eq!(b.loaded, 3);
+        assert_eq!(b.live, 2, "visible + background tabs both count as active");
+        assert_eq!(b.warm, 1);
+        assert_eq!(
+            b.cold, 0,
+            "DB cold rows never opened this session are not cold-stored"
+        );
+        assert_eq!(b.archived, 1);
+
+        // A tab evicted this session keeps a runtime entry (label cleared);
+        // that is what shows up as 冷存.
+        let mut r4 = rt_for(&core, "t4", "cold", None);
+        r4.label = None;
+        core.tabs.insert("t4".into(), r4);
+        let b = build_budget(&core);
+        assert_eq!(b.cold, 1);
+        assert_eq!(b.loaded, 3);
     }
 
     #[test]

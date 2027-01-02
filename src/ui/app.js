@@ -1729,14 +1729,16 @@ function groupMemCardHtml(b) {
 }
 
 function countCardHtml(b) {
-  const liveW = b.cap ? Math.min(100, (b.live / b.cap) * 100) : 0;
+  // 进度条按「已加载」占上限绘制：非温存的已加载项（当前活跃 + 后台）
+  // 用活跃色，温存用琥珀色。
+  const liveW = b.cap ? Math.min(100, ((b.loaded - b.warm) / b.cap) * 100) : 0;
   const warmW = b.cap ? Math.min(100 - liveW, (b.warm / b.cap) * 100) : 0;
   const tier = b.warm_supported
     ? `隐藏 <b>${b.warm_min} 分钟</b>温存，<b>${b.cold_min} 分钟</b>冷存；`
     : `系统 WebKit 无温存冻结，隐藏 <b>${b.cold_min} 分钟</b>后直接冷存；`;
   return `<div class="b-card-title">标签状态 <span class="extra">已加载 ${b.loaded} / ${b.cap}</span></div>
     <div class="b-stats">
-      <div class="b-stat live"><div class="n">${b.live}</div><div class="l">活跃</div></div>
+      <div class="b-stat live" title="当前显示的标签"><div class="n">${b.live}</div><div class="l">活跃</div></div>
       <div class="b-stat warm"><div class="n">${b.warm}</div><div class="l">温存</div></div>
       <div class="b-stat cold"><div class="n">${b.cold}</div><div class="l">冷存</div></div>
       <div class="b-stat"><div class="n">${b.archived}</div><div class="l">归档</div></div>
@@ -1752,11 +1754,12 @@ function loadedCardHtml(b) {
       const n = findNode(t.id);
       const tag = t.root ? `<span class="root-tag ${t.is_active ? 'active' : ''}">${esc(t.root_reason || 'GC Root')}</span>` : '';
       const action = t.is_active ? '' : `<button class="cold-mini" data-action="cold-tab" data-id="${t.id}">冷存</button>`;
+      const status = t.is_active ? '活跃' : t.state === 'warm' ? '温存' : '后台';
       return `<div class="b-loaded-row">
         ${favWrap(n || { domain: t.domain, url: '', incognito: t.incognito })}
         <div class="lr-main">
           <div class="lr-title">${t.incognito ? '<span class="incognito-badge sm">无痕</span> ' : ''}${esc(t.title || t.domain)}</div>
-          <div class="lr-sub">${t.domain ? `${esc(t.domain)} · ` : ''}${t.state === 'warm' ? '温存' : '活跃'}${t.idle_secs > 0 ? ` · 隐藏 ${fmtIdle(t.idle_secs)}` : ''}</div>
+          <div class="lr-sub">${t.domain ? `${esc(t.domain)} · ` : ''}${status}${t.idle_secs > 0 ? ` · 隐藏 ${fmtIdle(t.idle_secs)}` : ''}</div>
         </div>
         ${tag}${action}
       </div>`;

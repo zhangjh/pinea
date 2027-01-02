@@ -712,6 +712,22 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             .unwrap_or_else(|| "默认分组".into())
     };
 
+    // Sidebar state must match the live runtime, not the persisted row:
+    // preloaded tabs and tabs whose DB write lagged behind still show `cold`
+    // in the nodes table while they actually hold a running webview.
+    let effective_state = |n: &NodeRow| -> String {
+        if let Some(rt) = core.tabs.get(&n.id) {
+            if rt.label.is_some() {
+                return rt.state.clone();
+            }
+        }
+        if n.state == "archived" {
+            "archived".into()
+        } else {
+            "cold".into()
+        }
+    };
+
     let to_view = |n: &NodeRow| -> NodeView {
         let rt = core.tabs.get(&n.id);
         let (loading, can_back, can_forward) = match rt {
@@ -733,7 +749,7 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             },
             domain: domain_of(&n.url),
             favicon: favicon_of(&n.url),
-            state: n.state.clone(),
+            state: effective_state(n),
             pinned: n.pinned,
             retained: n.retained,
             zoom: n.zoom,
@@ -793,7 +809,7 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
             // 归档组里的书签目录节点不是标签，不能计入活跃/归档等计数。
             nodes
                 .iter()
-                .filter(|n| n.kind != "folder" && n.state == state)
+                .filter(|n| n.kind != "folder" && effective_state(n) == state)
                 .count()
         }
     };
@@ -1992,10 +2008,17 @@ pub fn preload_tab(shell: &Shell, id: &str) -> Result<bool, String> {
         if let Some(rt) = core.tabs.get_mut(id) {
             rt.restore += 1;
             rt.label = Some(label.clone());
-            // `warm` keeps the budget panel honest: a preloaded tab really does
-            // hold a renderer / process, even though its node row still reads
-            // `cold` in the sidebar.
-            rt.state = "warm".into();
+            // A preloaded tab holds a renderer / process, so it counts as
+            // loaded even though its node row still reads `cold`. Only
+            // platforms with a real warm-freeze tier may call it warm;
+            // elsewhere it is just a hidden live webview (macOS/Linux skip
+            // the warm tier entirely).
+            rt.state = if crate::gc::WARM_FREEZE_SUPPORTED {
+                "warm"
+            } else {
+                "live"
+            }
+            .into();
             rt.hidden_since = Some(now);
             rt.loading = true;
             rt.revealed = false;

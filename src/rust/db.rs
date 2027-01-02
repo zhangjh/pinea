@@ -205,9 +205,12 @@ pub struct BudgetView {
     pub tab_proc_count: usize,
     pub cpu_percent: f64,
     pub memory_budget_mb: f64,
+    /// 已加载标签总数：当前活跃 + 后台隐藏 + 温存。
     pub loaded: usize,
+    /// 已加载运行中的标签数（前台 + 后台，与侧栏运行中圆点同口径）。
     pub live: usize,
     pub warm: usize,
+    /// 本会话内被冷存的标签数（不含本次会话从未打开的节点）。
     pub cold: usize,
     pub archived: usize,
     pub cap: u32,
