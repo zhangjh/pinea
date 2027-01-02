@@ -628,6 +628,17 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
         .map(|w| w.name.clone())
         .unwrap_or_default();
 
+    // 侧栏状态以运行态为准：悬停预载、从未显示过的隐藏 webview 单独标成
+    // `preload`，不冒充活跃；当前标签即便首个文档还没加载完也不算预载。
+    let active_id = core.active_id();
+    let view_state = |id: &str, rt: &Runtime| -> String {
+        if rt.label.is_some() && !rt.revealed && active_id.as_deref() != Some(id) {
+            "preload".into()
+        } else {
+            rt.state.clone()
+        }
+    };
+
     // Incognito tabs have no node rows; their views come from runtime state.
     let incognito_views: Vec<NodeView> = if in_incognito {
         core.incognito_tab_ids()
@@ -651,7 +662,7 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
                     // Never let the shell fetch a favicon for an incognito
                     // host: that request would leave the private store.
                     favicon: String::new(),
-                    state: rt.state.clone(),
+                    state: view_state(id, rt),
                     pinned: false,
                     retained: false,
                     zoom: rt.zoom,
@@ -718,7 +729,7 @@ pub fn build_snapshot(core: &Core) -> Snapshot {
     let effective_state = |n: &NodeRow| -> String {
         if let Some(rt) = core.tabs.get(&n.id) {
             if rt.label.is_some() {
-                return rt.state.clone();
+                return view_state(&n.id, rt);
             }
         }
         if n.state == "archived" {
@@ -1792,6 +1803,11 @@ pub fn activate_tab_internal(shell: &Shell, id: &str) -> Result<(), String> {
                 // Capture state is probed from the new document; the previous
                 // one's device stream died with the old webview.
                 rt.capture = false;
+            } else if !rt.revealed {
+                // Existing webview (hover-preloaded): the user opened the tab,
+                // so it no longer counts as 预载 even if the first document is
+                // still loading; show it right away like any loaded tab.
+                rt.revealed = true;
             }
             if !was_live {
                 // Cold/archived restore (and a hover-preloaded tab) gets the
@@ -4988,6 +5004,43 @@ mod tests {
             });
         }
         core
+    }
+
+    #[test]
+    fn snapshot_marks_hover_preloaded_tab_as_preload_not_live() {
+        let conn = open(std::path::Path::new(":memory:")).unwrap();
+        let mut core = Core::new(conn);
+        let ws = core.workspace.clone();
+        let gid = crate::db::inbox_group_id(&core.db, &ws).unwrap();
+        for (id, state) in [("t1", "live"), ("t2", "cold")] {
+            core.db
+                .execute(
+                    "INSERT INTO nodes (id, workspace_id, group_id, url, norm_url, title, state, created_at, accessed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?1, ?5, 1, 1)",
+                    rusqlite::params![id, ws, gid, format!("https://{id}.example/"), state],
+                )
+                .unwrap();
+        }
+        let mut r1 = Runtime::from_node(&crate::db::get_node(&core.db, "t1").unwrap());
+        r1.label = Some("w1".into());
+        r1.state = "live".into();
+        r1.revealed = true;
+        // Hover-preloaded tab: holds a hidden webview but was never shown.
+        let mut r2 = Runtime::from_node(&crate::db::get_node(&core.db, "t2").unwrap());
+        r2.label = Some("w2".into());
+        r2.state = "live".into();
+        r2.revealed = false;
+        core.tabs.insert("t1".into(), r1);
+        core.tabs.insert("t2".into(), r2);
+        core.active.insert(ws, Some("t1".into()));
+
+        let snap = build_snapshot(&core);
+        let inbox = snap.groups.iter().find(|g| g.id == gid).unwrap();
+        let states: Vec<&str> = inbox.nodes.iter().map(|n| n.state.as_str()).collect();
+        assert_eq!(states, vec!["live", "preload"]);
+        assert_eq!(snap.counts.live, 1);
+        assert_eq!(snap.budget.live, 1);
+        assert_eq!(snap.budget.preloaded, 1);
     }
 
     #[test]

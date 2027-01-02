@@ -713,25 +713,58 @@ pub fn build_budget(core: &Core) -> BudgetView {
     let wl = &settings.whitelist;
 
     let mut live = 0usize;
+    let mut preloaded = 0usize;
     let mut warm = 0usize;
     let mut cold = 0usize;
     let mut loaded = 0usize;
     let mut loaded_tabs = Vec::new();
+    let mut cold_tabs = Vec::new();
     for (id, rt) in core.tabs.iter() {
         // 冷存只统计本会话内被冷存的标签：make_cold 会保留运行时条目
         // （label 置空），库里 state='cold' 还包含「本次会话从未打开」的
         // 标签，那些只是未打开，不算冷存。
         if rt.state == "cold" {
             cold += 1;
+            // 面板里列出「谁被冷存了」，否则只有一个数字对不上号。
+            let mask_incognito = rt.incognito && !core.in_incognito();
+            let title = if mask_incognito {
+                "无痕标签".to_string()
+            } else if rt.title.is_empty() {
+                domain_of(&rt.current_url)
+            } else {
+                rt.title.clone()
+            };
+            let url = if mask_incognito {
+                String::new()
+            } else {
+                rt.current_url.clone()
+            };
+            cold_tabs.push(LoadedTabView {
+                id: id.clone(),
+                title,
+                domain: domain_of(&url),
+                state: "cold".into(),
+                idle_secs: 0,
+                root: false,
+                root_reason: None,
+                is_active: false,
+                preloaded: false,
+                incognito: rt.incognito,
+            });
             continue;
         }
         if rt.label.is_none() {
             continue;
         }
         loaded += 1;
-        // 「活跃」= 所有已加载运行中的标签（前台 + 后台），与侧栏的
-        // 运行中圆点同口径；温存是 Windows 冻结态。
-        if rt.state == "warm" {
+        // 「活跃」= 用户实际打开过的运行中标签（前台 + 后台），与侧栏
+        // 运行中圆点同口径。悬停预加载的隐藏 webview 从未显示过
+        // （revealed=false，且不是当前标签），单独计为「预载」，否则悬停
+        // 扫过几个标签就会把活跃数顶上去。温存是 Windows 冻结态。
+        let is_preloaded = !rt.revealed && active.as_deref() != Some(id.as_str());
+        if is_preloaded {
+            preloaded += 1;
+        } else if rt.state == "warm" {
             warm += 1;
         } else {
             live += 1;
@@ -780,6 +813,7 @@ pub fn build_budget(core: &Core) -> BudgetView {
             root: reason.is_some(),
             root_reason: reason,
             is_active: active.as_deref() == Some(id.as_str()),
+            preloaded: is_preloaded,
             incognito: rt.incognito,
         });
     }
@@ -820,6 +854,7 @@ pub fn build_budget(core: &Core) -> BudgetView {
         memory_budget_mb,
         loaded,
         live,
+        preloaded,
         warm,
         cold,
         archived,
@@ -835,6 +870,7 @@ pub fn build_budget(core: &Core) -> BudgetView {
         cache_checked_at: core.cache_checked_at,
         reclaim_lag: cfg!(target_os = "macos"),
         loaded_tabs,
+        cold_tabs,
         group_mem,
     }
 }
@@ -1243,6 +1279,9 @@ mod tests {
         let mut rt = Runtime::from_node(&get_node(&core.db, id).unwrap());
         rt.label = label.map(str::to_string);
         rt.state = state.to_string();
+        // 有 webview 的标签默认按「已显示过」处理；预载用例单独把
+        // revealed 置回 false。
+        rt.revealed = label.is_some();
         rt
     }
 
@@ -1395,6 +1434,7 @@ mod tests {
         let b = build_budget(&core);
         assert_eq!(b.loaded, 3);
         assert_eq!(b.live, 2, "visible + background tabs both count as active");
+        assert_eq!(b.preloaded, 0);
         assert_eq!(b.warm, 1);
         assert_eq!(
             b.cold, 0,
@@ -1407,9 +1447,24 @@ mod tests {
         let mut r4 = rt_for(&core, "t4", "cold", None);
         r4.label = None;
         core.tabs.insert("t4".into(), r4);
+        // A hover-preloaded tab holds a webview but was never revealed: it is
+        // 预载, not 活跃.
+        core.db
+            .execute(
+                "INSERT INTO nodes (id, workspace_id, group_id, url, norm_url, title, state, created_at, accessed_at)
+                 VALUES ('t6', ?1, ?2, 'https://pre.example/', 'https://pre.example/', 'pre', 'cold', 1, 1)",
+                params![ws, gid],
+            )
+            .unwrap();
+        let mut r6 = rt_for(&core, "t6", "live", Some("w6"));
+        r6.revealed = false;
+        r6.hidden_since = Some(now_ms());
+        core.tabs.insert("t6".into(), r6);
         let b = build_budget(&core);
+        assert_eq!(b.loaded, 4);
+        assert_eq!(b.live, 2);
+        assert_eq!(b.preloaded, 1);
         assert_eq!(b.cold, 1);
-        assert_eq!(b.loaded, 3);
     }
 
     #[test]

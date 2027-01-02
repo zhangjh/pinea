@@ -174,6 +174,8 @@ pub struct LoadedTabView {
     pub root: bool,
     pub root_reason: Option<String>,
     pub is_active: bool,
+    /// 悬停预加载、从未显示过的隐藏 webview（计入 loaded 与预载，不算活跃）。
+    pub preloaded: bool,
     pub incognito: bool,
 }
 
@@ -205,10 +207,12 @@ pub struct BudgetView {
     pub tab_proc_count: usize,
     pub cpu_percent: f64,
     pub memory_budget_mb: f64,
-    /// 已加载标签总数：当前活跃 + 后台隐藏 + 温存。
+    /// 已加载标签总数：当前活跃 + 后台隐藏 + 预载 + 温存。
     pub loaded: usize,
-    /// 已加载运行中的标签数（前台 + 后台，与侧栏运行中圆点同口径）。
+    /// 已加载且用户实际打开过的标签数（前台 + 后台，与侧栏运行中圆点同口径）。
     pub live: usize,
+    /// 悬停预加载、从未显示过的隐藏 webview 数。
+    pub preloaded: usize,
     pub warm: usize,
     /// 本会话内被冷存的标签数（不含本次会话从未打开的节点）。
     pub cold: usize,
@@ -233,6 +237,8 @@ pub struct BudgetView {
     pub cache_checked_at: i64,
     pub reclaim_lag: bool,
     pub loaded_tabs: Vec<LoadedTabView>,
+    /// 本会话被冷存的标签（对应 `cold` 计数），用于面板展示「谁被冷存了」。
+    pub cold_tabs: Vec<LoadedTabView>,
     pub group_mem: Vec<GroupMemView>,
 }
 

@@ -94,7 +94,7 @@ window.__pineaDockBar = (g) => {
   el.style.height = `${g.height}px`;
 };
 
-const STATE_LABEL = { live: '活跃', warm: '温存', cold: '冷存', archived: '归档' };
+const STATE_LABEL = { live: '活跃', preload: '预载', warm: '温存', cold: '冷存', archived: '归档' };
 const ENGINE_LABEL = { bing: '必应', google: 'Google', duckduckgo: 'DuckDuckGo', baidu: '百度' };
 // Font-size tiers; must match db::normalize_font_size / font_px_of. The Rust
 // side turns the tier into shell-webview zoom and page-webview zoom scale, so
@@ -397,7 +397,7 @@ function siteFoldRowHtml(domain, count, expanded, key) {
   </div>`;
 }
 
-function groupHtml(g, activeId, runningIds) {
+function groupHtml(g, activeId) {
   const nodes = g.nodes;
   const idSet = new Set(nodes.map((n) => n.id));
   const children = new Map();
@@ -464,7 +464,8 @@ function groupHtml(g, activeId, runningIds) {
   // 不兜底渲染「有父节点但未出现」的节点：它们可能只是被折叠目录隐藏；
   // 真正的环引用数据宁可不显示，也不能把隐藏的子节点提升成根行。
 
-  const liveCount = nodes.filter((n) => runningIds.has(n.id)).length;
+  // 只数真正活跃（用户打开过）的标签：预载和温存不算，与预算面板和绿点同口径。
+  const liveCount = nodes.filter((n) => n.state === 'live').length;
   const renaming = S.renamingGroup === g.id;
   const nameHtml = renaming
     ? `<input class="rename-input" data-rename-group="${g.id}" value="${esc(g.name)}" maxlength="40" spellcheck="false" />`
@@ -554,7 +555,6 @@ function renderSidebar() {
   const prevScroll = oldScroll ? oldScroll.scrollTop : 0;
   const activeId = s.active_tab;
   const ws = s.workspaces.find((w) => w.id === s.active_workspace) || { name: '工作区' };
-  const runningIds = new Set(s.budget.loaded_tabs.map((t) => t.id));
 
   document.body.classList.toggle('collapsed', collapsed);
   document.body.classList.toggle('mac', IS_MAC);
@@ -595,7 +595,7 @@ function renderSidebar() {
       <div class="side-scroll">
         ${s.pinned.length ? `<div class="side-label">固定 <span class="count">${s.pinned.length}</span></div>
           <div class="pinned-grid">${s.pinned.map((n) => pinTileHtml(n, activeId)).join('')}</div>` : ''}
-        ${s.groups.map((g) => groupHtml(g, activeId, runningIds)).join('')}
+        ${s.groups.map((g) => groupHtml(g, activeId)).join('')}
         ${inIncognito() ? '' : `<button class="new-group-btn" data-action="new-group">${ICONS.plus}新建分组</button>
         ${recentClosedHtml()}`}
       </div>
@@ -1667,6 +1667,7 @@ function renderBudget(full) {
           <div class="b-card" id="b-group-card"></div>
           <div class="b-card" id="b-count-card"></div>
           <div class="b-card" id="b-loaded-card"></div>
+          <div class="b-card" id="b-cold-card" style="display:none"></div>
           <div class="b-card" id="b-policy-card"></div>
           <div class="b-card" id="b-wl-card"></div>
         </div>
@@ -1683,6 +1684,11 @@ function renderBudget(full) {
   if (cnt) cnt.innerHTML = countCardHtml(b);
   const loaded = $('#b-loaded-card');
   if (loaded) loaded.innerHTML = loadedCardHtml(b);
+  const cold = $('#b-cold-card');
+  if (cold) {
+    cold.innerHTML = coldCardHtml(b);
+    cold.style.display = cold.innerHTML ? '' : 'none';
+  }
   // 实测缓存占用每分钟由 GC 刷新一次，跟着 budget 事件更新，但不动下拉框
   // （重绘整个策略卡片会在用户操作 select 时把它关掉）。
   const cacheUsage = $('#b-cache-usage');
@@ -1736,9 +1742,10 @@ function countCardHtml(b) {
   const tier = b.warm_supported
     ? `隐藏 <b>${b.warm_min} 分钟</b>温存，<b>${b.cold_min} 分钟</b>冷存；`
     : `系统 WebKit 无温存冻结，隐藏 <b>${b.cold_min} 分钟</b>后直接冷存；`;
-  return `<div class="b-card-title">标签状态 <span class="extra">已加载 ${b.loaded} / ${b.cap}</span></div>
+  const preloadN = b.preloaded ? ` · 预载 ${b.preloaded}` : '';
+  return `<div class="b-card-title">标签状态 <span class="extra">已加载 ${b.loaded} / ${b.cap}${preloadN}</span></div>
     <div class="b-stats">
-      <div class="b-stat live" title="当前显示的标签"><div class="n">${b.live}</div><div class="l">活跃</div></div>
+      <div class="b-stat live" title="打开过的运行中标签（前台 + 后台）；悬停预载不计入"><div class="n">${b.live}</div><div class="l">活跃</div></div>
       <div class="b-stat warm"><div class="n">${b.warm}</div><div class="l">温存</div></div>
       <div class="b-stat cold"><div class="n">${b.cold}</div><div class="l">冷存</div></div>
       <div class="b-stat"><div class="n">${b.archived}</div><div class="l">归档</div></div>
@@ -1754,7 +1761,7 @@ function loadedCardHtml(b) {
       const n = findNode(t.id);
       const tag = t.root ? `<span class="root-tag ${t.is_active ? 'active' : ''}">${esc(t.root_reason || 'GC Root')}</span>` : '';
       const action = t.is_active ? '' : `<button class="cold-mini" data-action="cold-tab" data-id="${t.id}">冷存</button>`;
-      const status = t.is_active ? '活跃' : t.state === 'warm' ? '温存' : '后台';
+      const status = t.preloaded ? '预载' : t.state === 'warm' ? '温存' : '活跃';
       return `<div class="b-loaded-row">
         ${favWrap(n || { domain: t.domain, url: '', incognito: t.incognito })}
         <div class="lr-main">
@@ -1766,6 +1773,24 @@ function loadedCardHtml(b) {
     })
     .join('');
   return `<div class="b-card-title">已加载标签 <span class="extra">按最近使用排序</span></div>${rows}`;
+}
+
+function coldCardHtml(b) {
+  const tabs = b.cold_tabs || [];
+  if (!tabs.length) return '';
+  const rows = tabs
+    .map((t) => {
+      const n = findNode(t.id);
+      return `<div class="b-loaded-row">
+        ${favWrap(n || { domain: t.domain, url: '', incognito: t.incognito })}
+        <div class="lr-main">
+          <div class="lr-title">${t.incognito ? '<span class="incognito-badge sm">无痕</span> ' : ''}${esc(t.title || t.domain)}</div>
+          <div class="lr-sub">${t.domain ? `${esc(t.domain)} · ` : ''}已冷存</div>
+        </div>
+      </div>`;
+    })
+    .join('');
+  return `<div class="b-card-title">本会话冷存 <span class="extra">${tabs.length} 个 · 点侧栏标签即恢复</span></div>${rows}`;
 }
 
 function engineOptionsHtml(cur) {
@@ -5910,7 +5935,7 @@ function openTabMenu(x, y, id) {
     items.push({ id: 'to-normal', label: '在普通工作区打开', icon: ICONS.external, action: () => openInNormal(n.url) });
     items.push({ sep: true });
     items.push({ id: 'retain', label: '收藏到普通工作区（显式保存）', icon: ICONS.star, action: () => runCmd('toggle_retained', { id }) });
-    if ((n.state === 'live' || n.state === 'warm') && s.active_tab !== id) {
+    if ((n.state === 'live' || n.state === 'warm' || n.state === 'preload') && s.active_tab !== id) {
       items.push({ id: 'cold', label: '立即冷存', icon: ICONS.moon, action: () => runCmd('cold_tab', { id }) });
     }
     items.push({ sep: true });
@@ -5922,7 +5947,7 @@ function openTabMenu(x, y, id) {
     items.push({ sep: true });
     items.push({ id: 'pin', label: n.pinned ? '取消固定' : '固定标签', icon: ICONS.pin, action: () => runCmd('toggle_pin', { id }) });
     items.push({ id: 'retain', label: n.retained ? '取消收藏' : '收藏标签（关闭后归档）', icon: ICONS.star, action: () => runCmd('toggle_retained', { id }) });
-    if ((n.state === 'live' || n.state === 'warm') && s.active_tab !== id) {
+    if ((n.state === 'live' || n.state === 'warm' || n.state === 'preload') && s.active_tab !== id) {
       items.push({ id: 'cold', label: '立即冷存', icon: ICONS.moon, action: () => runCmd('cold_tab', { id }) });
     }
     const others = s.groups.filter((g) => g.kind !== 'archive' && g.id !== n.group_id);

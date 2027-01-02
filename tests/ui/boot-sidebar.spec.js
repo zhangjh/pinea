@@ -1,6 +1,6 @@
 const { test, expect } = require('@playwright/test');
 const h = require('./helpers');
-const { boot, makeSnapshot, lastCall, pushSnapshot } = h;
+const { boot, makeSnapshot, node, lastCall, pushSnapshot } = h;
 
 test.describe('启动与侧栏', () => {
   test('渲染工作区、固定区、分组、活动标签与预算摘要', async ({ page }) => {
@@ -47,6 +47,14 @@ test.describe('启动与侧栏', () => {
     await expect(page.locator('#startpage .sp-greet')).toContainText('。');
     await expect(page.locator('#addr')).toHaveValue('');
     await expect(page.locator('#btn-back')).toBeDisabled();
+  });
+
+  test('分组活跃计数只算活跃标签，不含温存与预载', async ({ page }) => {
+    const s = makeSnapshot();
+    s.groups[0].nodes.push(node({ id: 'n6', state: 'preload', title: '预载页', url: 'https://pre.example/' }));
+    await boot(page, s);
+    await expect(page.locator('.group[data-group-id="g-inbox"] .group-live')).toHaveText('1');
+    await expect(page.locator('.tab-row[data-id="n6"]')).toHaveClass(/state-preload/);
   });
 
   test('点击标签切换活动标签并调用 activate_tab', async ({ page }) => {

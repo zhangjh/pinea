@@ -360,6 +360,7 @@ body.mac .side-head { padding-left: 82px; }
   background: var(--faint);
 }
 .pin-tile.state-live .pin-dot { background: var(--pine); }
+.pin-tile.state-preload .pin-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--pine); }
 .pin-tile.state-warm .pin-dot { background: var(--amber); }
 .pin-tile.state-cold .pin-dot { background: #b9c2c9; }
 .pin-tile.state-cold .fav-wrap { filter: grayscale(0.7); opacity: 0.72; }
@@ -511,6 +512,7 @@ body.mac .side-head { padding-left: 82px; }
 .tab-status { width: 14px; height: 14px; display: grid; place-items: center; flex: none; }
 .state-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--pine); box-shadow: 0 0 0 2.5px rgba(47, 107, 79, 0.14); }
 .tab-row.state-warm .state-dot { background: var(--amber); box-shadow: 0 0 0 2.5px rgba(176, 119, 28, 0.14); }
+.tab-row.state-preload .state-dot { background: transparent; border: 1.5px solid var(--pine); box-shadow: none; width: 8px; height: 8px; }
 .tab-row.state-cold .state-dot { background: transparent; border: 1.5px solid #b3bcb6; box-shadow: none; width: 8px; height: 8px; }
 .tab-row.state-archived .state-dot { background: #c3c8c4; box-shadow: none; width: 6px; height: 6px; }
 .tab-row.state-cold { color: var(--muted); }

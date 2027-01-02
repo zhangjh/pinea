@@ -94,6 +94,46 @@ test.describe('资源与预算页', () => {
     expect(await lastCall(page, 'cold_tab')).toEqual({ id: 'n2' });
   });
 
+  test('后台运行中的标签在已加载列表里同样标为活跃，与统计数字一致', async ({ page }) => {
+    await openBudget(page);
+    await expect(page.locator('#b-count-card .b-stat.live .n')).toHaveText('3');
+    await expect(page.locator('#b-loaded-card .lr-sub', { hasText: '活跃' })).toHaveCount(3);
+  });
+
+  test('悬停预载的标签显示预载并计入标题', async ({ page }) => {
+    const s = makeSnapshot();
+    s.budget.preloaded = 1;
+    s.budget.loaded_tabs.push({
+      id: 'n9', title: 'YouTube', domain: 'www.youtube.com', state: 'live',
+      idle_secs: 790, root: false, root_reason: null, is_active: false,
+      preloaded: true, incognito: false,
+    });
+    await openBudget(page, s);
+
+    await expect(page.locator('#b-count-card .b-card-title')).toContainText('预载 1');
+    const row = page.locator('#b-loaded-card .b-loaded-row', { hasText: 'YouTube' });
+    await expect(row.locator('.lr-sub')).toContainText('预载');
+  });
+
+  test('本会话冷存列表展示被回收的标签', async ({ page }) => {
+    const s = makeSnapshot();
+    s.budget.cold_tabs = [
+      { id: 'n9', title: '百度一下，你就知道', domain: 'baidu.com', state: 'cold', idle_secs: 0, root: false, root_reason: null, is_active: false, incognito: false },
+    ];
+    await openBudget(page, s);
+
+    const card = page.locator('#b-cold-card');
+    await expect(card).toBeVisible();
+    await expect(card.locator('.b-card-title')).toContainText('本会话冷存');
+    await expect(card.locator('.lr-title')).toHaveText(['百度一下，你就知道']);
+    await expect(card.locator('.lr-sub')).toContainText('已冷存');
+  });
+
+  test('没有会话冷存时不显示冷存卡片', async ({ page }) => {
+    await openBudget(page);
+    await expect(page.locator('#b-cold-card')).toBeHidden();
+  });
+
   test('已加载标签上限步进与边界夹取', async ({ page }) => {
     await openBudget(page);
     await page.locator('[data-action="cap-inc"]').click();
