@@ -254,6 +254,18 @@ pub fn dispatch(shell: &Shell, cmd: &str, a: &Value) -> Result<Value, String> {
             browser::open_download_path(&arg::<String>(a, "path")?, true)?;
             json(())
         }
+        "pause_download" => {
+            crate::download_ctl::pause(shell, arg(a, "id")?)?;
+            json(())
+        }
+        "resume_download" => {
+            crate::download_ctl::resume(shell, arg(a, "id")?)?;
+            json(())
+        }
+        "cancel_download" => {
+            crate::download_ctl::cancel(shell, arg(a, "id")?)?;
+            json(())
+        }
         "add_whitelist" => json(browser::add_whitelist(shell, arg(a, "domain")?)?),
         "remove_whitelist" => json(browser::remove_whitelist(shell, arg(a, "domain")?)?),
         "set_sidebar" => json(browser::set_sidebar(shell, arg(a, "collapsed")?)?),

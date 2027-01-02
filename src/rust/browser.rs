@@ -3792,6 +3792,7 @@ pub(crate) fn prepare_download(
         unique_path(&dir, &filename)
     };
     let now = now_ms();
+    let mut download_id: Option<i64> = None;
     {
         let st = shell.state();
         let mut core = st.0.lock().unwrap();
@@ -3816,18 +3817,29 @@ pub(crate) fn prepare_download(
                     risk: risk.to_string(),
                     risk_reason,
                 });
+                download_id = Some(id);
             }
-        } else {
-            let _ = core.db.execute(
+        } else if core
+            .db
+            .execute(
                 "INSERT INTO downloads (url, filename, path, state, created_at) VALUES (?1, ?2, ?3, 'downloading', ?4)",
                 params![url, filename, path.to_string_lossy().to_string(), now],
-            );
+            )
+            .is_ok()
+        {
+            download_id = Some(core.db.last_insert_rowid());
         }
         if let Some(rt) = core.tabs.get_mut(tab_id) {
             rt.downloading = true;
         }
     }
+    if let Some(id) = download_id {
+        crate::download_ctl::bind_new(id, tab_id, url, &filename, &path);
+    }
     emit_state(shell);
+    if let Some(id) = download_id {
+        spawn_download_progress(shell, id, &filename, path.clone());
+    }
     let (risk, reason) = download_risk(&filename, url);
     if risk == "high" {
         emit_toast(
@@ -3840,7 +3852,104 @@ pub(crate) fn prepare_download(
     Some(path)
 }
 
+/// Smoothed transfer rate for the downloads progress poller.
+#[derive(Default)]
+struct TransferRate {
+    speed: f64,
+    last_bytes: u64,
+}
+
+impl TransferRate {
+    /// Feeds a byte counter sample taken `dt` seconds after the previous one
+    /// and returns the smoothed bytes-per-second estimate. A stalled tick
+    /// decays the estimate instead of snapping to zero.
+    fn sample(&mut self, dt: f64, bytes: u64) -> u64 {
+        if dt > 0.0 {
+            let instant = bytes.saturating_sub(self.last_bytes) as f64 / dt;
+            self.speed = if self.speed == 0.0 {
+                instant
+            } else {
+                self.speed * 0.6 + instant * 0.4
+            };
+        }
+        self.last_bytes = bytes;
+        self.speed.max(0.0).round() as u64
+    }
+}
+
+fn file_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn emit_download_progress(shell: &Shell, id: i64, filename: &str, received: u64, speed: u64) {
+    let _ = shell.emit(
+        "download-progress",
+        serde_json::json!({
+            "id": id,
+            "filename": filename,
+            "received": received,
+            "speed": speed,
+        }),
+    );
+}
+
+/// Polls the growing destination file while a download is active and emits
+/// `download-progress` events for the shell UI. wry does not expose engine
+/// progress callbacks, but the engine writes straight to the destination
+/// path chosen in `prepare_download`. The download's state (DB row or
+/// incognito record) is the stop signal, set by `finish_download`.
+pub(crate) fn spawn_download_progress(shell: &Shell, id: i64, filename: &str, path: PathBuf) {
+    let shell = shell.clone();
+    let filename = filename.to_string();
+    std::thread::spawn(move || {
+        let mut rate = TransferRate::default();
+        let mut last_at = std::time::Instant::now();
+        let bytes = file_len(&path);
+        emit_download_progress(&shell, id, &filename, bytes, 0);
+        rate.sample(0.0, bytes);
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let active = {
+                let st = shell.state();
+                let core = st.0.lock().unwrap();
+                if id < 0 {
+                    core.incognito.as_ref().is_some_and(|session| {
+                        session
+                            .downloads
+                            .iter()
+                            .any(|d| d.id == id && d.state == "downloading")
+                    })
+                } else {
+                    core.db
+                        .query_row(
+                            "SELECT state FROM downloads WHERE id = ?1",
+                            params![id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some("downloading")
+                }
+            };
+            if !active {
+                break;
+            }
+            let now = std::time::Instant::now();
+            let bytes = file_len(&path);
+            let speed = rate.sample(now.duration_since(last_at).as_secs_f64(), bytes);
+            last_at = now;
+            emit_download_progress(&shell, id, &filename, bytes, speed);
+        }
+    });
+}
+
 pub(crate) fn finish_download(shell: &Shell, tab_id: &str, url: &str, success: bool) {
+    // 暂停/停止引起的引擎取消回调不是真正的结束事件，状态由对应操作维护。
+    if crate::download_ctl::suppress_finish(shell, tab_id, url) {
+        return;
+    }
     let filename: String;
     let mut filepath = String::new();
     let mut incognito_download = false;
@@ -3929,6 +4038,7 @@ pub(crate) fn finish_download(shell: &Shell, tab_id: &str, url: &str, success: b
         let core = st.0.lock().unwrap();
         core.incognito.is_none()
     };
+    crate::download_ctl::release(tab_id, url);
     if !session_gone {
         if success && !filepath.is_empty() {
             emit_download_toast(shell, &filename, &filepath);
@@ -4823,8 +4933,8 @@ pub fn chrome_import_html(
 mod tests {
     use super::{
         build_snapshot, download_risk, effective_page_zoom, min_window_width, sanitize_filename,
-        shell_effective_zoom, unique_path, zoom_nudge, Core, Runtime, INCOGNITO_GROUP,
-        INCOGNITO_WS, WINDOW_MIN_W,
+        shell_effective_zoom, unique_path, zoom_nudge, Core, Runtime, TransferRate,
+        INCOGNITO_GROUP, INCOGNITO_WS, WINDOW_MIN_W,
     };
     use crate::db::{normalize_url, open, DownloadView};
 
@@ -5073,6 +5183,19 @@ mod tests {
         assert_eq!(sanitize_filename("  ...  "), "download");
         assert_eq!(sanitize_filename(""), "download");
         assert_eq!(sanitize_filename(&"x".repeat(200)).len(), 120);
+    }
+
+    #[test]
+    fn transfer_rate_smooths_samples_and_decays_when_stalled() {
+        let mut rate = TransferRate::default();
+        // First sample seeds the estimate from bytes over the interval.
+        assert_eq!(rate.sample(0.25, 1_000), 4_000);
+        // Steady transfer keeps the estimate.
+        assert_eq!(rate.sample(0.25, 2_000), 4_000);
+        // A stalled tick decays the estimate instead of snapping to zero.
+        assert_eq!(rate.sample(0.25, 2_000), 2_400);
+        // Zero elapsed time never produces a bogus spike.
+        assert_eq!(rate.sample(0.0, 3_000), 2_400);
     }
 
     #[test]

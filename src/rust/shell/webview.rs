@@ -780,6 +780,7 @@ mod popups {
                 return NewWindowResponse::Allow;
             }
         };
+        crate::download_ctl::install();
 
         #[cfg(target_os = "windows")]
         let inner_webview = {
@@ -1249,7 +1250,10 @@ pub fn build_tab_webview(
                     *path = p;
                     true
                 }
-                None => false,
+                None => {
+                    crate::download_ctl::drop_pending(&url_str);
+                    false
+                }
             }
         })
         .with_download_completed_handler(move |url_str, _path, success| {
@@ -1309,6 +1313,9 @@ pub fn build_tab_webview(
     }
 
     let wv = builder.build_as_child(window).map_err(|e| e.to_string())?;
+    // WebKit is loaded once a webview exists; hook WKDownload now so the tab's
+    // downloads can be paused / stopped from the UI.
+    crate::download_ctl::install();
     #[cfg(target_os = "macos")]
     {
         // Rule lists were attached via the configuration; record the hash so

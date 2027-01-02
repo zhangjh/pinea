@@ -1431,6 +1431,7 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .dl-ico { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; background: var(--slate-soft); color: var(--slate); flex: none; }
 .dl-ico.done { background: var(--pine-soft); color: var(--pine); }
 .dl-ico.failed { background: var(--danger-soft); color: var(--danger); }
+.dl-ico.paused { background: var(--amber-soft); color: var(--amber); }
 .dl-ico svg { width: 15px; height: 15px; }
 .dl-main { flex: 1; min-width: 0; }
 .dl-name { font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1441,6 +1442,14 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .dl-state { font-size: 11px; font-weight: 600; color: var(--muted); flex: none; }
 .dl-state.done { color: var(--pine); }
 .dl-state.failed { color: var(--danger); }
+.dl-state.paused { color: var(--amber); }
+/* download progress (downloads modal row + progress toast) */
+.dl-prog { display: flex; align-items: center; gap: 7px; margin-top: 4px; }
+.dl-bar { position: relative; flex: 1; min-width: 36px; height: 4px; border-radius: 99px; background: rgba(27, 33, 29, 0.08); overflow: hidden; }
+.dl-bar i { position: absolute; top: 0; bottom: 0; left: 0; width: 38%; border-radius: 99px; background: linear-gradient(90deg, transparent, var(--pine), transparent); transform: translateX(-100%); animation: progressSlide 1.25s ease-in-out infinite; }
+.dl-prog-text { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.toast.dl-progress .toast-ico,
+.top-toast.dl-progress .toast-ico { background: var(--pine-soft); color: var(--pine); }
 .modal-empty { padding: 36px 20px 40px; text-align: center; color: var(--faint); font-size: 13px; line-height: 1.7; }
 
 /* history modal */
@@ -1725,6 +1734,7 @@ body.incognito .seg-opt:hover { background: rgba(255, 255, 255, 0.08); }
 body.incognito .seg-opt.on { background: #323e4b; }
 body.incognito .stepper button:hover { background: #323e4b; }
 body.incognito .b-bar,
+body.incognito .dl-bar,
 body.incognito .b-stat,
 body.incognito .b-seg,
 body.incognito .b-seg .s-free,

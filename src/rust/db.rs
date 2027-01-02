@@ -374,6 +374,11 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
         .map_err(|e| e.to_string())?;
     init_schema(&conn)?;
+    // 上次会话遗留的暂停中/已暂停记录随进程退出失去引擎句柄，无法继续。
+    let _ = conn.execute(
+        "UPDATE downloads SET state = 'canceled' WHERE state IN ('pausing', 'paused', 'resuming')",
+        [],
+    );
     Ok(conn)
 }
 

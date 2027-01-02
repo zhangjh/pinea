@@ -70,6 +70,201 @@ test.describe('下载面板', () => {
     await expect(page.locator('#toasts .toast.success')).toHaveCount(0);
   });
 
+  test('下载中实时显示进度提示，完成后进度收起', async ({ page }) => {
+    const s = makeSnapshot();
+    s.downloads = [
+      {
+        id: 7,
+        url: 'https://example.com/big.dmg',
+        filename: 'big.dmg',
+        path: '/Users/me/Downloads/Pinea/big.dmg',
+        state: 'downloading',
+        created_at: h.NOW,
+        risk: '',
+        risk_reason: '',
+      },
+    ];
+    await boot(page, s);
+
+    await emit(page, 'download-progress', { id: 7, filename: 'big.dmg', received: 0, speed: 0 });
+    const toastEl = page.locator('#toasts .toast.dl-progress');
+    await expect(toastEl).toHaveCount(1);
+    await expect(toastEl.locator('.toast-title')).toHaveText('正在下载');
+    await expect(toastEl.locator('.toast-text')).toHaveText('big.dmg');
+    await expect(toastEl.locator('.dl-prog-text')).toHaveText('等待数据…');
+
+    await emit(page, 'download-progress', { id: 7, filename: 'big.dmg', received: 1572864, speed: 524288 });
+    await expect(toastEl.locator('.dl-prog-text')).toHaveText('1.5 MB · 512 KB/s');
+    await expect(page.locator('#top-toast .tt-prog')).toHaveText(' · 1.5 MB · 512 KB/s');
+
+    // 同一下载的后续进度原地更新，不新增重复 toast。
+    await emit(page, 'download-progress', { id: 7, filename: 'big.dmg', received: 3145728, speed: 1048576 });
+    await expect(page.locator('#toasts .toast.dl-progress')).toHaveCount(1);
+    await expect(toastEl.locator('.dl-prog-text')).toHaveText('3.0 MB · 1.0 MB/s');
+
+    await page.locator('[data-action="open-downloads"]').click();
+    const row = page.locator('.modal .dl-row[data-dlid="7"]');
+    await expect(row.locator('.dl-state')).toHaveText('下载中');
+    await expect(row.locator('.dl-prog-text')).toHaveText('3.0 MB · 1.0 MB/s');
+    await emit(page, 'download-progress', { id: 7, filename: 'big.dmg', received: 4194304, speed: 0 });
+    await expect(row.locator('.dl-prog-text')).toHaveText('4.0 MB');
+
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'done';");
+    await expect(row.locator('.dl-state')).toHaveText('已完成');
+    await expect(row.locator('.dl-prog')).toHaveCount(0);
+    await expect(page.locator('#toast-layer .toast.dl-progress')).toHaveCount(0);
+  });
+
+  test('打开下载面板时不重复显示下载提示 toast', async ({ page }) => {
+    const s = makeSnapshot();
+    s.platform = 'macos';
+    s.downloads = [
+      {
+        id: 6,
+        url: 'https://example.com/big.dmg',
+        filename: 'big.dmg',
+        path: '/Users/me/Downloads/Pinea/big.dmg',
+        state: 'downloading',
+        created_at: h.NOW,
+        risk: '',
+        risk_reason: '',
+      },
+    ];
+    await boot(page, s);
+    await emit(page, 'download-progress', { id: 6, filename: 'big.dmg', received: 1048576, speed: 524288 });
+    await expect(page.locator('#toasts .toast.dl-progress[data-dlid="6"]')).toHaveCount(1);
+
+    // 面板行已有进度与操作，进度 toast 不再浮在面板上重复一遍。
+    await page.locator('[data-action="open-downloads"]').click();
+    await expect(page.locator('.modal .dl-row[data-dlid="6"] .dl-prog-text')).toHaveText('1.0 MB · 512 KB/s');
+    await expect(page.locator('#toast-layer .toast[data-dlid="6"]')).toHaveCount(0);
+
+    // 暂停后的状态 toast 同样不在面板上方重复。
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'paused';");
+    await expect(page.locator('#toast-layer .toast[data-dlid="6"]')).toHaveCount(0);
+    await expect(page.locator('.modal .dl-row[data-dlid="6"] .dl-state')).toHaveText('已暂停');
+
+    // 关闭面板后，未过期的提示回到侧栏。
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.modal')).toHaveCount(0);
+    await expect(page.locator('#toasts .toast[data-dlid="6"] .toast-title')).toHaveText('已暂停');
+  });
+
+  test('macOS 下载中可暂停、继续与停止', async ({ page }) => {
+    const s = makeSnapshot();
+    s.platform = 'macos';
+    s.downloads = [
+      {
+        id: 9,
+        url: 'https://example.com/big.dmg',
+        filename: 'big.dmg',
+        path: '/Users/me/Downloads/Pinea/big.dmg',
+        state: 'downloading',
+        created_at: h.NOW,
+        risk: '',
+        risk_reason: '',
+      },
+    ];
+    await boot(page, s);
+    await page.locator('[data-action="open-downloads"]').click();
+    const row = page.locator('.modal .dl-row[data-dlid="9"]');
+    await expect(row.locator('.dl-state')).toHaveText('下载中');
+    await row.locator('[data-action="pause-download"]').click();
+    expect(await lastCall(page, 'pause_download')).toEqual({ id: 9 });
+
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'pausing';");
+    await expect(row.locator('.dl-state')).toHaveText('暂停中');
+    await expect(row.locator('.dl-actions')).toHaveCount(0);
+
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'paused';");
+    await expect(row.locator('.dl-state')).toHaveText('已暂停');
+    await expect(row.locator('.dl-prog')).toHaveCount(0);
+    await expect(row.locator('[data-action="pause-download"]')).toHaveCount(0);
+    await row.locator('[data-action="resume-download"]').click();
+    expect(await lastCall(page, 'resume_download')).toEqual({ id: 9 });
+
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'downloading';");
+    await expect(row.locator('[data-action="pause-download"]')).toBeVisible();
+    await row.locator('[data-action="stop-download"]').click();
+    expect(await lastCall(page, 'cancel_download')).toEqual({ id: 9 });
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'canceled';");
+    await expect(row.locator('.dl-state')).toHaveText('已停止');
+    await expect(row.locator('.dl-actions')).toHaveCount(0);
+  });
+
+  test('macOS 进度 toast 可暂停、继续与停止', async ({ page }) => {
+    const s = makeSnapshot();
+    s.platform = 'macos';
+    s.downloads = [
+      {
+        id: 8,
+        url: 'https://example.com/big.dmg',
+        filename: 'big.dmg',
+        path: '/Users/me/Downloads/Pinea/big.dmg',
+        state: 'downloading',
+        created_at: h.NOW,
+        risk: '',
+        risk_reason: '',
+      },
+    ];
+    await boot(page, s);
+    await emit(page, 'download-progress', { id: 8, filename: 'big.dmg', received: 1048576, speed: 524288 });
+    const toastEl = page.locator('#toasts .toast.dl-progress[data-dlid="8"]');
+    await expect(toastEl).toHaveCount(1);
+    await expect(toastEl.locator('[data-action="pause-download"]')).toHaveText('暂停');
+    await expect(toastEl.locator('[data-action="stop-download"]')).toHaveText('停止');
+    await toastEl.locator('[data-action="pause-download"]').click();
+    expect(await lastCall(page, 'pause_download')).toEqual({ id: 8 });
+
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'pausing';");
+    const dtoast = page.locator('#toasts .toast[data-dlid="8"]');
+    await expect(dtoast.locator('.toast-title')).toHaveText('正在暂停');
+    await expect(dtoast.locator('.dl-prog')).toHaveCount(0);
+    await expect(dtoast.locator('.toast-act')).toHaveCount(0);
+
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'paused';");
+    await expect(dtoast.locator('.toast-title')).toHaveText('已暂停');
+    await expect(dtoast.locator('.toast-text')).toHaveText('big.dmg');
+    await dtoast.locator('[data-action="resume-download"]').click();
+    expect(await lastCall(page, 'resume_download')).toEqual({ id: 8 });
+
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'downloading';");
+    const resumed = page.locator('#toasts .toast.dl-progress[data-dlid="8"]');
+    await expect(resumed).toHaveCount(1);
+    await expect(resumed.locator('.toast-title')).toHaveText('正在下载');
+    await expect(resumed.locator('[data-action="pause-download"]')).toBeVisible();
+
+    await resumed.locator('[data-action="stop-download"]').click();
+    expect(await lastCall(page, 'cancel_download')).toEqual({ id: 8 });
+    await h.pushSnapshot(page, "snap.downloads[0].state = 'canceled';");
+    await expect(page.locator('#toasts .toast[data-dlid="8"]')).toHaveCount(0);
+  });
+
+  test('非 macOS 平台不显示暂停 / 停止操作', async ({ page }) => {
+    const s = makeSnapshot();
+    s.downloads = [
+      {
+        id: 5,
+        url: 'https://example.com/a.zip',
+        filename: 'a.zip',
+        path: 'C:\\Users\\me\\Downloads\\Pinea\\a.zip',
+        state: 'downloading',
+        created_at: h.NOW,
+        risk: '',
+        risk_reason: '',
+      },
+    ];
+    await boot(page, s);
+    await emit(page, 'download-progress', { id: 5, filename: 'a.zip', received: 1024, speed: 0 });
+    const toastEl = page.locator('#toasts .toast.dl-progress[data-dlid="5"]');
+    await expect(toastEl).toHaveCount(1);
+    await expect(toastEl.locator('.toast-act')).toHaveCount(0);
+    await page.locator('[data-action="open-downloads"]').click();
+    const row = page.locator('.modal .dl-row[data-dlid="5"]');
+    await expect(row.locator('.dl-state')).toHaveText('下载中');
+    await expect(row.locator('.dl-actions')).toHaveCount(0);
+  });
+
   test('没有下载记录时显示空态', async ({ page }) => {
     const s = makeSnapshot();
     s.downloads = [];

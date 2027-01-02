@@ -6,6 +6,7 @@ mod cache;
 mod chrome_import;
 mod ctxmenu;
 mod db;
+mod download_ctl;
 #[cfg(debug_assertions)]
 mod e2e;
 mod engine;

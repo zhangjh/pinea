@@ -294,6 +294,8 @@ const S = {
   // 应用内更新状态；null 表示还没读到（见 aboutCardHtml / syncUpdateBadge）。
   update: null,
   updateReadyToasted: false,
+  // 下载中进度：id -> { received, speed }，由 download-progress 事件推送。
+  dlProgress: {},
   toasts: [],
   toastSeq: 0,
 };
@@ -4140,6 +4142,62 @@ function applyUpdate() {
 }
 
 /* --- downloads --- */
+function fmtDlBytes(n) {
+  n = Math.max(0, Number(n) || 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+function dlProgressText(p) {
+  if (!p) return '准备中…';
+  if (!p.received) return '等待数据…';
+  const speed = p.speed > 0 ? ` · ${fmtDlBytes(p.speed)}/s` : '';
+  return `${fmtDlBytes(p.received)}${speed}`;
+}
+
+function dlProgHtml(progress) {
+  return `<div class="dl-prog"><div class="dl-bar"><i></i></div><span class="dl-prog-text">${esc(dlProgressText(progress))}</span></div>`;
+}
+
+const DL_STATE_LABEL = {
+  downloading: '下载中',
+  pausing: '暂停中',
+  paused: '已暂停',
+  canceled: '已停止',
+  done: '已完成',
+  failed: '失败',
+};
+
+/** 暂停 / 继续 / 停止目前仅 macOS 引擎支持。 */
+function dlCanControl() {
+  return !!S.snap && S.snap.platform === 'macos';
+}
+
+/** 下载记录可用的操作（下载面板行与进度 toast 共用）。 */
+function dlActions(d) {
+  if (!dlCanControl()) return [];
+  if (d.state === 'downloading') {
+    return [
+      { id: 'pause-download', label: '暂停', dlid: d.id },
+      { id: 'stop-download', label: '停止', dlid: d.id },
+    ];
+  }
+  if (d.state === 'paused') {
+    return [
+      { id: 'resume-download', label: '继续', dlid: d.id },
+      { id: 'stop-download', label: '停止', dlid: d.id },
+    ];
+  }
+  return [];
+}
+
 function renderDownloads() {
   const s = S.snap;
   const list = s.downloads || [];
@@ -4150,21 +4208,31 @@ function renderDownloads() {
     ? list
         .map((d) => {
           const ico = d.state === 'done' ? ICONS.check : d.state === 'failed' ? ICONS.alert : ICONS.download;
-          const label = d.state === 'done' ? '已完成' : d.state === 'failed' ? '失败' : '下载中';
+          const label = DL_STATE_LABEL[d.state] || '下载中';
           const risk = d.risk
             ? `<div class="dl-risk ${d.risk}">${ICONS.alert}<span>${esc(d.risk_reason || '打开前请确认来源')}</span></div>`
             : '';
+          const acts = dlActions(d);
           const actions =
             d.state === 'done' && d.path
               ? `<span class="dl-actions">
                   <button class="btn dl-act" data-action="open-download" data-path="${esc(d.path)}">打开文件</button>
                   <button class="btn dl-act" data-action="reveal-download" data-path="${esc(d.path)}">所在文件夹</button>
                 </span>`
-              : '';
-          return `<div class="dl-row">
+              : acts.length
+                ? `<span class="dl-actions">${acts
+                    .map(
+                      (a) =>
+                        `<button class="btn dl-act" data-action="${a.id}" data-dlid="${d.id}">${esc(a.label)}</button>`
+                    )
+                    .join('')}</span>`
+                : '';
+          const progress = d.state === 'downloading' ? dlProgHtml(S.dlProgress[d.id]) : '';
+          return `<div class="dl-row" data-dlid="${d.id}">
             <span class="dl-ico ${d.state}">${ico}</span>
             <div class="dl-main">
               <div class="dl-name">${esc(d.filename)}</div>
+              ${progress}
               <div class="dl-sub" title="${esc(d.path)}">${esc(d.path)}</div>
               ${risk}
             </div>
@@ -6024,6 +6092,11 @@ function toast(kind, title, text, actions) {
 }
 
 function dismissToast(id) {
+  const t = S.toasts.find((x) => x.id === id);
+  if (t) {
+    if (t.out) return;
+    t.out = true;
+  }
   const el = document.querySelector(`.toast[data-tid="${id}"]`);
   if (el) {
     el.classList.add('out');
@@ -6037,25 +6110,37 @@ function dismissToast(id) {
   }
 }
 
+function toastProgressHtml(t) {
+  if (!t.progress) return '';
+  return `<div class="dl-prog"><div class="dl-bar"><i></i></div><span class="dl-prog-text">${esc(t.pgtext || '准备中…')}</span></div>`;
+}
+
 function toastActionsHtml(t) {
   if (!t.actions || !t.actions.length) return '';
   return `<div class="toast-actions">${t.actions
     .map(
       (a) =>
-        `<button class="btn toast-act" data-action="${esc(a.id)}" data-path="${esc(a.path || '')}" data-tid="${t.id}">${esc(a.label)}</button>`
+        `<button class="btn toast-act" data-action="${esc(a.id)}"${a.dlid != null ? ` data-dlid="${a.dlid}"` : ''} data-path="${esc(a.path || '')}" data-tid="${t.id}">${esc(a.label)}</button>`
     )
     .join('')}</div>`;
 }
 
-function toastListHtml() {
-  return S.toasts
-    .map(
-      (t) => `<div class="toast ${t.kind}" data-tid="${t.id}">
-        <span class="toast-ico">${t.kind === 'success' ? ICONS.check : t.kind === 'error' || t.kind === 'warn' ? ICONS.alert : ICONS.info}</span>
-        <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div>${toastActionsHtml(t)}</div>
+function toastListHtml(list) {
+  return list
+    .map((t) => {
+      const ico = t.progress
+        ? ICONS.download
+        : t.kind === 'success'
+          ? ICONS.check
+          : t.kind === 'error' || t.kind === 'warn'
+            ? ICONS.alert
+            : ICONS.info;
+      return `<div class="toast ${t.kind}${t.progress ? ' dl-progress' : ''}" data-tid="${t.id}"${t.dlId !== undefined ? ` data-dlid="${t.dlId}"` : ''}>
+        <span class="toast-ico">${ico}</span>
+        <div class="toast-body"><div class="toast-title">${esc(t.title)}</div><div class="toast-text">${esc(t.text)}</div>${toastProgressHtml(t)}${toastActionsHtml(t)}</div>
         ${t.actions && t.actions.length ? `<button class="toast-close" data-action="toast-close" data-tid="${t.id}" title="关闭">${ICONS.x}</button>` : ''}
-      </div>`
-    )
+      </div>`;
+    })
     .join('');
 }
 
@@ -6064,20 +6149,157 @@ function renderToasts() {
   // #toast-layer（z-index 高于遮罩），保证提示始终清晰可见；同一时刻只渲染一份，
   // 避免选择器命中重复节点。
   const inOverlay = !!S.overlay;
-  const html = toastListHtml();
+  // 下载面板已逐条展示进度与暂停/继续/停止操作，下载类提示不再浮在面板上重复一遍；
+  // 关闭面板后仍按原计时显示（或已到期）。
+  const visible =
+    S.overlay === 'downloads' ? S.toasts.filter((t) => t.dlId === undefined) : S.toasts;
+  const html = toastListHtml(visible);
   const box = $('#toasts');
   if (box) box.innerHTML = inOverlay ? '' : html;
   const layer = $('#toast-layer');
   if (layer) layer.innerHTML = inOverlay ? html : '';
   const tt = $('#top-toast');
   if (tt) {
-    const last = S.toasts[S.toasts.length - 1];
+    const last = visible[visible.length - 1];
     if (last) {
-      tt.className = `top-toast show ${last.kind}`;
-      tt.innerHTML = `<span class="toast-ico">${last.kind === 'success' ? ICONS.check : last.kind === 'error' || last.kind === 'warn' ? ICONS.alert : ICONS.info}</span><span class="tt-title">${esc(last.title)}</span><span class="tt-text">${esc(last.text)}</span>${toastActionsHtml(last)}`;
+      tt.className = `top-toast show ${last.kind}${last.progress ? ' dl-progress' : ''}`;
+      tt.dataset.tid = String(last.id);
+      const ico = last.progress
+        ? ICONS.download
+        : last.kind === 'success'
+          ? ICONS.check
+          : last.kind === 'error' || last.kind === 'warn'
+            ? ICONS.alert
+            : ICONS.info;
+      const prog = last.progress
+        ? `<span class="tt-prog"> · ${esc(last.pgtext || '准备中…')}</span>`
+        : '';
+      tt.innerHTML = `<span class="toast-ico">${ico}</span><span class="tt-title">${esc(last.title)}</span><span class="tt-text">${esc(last.text)}${prog}</span>${toastActionsHtml(last)}`;
     } else {
       tt.className = 'top-toast';
+      delete tt.dataset.tid;
       tt.innerHTML = '';
+    }
+  }
+}
+
+/* --- download progress ------------------------------------------------- */
+/** 收到 download-progress：更新下载中的 toast / 下载面板行，不重建 DOM。 */
+function onDownloadProgress(p) {
+  if (!p || p.id === undefined) return;
+  const rec = ((S.snap && S.snap.downloads) || []).find((d) => d.id === p.id);
+  // 只跟踪当前仍处于下载中的记录；完成后的迟到事件直接丢弃。
+  if (!rec || rec.state !== 'downloading') return;
+  S.dlProgress[p.id] = {
+    received: Math.max(0, Number(p.received) || 0),
+    speed: Math.max(0, Number(p.speed) || 0),
+  };
+  const text = dlProgressText(S.dlProgress[p.id]);
+  let t = S.toasts.find((x) => x.dlId === p.id);
+  let fresh = false;
+  if (!t) {
+    t = {
+      id: ++S.toastSeq,
+      kind: 'info',
+      progress: true,
+      dlId: p.id,
+      dlState: 'downloading',
+      title: '正在下载',
+      text: p.filename || rec.filename || '',
+      actions: dlActions(rec),
+      pgtext: text,
+    };
+    S.toasts.push(t);
+    fresh = true;
+  } else if (!t.progress || t.dlState !== 'downloading') {
+    // 从「已暂停 / 正在暂停」恢复为下载中。
+    if (t.timer) {
+      clearTimeout(t.timer);
+      t.timer = 0;
+    }
+    t.kind = 'info';
+    t.progress = true;
+    t.dlState = 'downloading';
+    t.title = '正在下载';
+    t.text = p.filename || rec.filename || t.text;
+    t.actions = dlActions(rec);
+    t.pgtext = text;
+    fresh = true;
+  } else {
+    t.pgtext = text;
+  }
+  if (fresh) {
+    renderToasts();
+  } else {
+    document
+      .querySelectorAll(`.toast[data-tid="${t.id}"] .dl-prog-text`)
+      .forEach((el) => (el.textContent = text));
+    const tt = $('#top-toast');
+    if (tt && tt.dataset.tid === String(t.id)) {
+      const el = tt.querySelector('.tt-prog');
+      if (el) el.textContent = ` · ${text}`;
+    }
+  }
+  if (S.overlay === 'downloads') {
+    const row = overlayRoot.querySelector(`.dl-row[data-dlid="${p.id}"]`);
+    const el = row && row.querySelector('.dl-prog-text');
+    if (el) el.textContent = text;
+  }
+}
+
+/** 下载记录状态变化时同步进度数据与下载 toast（进度 → 已暂停 / 继续 / 清理）。 */
+function pruneDownloadProgress(snap) {
+  const list = snap.downloads || [];
+  const byId = new Map(list.map((d) => [d.id, d]));
+  const active = new Set(list.filter((d) => d.state === 'downloading').map((d) => d.id));
+  for (const key of Object.keys(S.dlProgress)) {
+    if (!active.has(Number(key))) delete S.dlProgress[key];
+  }
+  for (const t of [...S.toasts]) {
+    if (t.dlId === undefined) continue;
+    const rec = byId.get(t.dlId);
+    if (!rec || (rec.state !== 'downloading' && rec.state !== 'pausing' && rec.state !== 'paused')) {
+      dismissToast(t.id);
+      continue;
+    }
+    if (rec.state === 'paused' && t.dlState !== 'paused') {
+      if (t.timer) clearTimeout(t.timer);
+      t.dlState = 'paused';
+      t.progress = false;
+      t.kind = 'info';
+      t.title = '已暂停';
+      t.text = rec.filename;
+      t.actions = dlActions(rec);
+      t.pgtext = '';
+      renderToasts();
+      const tid = t.id;
+      t.timer = setTimeout(() => dismissToast(tid), 15000);
+    } else if (rec.state === 'pausing' && t.dlState !== 'pausing') {
+      if (t.timer) {
+        clearTimeout(t.timer);
+        t.timer = 0;
+      }
+      t.dlState = 'pausing';
+      t.progress = false;
+      t.kind = 'info';
+      t.title = '正在暂停';
+      t.text = rec.filename;
+      t.actions = [];
+      t.pgtext = '';
+      renderToasts();
+    } else if (rec.state === 'downloading' && !t.progress) {
+      if (t.timer) {
+        clearTimeout(t.timer);
+        t.timer = 0;
+      }
+      t.dlState = 'downloading';
+      t.progress = true;
+      t.kind = 'info';
+      t.title = '正在下载';
+      t.text = rec.filename;
+      t.actions = dlActions(rec);
+      t.pgtext = dlProgressText(S.dlProgress[rec.id]);
+      renderToasts();
     }
   }
 }
@@ -6097,6 +6319,7 @@ function scheduleSidebarRender() {
 function setSnapshot(snap) {
   if (!snap) return;
   S.snap = snap;
+  pruneDownloadProgress(snap);
   scheduleSidebarRender();
   updateTopbar();
   renderStartPage();
@@ -6246,6 +6469,27 @@ async function handleAction(action, el, e) {
         });
       } catch (e) {
         toast('error', '打开失败', String(e && e.message ? e.message : e));
+      }
+      break;
+    }
+    case 'pause-download':
+    case 'resume-download':
+    case 'stop-download': {
+      const dlid = Number(el.dataset.dlid);
+      if (!dlid) break;
+      const verb = action === 'pause-download' ? '暂停' : action === 'resume-download' ? '继续' : '停止';
+      const cmd =
+        action === 'pause-download'
+          ? 'pause_download'
+          : action === 'resume-download'
+            ? 'resume_download'
+            : 'cancel_download';
+      el.disabled = true;
+      try {
+        await invoke(cmd, { id: dlid });
+      } catch (e) {
+        el.disabled = false;
+        toast('error', `${verb}失败`, String(e && e.message ? e.message : e));
       }
       break;
     }
@@ -7249,6 +7493,7 @@ async function boot() {
     const p = e.payload || {};
     toast(p.kind || 'info', p.title || '', p.text || '', p.actions);
   });
+  await listen('download-progress', (e) => onDownloadProgress(e.payload || {}));
   await listen('update-status', (e) => setUpdateState(e.payload));
   await listen('permission-request', (e) => enqueuePermission(e.payload));
   await listen('permission-cancelled', (e) => {

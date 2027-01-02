@@ -63,8 +63,8 @@ block2 = "0.6"
 core-foundation = "0.10"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSPasteboard", "block2", "NSApplication", "NSImage"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSBundle", "NSGeometry"] }
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebsiteDataRecord", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSBundle", "NSGeometry", "NSURL", "NSURLRequest", "NSURLResponse", "NSError", "NSObject"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKDownload", "WKDownloadDelegate", "block2"] }
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]

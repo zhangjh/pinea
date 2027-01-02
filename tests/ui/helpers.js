@@ -466,6 +466,9 @@ function installMock(page, snapshot, opts = {}) {
         },
         open_download: () => null,
         reveal_download: () => null,
+        pause_download: () => null,
+        resume_download: () => null,
+        cancel_download: () => null,
         default_browser_status: () => clone(state.defaultBrowser),
         default_browser_nag: () => ({ show: !!state.defaultBrowserNag }),
         dismiss_default_browser_nag: () => {
